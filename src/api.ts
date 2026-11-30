@@ -1,4 +1,4 @@
-import { API, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type TurnEvent } from '../shared/protocol'
+import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type TurnEvent } from '../shared/protocol'
 
 export class ApiError extends Error {
   readonly code: ErrorCode
@@ -39,6 +39,13 @@ export async function login(password: string) {
 export function conversationApi(token: string) {
   return {
     settings: async () => (await request('/settings', token)).json() as Promise<Settings>,
+    setCloudConsentMode: async (mode: CloudConsentMode, confirmed: boolean) => (await request('/settings/cloud-consent', token, {
+      method: 'PUT', body: JSON.stringify({ mode, confirmed }),
+    })).json() as Promise<Settings>,
+    cloudConsent: async (id: string, allowed?: boolean) =>
+      (await request(`/conversations/${id}/cloud-consent`, token, allowed === undefined ? undefined : {
+        method: 'PUT', body: JSON.stringify({ allowed }),
+      })).json() as Promise<Pick<Conversation, 'cloudTextAllowed'>>,
     limits: async (limits: Limits) => (await request('/settings', token, {
       method: 'PUT', body: JSON.stringify(limits),
     })).json() as Promise<Settings>,

@@ -2080,6 +2080,9 @@ kbd {
 .mansur-consent { display: flex; gap: 8px; align-items: start; line-height: 1.4; }
 .mansur-consent input { flex: none; }
 .mansur-compose .mansur-consent { grid-column: 1 / -1; white-space: normal; text-transform: none; letter-spacing: normal; }
+.mansur-cloud-notice, .mansur-dialogue-consent { grid-column: 1 / -1; }
+.mansur-cloud-notice { margin: 0; color: var(--console-muted); font: 12px/1.4 system-ui, sans-serif; }
+.mansur-dialogue-consent { justify-self: start; white-space: normal; }
 .mansur-model-tag { margin-inline-start: 5px; color: #8bced9; }
 
 @media (max-width: 520px) {

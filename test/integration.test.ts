@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { request } from 'node:http'
 import { test, type TestContext } from 'node:test'
-import { API, type Conversation, type ConversationDetail, type ConversationPage, type Settings, type TurnEvent } from '../shared/protocol.ts'
+import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type Settings, type TurnEvent } from '../shared/protocol.ts'
 import { MansurCore } from '../server/core.ts'
 import { HOST, integrationApi } from '../server/http.ts'
 import { Memory } from '../server/memory.ts'
@@ -535,4 +535,177 @@ test('cloud cancellation keeps the reservation and releases the turn slot', asyn
   assert.equal(report.billing.pendingNanos, 725_000)
   assert.equal(report.billing.pending.length, 1)
   assert.match(await (await send(token, await create(token), randomUUID())).text(), /"status":"completed"/)
+})
+
+type ClientFixture = Awaited<ReturnType<typeof fixture>>
+
+async function cloudConversation(client: ClientFixture, token: string) {
+  const response = await client.call('/conversations', {
+    method: 'POST', token, body: { model: luna, cloudConsent: true },
+  })
+  assert.equal(response.status, 201)
+  return await response.json() as Conversation
+}
+
+function consentMode(client: ClientFixture, token: string, mode: CloudConsentMode, confirmed = false) {
+  return client.call('/settings/cloud-consent', { method: 'PUT', token, body: { mode, confirmed } })
+}
+
+function dialogueConsent(client: ClientFixture, token: string, id: string, allowed: boolean) {
+  return client.call(`/conversations/${id}/cloud-consent`, { method: 'PUT', token, body: { allowed } })
+}
+
+test('dialogue consent is granted explicitly, stays in one cloud dialogue and can be revoked', async (t) => {
+  const calls: string[][] = []
+  const cloud = localOpenAI(async (url, init) => {
+    const input = JSON.parse(String(init?.body)).input as { content: string }[]
+    calls.push(input.map(({ content }) => content))
+    return String(url).endsWith('/input_tokens') ? tokenCount() : completion(luna)
+  })
+  const client = await fixture(t, { cloud })
+  const token = await client.signIn()
+  const otherToken = await client.signIn()
+  const settings = await (await client.call('/settings', { token })).json() as Settings
+  assert.equal(settings.cloudConsentMode, 'per-message')
+  const first = await cloudConversation(client, token)
+  const second = await cloudConversation(client, token)
+  const local = await client.create(token)
+  await (await client.send(token, local, randomUUID(), 'История локального диалога')).text()
+  assert.equal((await dialogueConsent(client, token, first.id, true)).status, 403)
+  assert.equal((await consentMode(client, token, 'per-conversation')).status, 200)
+  assert.equal((await dialogueConsent(client, '', first.id, true)).status, 401)
+  assert.equal((await dialogueConsent(client, token, local, true)).status, 404)
+  assert.equal((await dialogueConsent(client, token, randomUUID(), true)).status, 404)
+  assert.deepEqual(await (await client.send(token, first.id, randomUUID(), 'Не подтверждён', true)).json(), { error: 'cloud_consent' })
+  assert.equal(calls.length, 0)
+
+  const allowed = await dialogueConsent(client, token, first.id, true)
+  assert.deepEqual(await allowed.json(), { cloudTextAllowed: true })
+  const again = await consentMode(client, token, 'per-conversation')
+  assert.equal(again.status, 200)
+  const firstReply = await client.send(token, first.id, randomUUID(), 'Первый текст')
+  assert.match(await firstReply.text(), /"status":"completed"/)
+  const secondReply = await client.send(otherToken, first.id, randomUUID(), 'Второй текст')
+  assert.match(await secondReply.text(), /"status":"completed"/)
+  assert.deepEqual(calls, [
+    ['Первый текст'], ['Первый текст'],
+    ['Первый текст', 'Облачный ответ', 'Второй текст'],
+    ['Первый текст', 'Облачный ответ', 'Второй текст'],
+  ])
+  assert.deepEqual(await (await client.send(token, second.id, randomUUID())).json(), { error: 'cloud_consent' })
+  assert.deepEqual(await (await dialogueConsent(client, otherToken, first.id, false)).json(), { cloudTextAllowed: false })
+  assert.deepEqual(await (await client.send(token, first.id, randomUUID())).json(), { error: 'cloud_consent' })
+  assert.equal(calls.length, 4)
+})
+
+test('standing consent is explicit, revocable, and preserves local isolation and budget enforcement', async (t) => {
+  const calls: string[][] = []
+  const cloud = localOpenAI(async (url, init) => {
+    const input = JSON.parse(String(init?.body)).input as { content: string }[]
+    calls.push(input.map(({ content }) => content))
+    return String(url).endsWith('/input_tokens') ? tokenCount() : completion(luna)
+  })
+  const client = await fixture(t, { cloud })
+  const token = await client.signIn()
+  const first = await cloudConversation(client, token)
+  const modeRequest = { mode: 'always', confirmed: true }
+  assert.equal((await client.call('/settings/cloud-consent', { method: 'PUT', body: modeRequest })).status, 401)
+  assert.equal((await client.call('/settings/cloud-consent', { method: 'PUT', token, body: modeRequest, from: 'https://example.invalid' })).status, 403)
+  assert.equal((await client.call('/settings/cloud-consent', { method: 'PUT', token, body: { mode: '*' } })).status, 400)
+  assert.deepEqual(await (await consentMode(client, token, 'always')).json(), { error: 'cloud_consent' })
+  assert.equal((await consentMode(client, token, 'per-conversation')).status, 200)
+  assert.equal((await dialogueConsent(client, token, first.id, true)).status, 200)
+  assert.equal((await consentMode(client, token, 'always', true)).status, 200)
+  const local = await client.create(token)
+  assert.match(await (await client.send(token, local, randomUUID(), 'Локальная история')).text(), /"status":"completed"/)
+  assert.equal((await client.call('/tools', { token })).status, 404)
+  const newCloud = await cloudConversation(client, token)
+  assert.match(await (await client.send(token, newCloud.id, randomUUID(), 'Только облачный ввод')).text(), /"status":"completed"/)
+  assert.deepEqual(calls, [['Только облачный ввод'], ['Только облачный ввод']])
+  const blockedLimits = { requestCents: 0, dayCents: 100, monthCents: 500 }
+  assert.equal((await client.call('/settings', { method: 'PUT', token, body: blockedLimits })).status, 200)
+  assert.deepEqual(await (await client.send(token, first.id, randomUUID())).json(), { error: 'budget_limit' })
+  assert.equal(calls.length, 2)
+  assert.equal((await consentMode(client, token, 'per-message')).status, 200)
+  assert.equal((await client.send(token, newCloud.id, randomUUID())).status, 403)
+  assert.equal((await consentMode(client, token, 'per-conversation')).status, 200)
+  assert.deepEqual(await (await client.call(`/conversations/${first.id}/cloud-consent`, { token })).json(),
+    { cloudTextAllowed: false })
+  assert.equal((await client.send(token, first.id, randomUUID())).status, 403)
+  assert.equal(calls.length, 2)
+})
+
+test('saved dialogue and standing consent survive restart without broadening either scope', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'mansur-consent-'))
+  const path = join(directory, 'history.sqlite')
+  const cloud = localOpenAI(async (url) => String(url).endsWith('/input_tokens') ? tokenCount() : completion(luna))
+  const firstServer = await fixture(t, { path, cloud })
+  try {
+    const firstToken = await firstServer.signIn()
+    const first = await cloudConversation(firstServer, firstToken)
+    const second = await cloudConversation(firstServer, firstToken)
+    assert.equal((await consentMode(firstServer, firstToken, 'per-conversation')).status, 200)
+    assert.equal((await dialogueConsent(firstServer, firstToken, first.id, true)).status, 200)
+    await firstServer.close()
+
+    const secondServer = await fixture(t, { path, cloud })
+    try {
+      const token = await secondServer.signIn()
+      const configuration = await (await secondServer.call('/settings', { token })).json() as Settings
+      assert.equal(configuration.cloudConsentMode, 'per-conversation')
+      assert.match(await (await secondServer.send(token, first.id, randomUUID())).text(), /"status":"completed"/)
+      assert.equal((await secondServer.send(token, second.id, randomUUID())).status, 403)
+      assert.equal((await consentMode(secondServer, token, 'always', true)).status, 200)
+    } finally {
+      await secondServer.close()
+    }
+    const thirdServer = await fixture(t, { path, cloud })
+    try {
+      const token = await thirdServer.signIn()
+      const configuration = await (await thirdServer.call('/settings', { token })).json() as Settings
+      assert.equal(configuration.cloudConsentMode, 'always')
+      assert.equal(configuration.billing.month.costNanos, 28450)
+      assert.match(await (await thirdServer.send(token, second.id, randomUUID())).text(), /"status":"completed"/)
+    } finally {
+      await thirdServer.close()
+    }
+  } finally {
+    await firstServer.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('revocation during token counting prevents generation and leaves no reservation', async (t) => {
+  const counting = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let generations = 0
+  const cloud = localOpenAI(async (url) => {
+    if (String(url).endsWith('/input_tokens')) {
+      counting.resolve()
+      await release.promise
+      return tokenCount()
+    }
+    generations++
+    return completion(luna)
+  })
+  const client = await fixture(t, { cloud, timeout: 5_000 })
+  const token = await client.signIn()
+  const secondToken = await client.signIn()
+  const thread = await cloudConversation(client, token)
+  assert.equal((await consentMode(client, token, 'per-conversation')).status, 200)
+  assert.equal((await dialogueConsent(client, token, thread.id, true)).status, 200)
+  const response = client.send(token, thread.id, randomUUID())
+  try {
+    await counting.promise
+    assert.equal((await dialogueConsent(client, secondToken, thread.id, false)).status, 200)
+  } finally {
+    release.resolve()
+  }
+  assert.deepEqual(await (await response).json(), { error: 'cloud_consent' })
+  const configuration = await (await client.call('/settings', { token })).json() as Settings
+  assert.equal(generations, 0)
+  assert.equal(configuration.billing.pendingNanos, 0)
+  assert.equal(configuration.billing.day.costNanos, 0)
+  const detail = await (await client.call(`/conversations/${thread.id}`, { token })).json() as ConversationDetail
+  assert.equal(detail.turns.length, 0)
 })

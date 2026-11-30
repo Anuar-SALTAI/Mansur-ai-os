@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { MOCK_MODEL, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type Turn } from '../shared/protocol'
+import { MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
 import { useStore } from './store'
 import { BOOT_DURATION } from './ui/Boot'
@@ -48,6 +48,20 @@ export function useChat(locale: Locale) {
       lock.current = false
       setBusy(false)
     }
+  }
+
+  function updateConversationConsent(id: string, cloudTextAllowed: boolean) {
+    setDetail((view) => view?.conversation.id === id
+      ? { ...view, conversation: { ...view.conversation, cloudTextAllowed } } : view)
+  }
+
+  async function syncSettings(api: Client, conversation?: Conversation) {
+    const [configuration, consent] = await Promise.all([
+      api.settings(),
+      conversation && conversation.model !== MOCK_MODEL ? api.cloudConsent(conversation.id).catch(() => null) : null,
+    ])
+    setSettings(configuration)
+    if (conversation && consent) updateConversationConsent(conversation.id, consent.cloudTextAllowed)
   }
 
   const authenticate = (password: string) => run(async () => {
@@ -139,8 +153,7 @@ export function useChat(locale: Locale) {
       setActive(null)
       setPhase('dormant')
       if (conversation.model !== MOCK_MODEL) {
-        const configuration = await api.settings().catch(() => null)
-        if (configuration) setSettings(configuration)
+        await syncSettings(api, conversation).catch(() => {})
       }
     }
     setHistory(await api.list())
@@ -163,7 +176,25 @@ export function useChat(locale: Locale) {
   }
 
   const refreshSettings = () => run(async () => {
-    if (client.current) setSettings(await client.current.settings())
+    if (client.current) await syncSettings(client.current, detail?.conversation)
+  })
+
+  const saveConsentMode = (mode: CloudConsentMode, confirmed: boolean) => run(async () => {
+    const api = client.current
+    if (!api) return
+    const configuration = await api.setCloudConsentMode(mode, confirmed)
+    setSettings(configuration)
+    const conversation = detail?.conversation
+    if (conversation && conversation.model !== MOCK_MODEL) {
+      const consent = await api.cloudConsent(conversation.id).catch(() => null)
+      updateConversationConsent(conversation.id, consent?.cloudTextAllowed === true)
+    }
+  })
+
+  const setConversationConsent = (id: string, allowed: boolean) => run(async () => {
+    if (!client.current) return
+    const consent = await client.current.cloudConsent(id, allowed)
+    updateConversationConsent(id, consent.cloudTextAllowed)
   })
 
   const saveLimits = (limits: Limits) => run(async () => {
@@ -175,5 +206,5 @@ export function useChat(locale: Locale) {
   })
 
   return { settings, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
-    olderConversations, olderTurns, send, stop, refreshSettings, saveLimits, reconcile }
+    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveLimits, reconcile }
 }

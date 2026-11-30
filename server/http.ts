@@ -12,6 +12,7 @@ const BODY_LIMIT = 24 * 1024
 const ID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 const isId = new RegExp(`^${ID}$`)
 const detailPath = new RegExp(`^${API}/conversations/(${ID})$`)
+const consentPath = new RegExp(`^${API}/conversations/(${ID})/cloud-consent$`)
 const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
 const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cancel$`)
 
@@ -164,6 +165,9 @@ export function integrationApi(options: {
       if (method === 'GET') return json(res, 200, core.settings(principal))
       if (method === 'PUT') return json(res, 200, core.setLimits(principal, await body(req)))
     }
+    if (method === 'PUT' && url.pathname === API + '/settings/cloud-consent') {
+      return json(res, 200, core.setCloudConsentMode(principal, await body(req)))
+    }
     if (method === 'POST' && url.pathname === API + '/billing/reconcile') {
       const { id, costNanos, verified } = await body(req)
       if (typeof id !== 'string' || !isId.test(id) || typeof costNanos !== 'number' || verified !== true) {
@@ -184,6 +188,13 @@ export function integrationApi(options: {
         json(res, 201, core.create(principal, values.model, values.cloudConsent === true))
         return
       }
+    }
+    const consent = consentPath.exec(url.pathname)
+    if (consent && method === 'GET') return json(res, 200, core.conversationCloudConsent(principal, consent[1]))
+    if (consent && method === 'PUT') {
+      const { allowed } = await body(req)
+      if (typeof allowed !== 'boolean') throw new CoreError('invalid_request')
+      return json(res, 200, core.setConversationCloudConsent(principal, consent[1], allowed))
     }
     const detail = detailPath.exec(url.pathname)
     if (detail && method === 'GET') {

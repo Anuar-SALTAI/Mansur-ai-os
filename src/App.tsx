@@ -45,7 +45,11 @@ export default function App() {
   const model = chat.detail?.conversation.model ?? MOCK_MODEL
   const cloud = model !== MOCK_MODEL
   const provider = chat.settings ? (cloud ? chat.settings.cloud : 'local') : null
-  const canSend = !cloud || (cloudConsent && chat.settings?.cloud !== 'disabled')
+  const consentMode = chat.settings?.cloudConsentMode ?? 'per-message'
+  const dialogueConsent = chat.detail?.conversation.cloudTextAllowed === true
+  const cloudAuthorized = consentMode === 'always' || (consentMode === 'per-conversation' && dialogueConsent)
+    || (consentMode === 'per-message' && cloudConsent)
+  const canSend = !cloud || (cloudAuthorized && chat.settings?.cloud !== 'disabled')
   const active = chat.active?.conversationId === id ? chat.active : null
 
   useEffect(() => {
@@ -75,7 +79,7 @@ export default function App() {
     follow.current = true
     setDraft('')
     setCloudConsent(false)
-    void chat.send(text, cloudConsent).then((ok) => {
+    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent).then((ok) => {
       if (!ok) setDraft((current) => current || text)
     })
   }
@@ -166,11 +170,17 @@ export default function App() {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
-                {cloud && <label className="mansur-consent">
+                {cloud && <p className="mansur-cloud-notice">{t.cloudTextNotice}</p>}
+                {cloud && consentMode === 'per-message' && <label className="mansur-consent">
                   <input type="checkbox" checked={cloudConsent} disabled={chat.busy || chat.settings.cloud === 'disabled'}
                     onChange={(event) => setCloudConsent(event.target.checked)} />
                   {t.sendConsent}
                 </label>}
+                {cloud && consentMode === 'per-conversation' && !dialogueConsent && id && (
+                  <button type="button" className="bl-btn mansur-dialogue-consent"
+                    disabled={chat.busy || chat.settings.cloud === 'disabled'}
+                    onClick={() => void chat.setConversationConsent(id, true)}>{t.allowDialogueConsent}</button>
+                )}
                 {active ? <button type="button" className="mansur-primary" disabled={chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
                   : <button type="submit" className="mansur-primary" disabled={chat.busy || deleting || !draft.trim() || !canSend}>{t.send}</button>}
@@ -191,6 +201,13 @@ export default function App() {
             setSettingsOpen(false)
           }
         }}
+        dialogueConsent={dialogueConsent}
+        onConsentMode={async (mode, confirmed) => {
+          const saved = await chat.saveConsentMode(mode, confirmed)
+          if (saved) setCloudConsent(false)
+          return saved
+        }}
+        onDialogueConsent={id && cloud ? (allowed) => chat.setConversationConsent(id, allowed) : undefined}
         onLimits={chat.saveLimits} onReconcile={chat.reconcile} />}
     </>
   )

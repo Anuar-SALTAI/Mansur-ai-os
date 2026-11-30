@@ -48,14 +48,16 @@ test('migration preserves v0.1 history as local, and a reserved turn survives in
   })
   const owner = 'local-owner'
   assert.equal(memory.detail(owner, localID)?.conversation.model, 'mock')
+  assert.equal(memory.detail(owner, localID)?.conversation.cloudTextAllowed, false)
+  assert.equal(memory.cloudConsentMode(owner), 'per-message')
   assert.equal(memory.detail(owner, localID)?.turns[0].output, 'Ответ')
   const cloud = memory.create(owner, model)
   const turn = randomUUID()
   const reservation = { model, tariffVersion: 'fixture-rate', maxNanos: 7_000_000, openedAt: now }
   memory.billing.setLimits(owner, { requestCents: 1, dayCents: 1, monthCents: 1 })
-  assert.throws(() => memory.start('other-owner', cloud.id, turn, 'Запрос', 'ru', 'v1', reservation), /conversation_scope/)
+  assert.throws(() => memory.start('other-owner', cloud.id, turn, 'Запрос', 'ru', 'v1', reservation, true), /not_found/)
   assert.equal(memory.billing.report('other-owner', now).pendingNanos, 0)
-  const id = memory.start(owner, cloud.id, turn, 'Запрос', 'ru', 'v1', reservation)
+  const id = memory.start(owner, cloud.id, turn, 'Запрос', 'ru', 'v1', reservation, true)
   assert.ok(id)
   assert.throws(() => memory.billing.reconcile(owner, id, 0), /not_found/)
   memory.close()

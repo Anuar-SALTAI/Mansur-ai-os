@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { MOCK_MODEL, type ErrorCode, type Limits, type Locale, type Settings } from '../../shared/protocol'
+import { cloudConsentModes, MOCK_MODEL, type CloudConsentMode, type ErrorCode, type Limits, type Locale, type Settings } from '../../shared/protocol'
 import { copy, errors } from '../i18n'
 
 function units(value: string, decimals: number) {
@@ -9,7 +9,8 @@ function units(value: string, decimals: number) {
   return Number.isSafeInteger(amount) ? amount : null
 }
 
-export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, onLimits, onReconcile }: {
+export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
+  onDialogueConsent, onLimits, onReconcile }: {
   locale: Locale
   model: string
   settings: Settings
@@ -17,13 +18,17 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   error: ErrorCode | null
   onClose: () => void
   onCreate: (model: string, consent: boolean) => Promise<void>
+  dialogueConsent: boolean
+  onConsentMode: (mode: CloudConsentMode, confirmed: boolean) => Promise<boolean>
+  onDialogueConsent?: (allowed: boolean) => Promise<boolean>
   onLimits: (limits: Limits) => Promise<boolean>
   onReconcile: (id: string, costNanos: number) => Promise<boolean>
 }) {
   const t = copy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
   const [chosen, setChosen] = useState<string>(MOCK_MODEL)
-  const [consent, setConsent] = useState(false)
+  const [consentMode, setConsentMode] = useState(settings.cloudConsentMode)
+  const [standingConsent, setStandingConsent] = useState(false)
   const { billing } = settings
   const [request, setRequest] = useState(String(billing.limits.requestCents / 100))
   const [day, setDay] = useState(String(billing.limits.dayCents / 100))
@@ -44,6 +49,8 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   const usd = (nanos: number | null | undefined) => nanos == null ? '—' : money.format(nanos / 1_000_000_000)
   const selected = settings.models.find(({ id }) => id === chosen)
   const cloudChoice = selected?.provider === 'openai'
+  const modeChanged = consentMode !== settings.cloudConsentMode
+  const needsStandingConsent = modeChanged && consentMode === 'always'
   const monthUsage = billing.month.usage
 
   async function saveLimits(event: FormEvent) {
@@ -87,25 +94,52 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
 
         <form onSubmit={(event) => {
           event.preventDefault()
-          if (selected?.available && (!cloudChoice || consent)) void onCreate(chosen, consent)
+          if (selected?.available) void onCreate(chosen, cloudChoice)
         }}>
           <label htmlFor="new-model">{t.newModel}</label>
-          <select id="new-model" value={chosen} disabled={busy} onChange={(event) => {
-            setChosen(event.target.value)
-            setConsent(false)
-          }}>
+          <select id="new-model" value={chosen} disabled={busy} onChange={(event) => setChosen(event.target.value)}>
             {settings.models.map((option) => <option key={option.id} value={option.id} disabled={!option.available}>
               {option.provider === 'mock' ? t.mockMode : `OpenAI · ${option.id}`}
             </option>)}
           </select>
           <p>{t.cloudWarning}</p>
-          {cloudChoice && <label className="mansur-consent">
-            <input type="checkbox" checked={consent} disabled={busy} onChange={(event) => setConsent(event.target.checked)} />
-            {t.newCloudConsent}
-          </label>}
-          <button type="submit" className="mansur-primary" disabled={busy || !selected?.available || (cloudChoice && !consent)}>
-            {t.newChat}
+          <button type="submit" className="mansur-primary" disabled={busy || !selected?.available}>
+            {cloudChoice ? t.newCloudChat : t.newChat}
           </button>
+        </form>
+
+        <form onSubmit={async (event) => {
+          event.preventDefault()
+          if (!modeChanged || (needsStandingConsent && !standingConsent)) return
+          if (await onConsentMode(consentMode, standingConsent)) setStandingConsent(false)
+        }}>
+          <label htmlFor="cloud-consent-mode">{t.consentMode}</label>
+          <select id="cloud-consent-mode" value={consentMode} disabled={busy} onChange={(event) => {
+            const mode = cloudConsentModes.find((option) => option === event.target.value)
+            if (mode) setConsentMode(mode)
+            setStandingConsent(false)
+          }}>
+            {cloudConsentModes.map((mode) => <option key={mode} value={mode}>{t[mode]}</option>)}
+          </select>
+          {modeChanged && <p>{t.switchConsentMode}</p>}
+          {needsStandingConsent && <label className="mansur-consent">
+            <input type="checkbox" checked={standingConsent} disabled={busy}
+              onChange={(event) => setStandingConsent(event.target.checked)} />
+            {t.standingConsent}
+          </label>}
+          <button type="submit" className="bl-btn" disabled={busy || !modeChanged || (needsStandingConsent && !standingConsent)}>
+            {t.saveConsentMode}
+          </button>
+          {settings.cloudConsentMode === 'always' && <button type="button" className="bl-btn" disabled={busy} onClick={async () => {
+            if (await onConsentMode('per-message', false)) {
+              setConsentMode('per-message')
+              setStandingConsent(false)
+            }
+          }}>{t.revokeStandingConsent}</button>}
+          {settings.cloudConsentMode === 'per-conversation' && onDialogueConsent && <button type="button" className="bl-btn"
+            disabled={busy} onClick={() => void onDialogueConsent(!dialogueConsent)}>
+            {dialogueConsent ? t.revokeDialogueConsent : t.allowDialogueConsent}
+          </button>}
         </form>
 
         <section aria-label={t.usage}>

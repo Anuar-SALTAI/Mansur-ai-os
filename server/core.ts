@@ -1,4 +1,4 @@
-import { MOCK_MODEL, type CloudState, type Locale, type ProviderStatus, type Settings,
+import { cloudConsentModes, MOCK_MODEL, type CloudState, type Locale, type ProviderStatus, type Settings,
   type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
 import { permits, type Operation, type Principal } from './access.ts'
 import { validLimits, type Reservation, type Settlement } from './billing.ts'
@@ -58,7 +58,8 @@ export class MansurCore {
 
   settings(principal: Principal): Settings {
     check(principal, 'settings:read')
-    return { models: this.#router.options(), cloud: this.#cloud, billing: this.#memory.billing.report(principal.userId) }
+    return { models: this.#router.options(), cloud: this.#cloud,
+      cloudConsentMode: this.#memory.cloudConsentMode(principal.userId), billing: this.#memory.billing.report(principal.userId) }
   }
 
   setLimits(principal: Principal, values: Record<string, unknown>) {
@@ -68,20 +69,39 @@ export class MansurCore {
     return this.settings(principal)
   }
 
+  setCloudConsentMode(principal: Principal, values: Record<string, unknown>) {
+    check(principal, 'settings:write')
+    const mode = cloudConsentModes.find((option) => option === values.mode)
+    if (!mode) throw new CoreError('invalid_request')
+    if (mode === 'always' && values.confirmed !== true) throw new CoreError('cloud_consent')
+    this.#memory.setCloudConsentMode(principal.userId, mode)
+    return this.settings(principal)
+  }
+
+  conversationCloudConsent(principal: Principal, id: string) {
+    check(principal, 'conversation:read')
+    const conversation = this.#memory.find(principal.userId, id)
+    if (!conversation || conversation.model === MOCK_MODEL) throw new CoreError('not_found')
+    return { cloudTextAllowed: conversation.cloudTextAllowed }
+  }
+
+  setConversationCloudConsent(principal: Principal, id: string, allowed: boolean) {
+    check(principal, 'conversation:consent')
+    return this.#memory.setConversationCloudConsent(principal.userId, id, allowed)
+  }
+
   reconcile(principal: Principal, id: string, costNanos: number) {
     check(principal, 'billing:reconcile')
     this.#memory.billing.reconcile(principal.userId, id, costNanos)
     return this.settings(principal)
   }
 
-  #route(model: string, consent: boolean) {
+  #route(model: string) {
     const route = this.#router.get(model)
     if (!route) throw new CoreError('model_not_allowed')
-    if (route.provider !== 'mock') {
-      if (!route.client) throw new CoreError('cloud_disabled')
-      if (!consent) throw new CoreError('cloud_consent')
-    }
-    return route
+    if (route.provider === 'mock') return route
+    if (!route.client) throw new CoreError('cloud_disabled')
+    return { ...route, client: route.client }
   }
 
   list(principal: Principal, before?: string) {
@@ -92,7 +112,8 @@ export class MansurCore {
 
   create(principal: Principal, model: string = MOCK_MODEL, consent = false) {
     check(principal, 'conversation:create')
-    this.#route(model, consent)
+    const route = this.#route(model)
+    if (route.provider !== 'mock' && !consent) throw new CoreError('cloud_consent')
     return this.#memory.create(principal.userId, model)
   }
 
@@ -166,8 +187,9 @@ export class MansurCore {
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
     if (this.#active) throw new CoreError('busy')
-    const route = this.#route(conversation.model, input.cloudConsent === true)
-    if (!route.client) throw new CoreError('cloud_disabled')
+    const route = this.#route(conversation.model)
+    const confirmed = input.cloudConsent === true
+    if (route.provider !== 'mock') this.#memory.requireCloudConsent(principal.userId, conversationId, confirmed)
     transportSignal.throwIfAborted()
 
     const messages: ModelMessage[] = [{ role: 'user', content: text }]
@@ -194,7 +216,7 @@ export class MansurCore {
     try {
       const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request)
       signal.throwIfAborted()
-      const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, quote?.reservation)
+      const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, quote?.reservation, confirmed)
       started = true
       if (quote) settlement = 'released'
       try {

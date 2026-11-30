@@ -5,6 +5,9 @@ export const MAX_BUDGET_CENTS = 100_000
 export const locales = ['kk', 'ru'] as const
 export type Locale = typeof locales[number]
 
+export const cloudConsentModes = ['per-message', 'per-conversation', 'always'] as const
+export type CloudConsentMode = typeof cloudConsentModes[number]
+
 export type TurnStatus = 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted'
 export type TurnError =
   | 'provider_auth'
@@ -37,6 +40,7 @@ export type Conversation = {
   title: string | null
   updatedAt: number
   model: string
+  cloudTextAllowed: boolean
 }
 
 export type ConversationPage = { conversations: Conversation[]; hasOlder: boolean }
@@ -70,7 +74,9 @@ export type UsageReport = {
   pending: PendingCharge[]
   last: { model: string; costNanos: number | null; usage: Usage | null } | null
 }
-export type Settings = { models: ModelOption[]; cloud: CloudState; billing: UsageReport }
+export type Settings = {
+  models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; billing: UsageReport
+}
 
 export type TurnEvent = (
   | { type: 'started' }

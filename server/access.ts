@@ -7,11 +7,11 @@ export type Principal = Readonly<{
 }>
 
 export type Operation = 'conversation:list' | 'conversation:create' | 'conversation:read'
-  | 'conversation:delete' | 'turn:start' | 'turn:cancel' | 'provider:status'
+  | 'conversation:delete' | 'conversation:consent' | 'turn:start' | 'turn:cancel' | 'provider:status'
   | 'settings:read' | 'settings:write' | 'billing:reconcile'
 
 const operations = new Set<Operation>([
-  'conversation:list', 'conversation:create', 'conversation:read', 'conversation:delete',
+  'conversation:list', 'conversation:create', 'conversation:read', 'conversation:delete', 'conversation:consent',
   'turn:start', 'turn:cancel', 'provider:status', 'settings:read', 'settings:write', 'billing:reconcile',
 ])
 
