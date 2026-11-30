@@ -1,43 +1,20 @@
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { useStore } from '../store'
+import type { Locale } from '../../shared/protocol'
 
-/**
- * The start-up sequence, rebuilt to the Iron Man boot it is quoting.
- *
- * Four beats, in order, cyan on black:
- *   1. an angular status bar — "INITIATING SYSTEM" — over a scrolling boot log,
- *      with a segmented bar filling left to right;
- *   2. concentric reticle rings assembling inward until "J.A.R.V.I.S" resolves
- *      at the centre;
- *   3. the suit schematic — a wireframe figure with component call-outs;
- *   4. the triangular arc reactor lighting from a dim outline to full glow,
- *      which is the hand-off into the live scene behind it.
- *
- * It is one full-frame overlay driven by a small stage clock rather than four
- * components, so the timing is legible in one place. Everything is SVG and CSS
- * — no images to load, nothing that can arrive late and stall the first beat.
- */
-
-/** The stage boundaries, in milliseconds from power-on. `done` is when the
- *  overlay dissolves; App owns the actual hand-off, this is only for pacing. */
-const T = { rings: 2600, suit: 5200, reactor: 7200 }
-
-const LOG = [
-  'MOUNT F:/BACKUP/GHOST (HIDDEN)',
-  'EXTEND SYSTEM MEMORY .......... OK',
-  'TELEMETRY / COMP CLIMATION',
-  'REMOVE SYSTEM CONFIGURATION',
-  'CHECKSUM ...................... OK',
-  'RUN SYSTEM TOOL',
-]
+const T = { rings: 850, suit: 1550, reactor: 2250 }
+export const BOOT_DURATION = 2900
+const log = {
+  kk: ['ИНТЕРФЕЙС', 'ЖЕРГІЛІКТІ СЕССИЯ', 'ДИАЛОГТАР'],
+  ru: ['ИНТЕРФЕЙС', 'ЛОКАЛЬНАЯ СЕССИЯ', 'ДИАЛОГИ'],
+}
 
 type Stage = 'bar' | 'rings' | 'suit' | 'reactor'
 
-export function Boot() {
-  const phase = useStore((s) => s.phase)
+export function Boot({ locale }: { locale: Locale }) {
   const reduced = useReducedMotion()
   const [t, setT] = useState(0)
+  const LOG = log[locale]
 
   // A single clock: elapsed milliseconds since the boot phase began. Every
   // stage reads from it, so nothing can drift out of step with anything else.
@@ -48,17 +25,10 @@ export function Boot() {
   // reading Date.now advances by real elapsed time whatever the browser does
   // with its frame budget: throttling can cost smoothness, never correctness.
   useEffect(() => {
-    if (phase !== 'boot') {
-      setT(0)
-      return
-    }
     const start = Date.now()
-    setT(0)
     const id = setInterval(() => setT(Date.now() - start), 50)
     return () => clearInterval(id)
-  }, [phase])
-
-  if (phase !== 'boot') return null
+  }, [])
 
   const stage: Stage =
     t >= T.reactor ? 'reactor' : t >= T.suit ? 'suit' : t >= T.rings ? 'rings' : 'bar'
@@ -78,7 +48,7 @@ export function Boot() {
         <div className={`boot-bar ${stage !== 'bar' ? 'boot-bar-dim' : ''}`}>
           <div className="boot-bar-frame">
             <span className="boot-bar-title">
-              INITIATING SYSTEM 1<span className="boot-dots">…</span>
+              {locale === 'kk' ? 'ЖҮЙЕ ІСКЕ ҚОСЫЛУДА' : 'ЗАПУСК СИСТЕМЫ'}<span className="boot-dots">…</span>
               <span className="boot-cursor" />
             </span>
             <div className="boot-seg">
@@ -146,7 +116,7 @@ function Rings({ reduced }: { reduced: boolean }) {
         animate={{ opacity: 1, letterSpacing: '0.42em' }}
         transition={{ duration: 0.7, delay: 0.5, ease }}
       >
-        J.A.R.V.I.S
+        MANSUR
       </motion.text>
     </svg>
   )

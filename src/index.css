@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@300;400;600&family=JetBrains+Mono:wght@300;400&display=swap');
 
 :root {
   /* The interface cyan. `--accent` is re-declared per phase and per panel;
@@ -29,7 +28,7 @@ body::after {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 5;
+  z-index: 3;
   background:
     radial-gradient(ellipse at center, transparent 30%, rgba(0, 0, 0, 0.55) 100%),
     repeating-linear-gradient(
@@ -1897,4 +1896,161 @@ kbd {
   object-fit: cover;
   transform: scaleX(-1);
   background: #000;
+}
+
+/* MANSUR local console */
+@media (min-width: 921px) {
+  .scene { transform: translateX(-6.5vw); }
+}
+.mansur-hud {
+  --console-text: #ddf4f8;
+  --console-muted: #9abcc8;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 14px;
+}
+
+.mansur-top {
+  top: 37px;
+  left: 54px;
+  right: 54px;
+  padding: 0;
+  align-items: center;
+  gap: 20px;
+}
+
+.mansur-top h1 { margin: 0; white-space: nowrap; font-size: 20px; letter-spacing: 0.22em; }
+.mansur-settings { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 15px; pointer-events: auto; }
+.mansur-settings .status { font-size: 12px; margin: 0; }
+.mansur-toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--console-muted); font-size: 12px; }
+.mansur-toggle input { accent-color: var(--accent); }
+.mansur-settings select, .mansur-hud input[type="password"], .mansur-compose textarea {
+  background: #04101a;
+  color: var(--console-text);
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, #14222e);
+  border-radius: 3px;
+  padding: 8px 10px;
+  font: inherit;
+}
+.mansur-hud :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mansur-hud button:disabled { opacity: 0.5; cursor: default; }
+.mansur-hud .bl-head { cursor: default; min-height: 48px; justify-content: space-between; padding: 8px 14px; }
+.mansur-hud .bl-title { margin: 0; font-size: 13px; letter-spacing: 0.09em; }
+.mansur-hud .bl-btn { padding: 7px 9px; border-radius: 3px; line-height: 1.2; }
+.mansur-primary {
+  pointer-events: auto;
+  border: 1px solid var(--accent);
+  color: #00141b;
+  background: var(--accent);
+  border-radius: 3px;
+  padding: 8px 13px;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.mansur-primary:hover:enabled { background: color-mix(in srgb, var(--accent) 80%, white); }
+.mansur-login {
+  width: min(390px, calc(100vw - 40px));
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+.mansur-login-body { display: grid; gap: 10px; padding: 19px; color: var(--console-text); }
+.mansur-login-body p { margin: 0 0 6px; }
+.mansur-login-body label, .mansur-compose label { color: var(--console-muted); font-size: 12px; }
+.mansur-login-body button { justify-self: end; }
+.mansur-workspace {
+  position: absolute;
+  inset: 94px 54px 67px;
+  display: grid;
+  grid-template-columns: minmax(200px, 20%) minmax(0, 1fr) minmax(340px, 34%);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 24px;
+}
+.mansur-blade { position: relative; min-height: 0; }
+.mansur-history { grid-column: 1; }
+.mansur-chat { grid-column: 3; }
+.mansur-history-body, .mansur-transcript { overscroll-behavior: contain; }
+.mansur-history-body { padding: 10px; }
+.mansur-thread {
+  width: 100%;
+  display: grid;
+  text-align: left;
+  gap: 6px;
+  color: var(--console-text);
+  background: transparent;
+  padding: 11px 10px;
+  border: 1px solid transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.mansur-thread[aria-current="true"], .mansur-thread:hover:enabled {
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.mansur-thread span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mansur-thread time { font-size: 11px; color: var(--console-muted); }
+.mansur-more { margin: 8px 0; }
+.mansur-transcript { padding: 12px 16px; }
+.mansur-empty { margin: 8px 0; color: var(--console-muted); line-height: 1.5; }
+.mansur-turn { display: grid; gap: 10px; margin: 0 0 16px; }
+.mansur-message {
+  padding: 10px 12px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  color: var(--console-text);
+}
+.mansur-user { border-color: #4d7183; background: #10202b; }
+.mansur-message > span { color: var(--accent); font-size: 11px; }
+.mansur-message p { line-height: 1.5; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mansur-turn-state { margin-top: 6px; font-size: 12px; color: var(--console-muted); }
+.mansur-compose {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+  padding: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.mansur-compose label { grid-column: 1 / -1; }
+.mansur-compose textarea { resize: vertical; min-height: 54px; max-height: 120px; width: 100%; }
+.mansur-compose button { min-height: 36px; }
+.mansur-error { margin: 0; padding: 8px 12px; color: #ffd2a3; font-size: 13px; }
+.mansur-delete { padding: 10px 14px; color: var(--console-text); background: #172533; }
+.mansur-delete p { margin: 0 0 8px; }
+.mansur-delete button { margin-right: 6px; }
+.mansur-footer {
+  position: absolute;
+  left: 54px;
+  bottom: 35px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--console-muted);
+}
+.mansur-footer [data-provider] { color: var(--accent); }
+.mansur-footer [data-provider="error"] { color: #ffd2a3; }
+.mansur-lite .bl { backdrop-filter: none; }
+.scene-fallback {
+  background: radial-gradient(circle at center, transparent 15%, #0b3e57 15.4%, transparent 16%, transparent 20%, #115467 20.4%, transparent 21%);
+}
+@media (max-width: 920px) {
+  .mansur-workspace { inset: 98px 30px 58px; grid-template-columns: minmax(170px, 28%) minmax(0, 1fr); gap: 12px; }
+  .mansur-chat { grid-column: 2; }
+  .mansur-blade { background: color-mix(in srgb, #031019 88%, transparent); }
+  .mansur-top { left: 30px; right: 30px; }
+  .mansur-footer { left: 30px; }
+}
+@media (max-width: 580px) {
+  .mansur-top { top: 20px; left: 15px; right: 15px; display: grid; gap: 8px; }
+  .mansur-top h1 { font-size: 17px; }
+  .mansur-settings { justify-content: start; gap: 7px; }
+  .mansur-settings .status, .mansur-toggle { font-size: 11px; }
+  .mansur-settings select { padding: 4px 6px; }
+  .mansur-workspace { inset: 103px 12px 42px; grid-template: minmax(81px, 23%) minmax(0, 1fr) / minmax(0, 1fr); gap: 8px; }
+  .mansur-chat { grid-column: 1; grid-row: 2; }
+  .mansur-hud .bl-head { min-height: 40px; }
+  .mansur-footer { left: 15px; bottom: 15px; }
+  .mansur-hud .corner { opacity: 0.3; }
 }

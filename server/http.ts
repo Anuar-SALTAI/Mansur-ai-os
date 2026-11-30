@@ -1,0 +1,223 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createReadStream, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
+import { localAccess } from './access.ts'
+import { CoreError, type MansurCore } from './core.ts'
+
+export const HOST = '127.0.0.1'
+const BODY_LIMIT = 24 * 1024
+const ID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+const isId = new RegExp(`^${ID}$`)
+const detailPath = new RegExp(`^${API}/conversations/(${ID})$`)
+const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
+const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cancel$`)
+
+const securityHeaders = {
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+}
+
+const statusByError: Record<ErrorCode, number> = {
+  unauthorized: 401, forbidden: 403, invalid_request: 400, body_limit: 413,
+  not_found: 404, busy: 409, conflict: 409, login_limited: 429,
+  provider_auth: 502, provider_rate_limit: 502, provider_unavailable: 502,
+  provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
+  connection_lost: 503,
+}
+
+function json(res: ServerResponse, status: number, payload: unknown) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(payload))
+}
+
+async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (Number(req.headers['content-length']) > BODY_LIMIT) throw new CoreError('body_limit')
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    throw new CoreError('invalid_request')
+  }
+  let length = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    length += chunk.length
+    if (length > BODY_LIMIT) throw new CoreError('body_limit')
+    chunks.push(chunk)
+  }
+  try {
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+  } catch {
+    throw new CoreError('invalid_request')
+  }
+  throw new CoreError('invalid_request')
+}
+
+function cursor(url: URL) {
+  const before = url.searchParams.get('before') ?? undefined
+  if (before !== undefined && !isId.test(before)) throw new CoreError('invalid_request')
+  return before
+}
+
+const assetTypes: Record<string, string> = {
+  js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  svg: 'image/svg+xml',
+}
+
+export function staticFiles(dist: string) {
+  const files = new Map<string, { path: string; type: string }>([
+    ['/', { path: join(dist, 'index.html'), type: 'text/html; charset=utf-8' }],
+  ])
+  for (const entry of readdirSync(join(dist, 'assets'), { withFileTypes: true })) {
+    const ext = /\.(js|css|svg)$/.exec(entry.name)?.[1]
+    if (!entry.isFile() || !ext || !/^[\w.-]+$/.test(entry.name)) continue
+    files.set(`/assets/${entry.name}`, { path: join(dist, 'assets', entry.name), type: assetTypes[ext] })
+  }
+  if (!statSync(join(dist, 'index.html')).isFile()) throw new Error('build_missing')
+  return files
+}
+
+type AuditEvent = 'login_ok' | 'unexpected_error'
+
+export function integrationApi(options: {
+  core: () => MansurCore
+  password: string
+  files?: ReturnType<typeof staticFiles>
+  audit?: (event: AuditEvent) => void
+}) {
+  const access = localAccess(options.password)
+  const server = createServer({
+    headersTimeout: 8_000, requestTimeout: 10_000, connectionsCheckingInterval: 1_000,
+    maxHeaderSize: 8 * 1024,
+  }, (req, res) => {
+    for (const [name, value] of Object.entries(securityHeaders)) res.setHeader(name, value)
+    void route(req, res).catch((error: unknown) => {
+      if (res.destroyed) return
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      const code = error instanceof CoreError ? error.code : 'server_error'
+      if (code === 'server_error') options.audit?.('unexpected_error')
+      if (!req.complete || code === 'body_limit') res.setHeader('Connection', 'close')
+      if (code === 'login_limited') res.setHeader('Retry-After', '60')
+      json(res, statusByError[code], { error: code })
+    })
+  })
+  server.maxConnections = 32
+  server.maxRequestsPerSocket = 100
+  server.setTimeout(70_000, (socket) => socket.destroy())
+
+  async function route(req: IncomingMessage, res: ServerResponse) {
+    const address = server.address()
+    if (!address || typeof address === 'string' || address.address !== HOST) throw new CoreError('forbidden')
+    const host = `${HOST}:${address.port}`
+    const origin = `http://${host}`
+    if (req.headers.host !== host || (req.headers.origin !== undefined && req.headers.origin !== origin)) {
+      throw new CoreError('forbidden')
+    }
+    if (!req.url?.startsWith('/') || req.url.startsWith('//')) throw new CoreError('invalid_request')
+    const url = new URL(req.url, origin)
+    if (url.origin !== origin) throw new CoreError('invalid_request')
+    const method = req.method
+
+    if (method === 'GET' || method === 'HEAD') {
+      const file = options.files?.get(url.pathname)
+      if (file) {
+        res.writeHead(200, { 'Content-Type': file.type })
+        if (method === 'HEAD') res.end()
+        else await pipeline(createReadStream(file.path), res)
+        return
+      }
+    }
+    if (!url.pathname.startsWith(API + '/')) throw new CoreError('not_found')
+    const fetchSite = req.headers['sec-fetch-site']
+    if ((fetchSite && fetchSite !== 'same-origin') || (method !== 'GET' && req.headers.origin !== origin)) {
+      throw new CoreError('forbidden')
+    }
+
+    if (method === 'POST' && url.pathname === API + '/session') {
+      const { password } = await body(req)
+      if (typeof password !== 'string' || password.length > 256) throw new CoreError('invalid_request')
+      const result = access.login(password)
+      if ('error' in result) throw new CoreError(result.error)
+      options.audit?.('login_ok')
+      json(res, 201, result)
+      return
+    }
+
+    const principal = access.authenticate(req.headers.authorization)
+    if (!principal) throw new CoreError('unauthorized')
+    const core = options.core()
+    if (method === 'GET' && url.pathname === API + '/provider') {
+      json(res, 200, core.providerStatus(principal))
+      return
+    }
+    if (url.pathname === API + '/conversations') {
+      if (method === 'GET') {
+        json(res, 200, core.list(principal, cursor(url)))
+        return
+      }
+      if (method === 'POST') {
+        json(res, 201, core.create(principal))
+        return
+      }
+    }
+    const detail = detailPath.exec(url.pathname)
+    if (detail && method === 'GET') {
+      json(res, 200, core.detail(principal, detail[1], cursor(url)))
+      return
+    }
+    if (detail && method === 'DELETE') {
+      core.delete(principal, detail[1])
+      res.writeHead(204).end()
+      return
+    }
+    const cancel = cancelPath.exec(url.pathname)
+    if (cancel && method === 'POST') {
+      core.cancel(principal, cancel[1], cancel[2])
+      res.writeHead(204).end()
+      return
+    }
+    const turns = turnsPath.exec(url.pathname)
+    if (turns && method === 'POST') {
+      const { turnId, text, locale } = await body(req)
+      if (typeof turnId !== 'string' || !isId.test(turnId) || typeof text !== 'string' ||
+        !text.trim() || text.length > MAX_MESSAGE || text.includes('\u0000') || !locales.includes(locale as Locale)) {
+        throw new CoreError('invalid_request')
+      }
+
+      const disconnect = new AbortController()
+      const closed = () => disconnect.abort()
+      res.once('close', closed)
+      if (res.destroyed) disconnect.abort()
+      try {
+        await core.run(principal, { conversationId: turns[1], turnId, text: text.trim(), locale: locale as Locale },
+          disconnect.signal, (event) => {
+            if (res.destroyed) return
+            if (event.type === 'started') {
+              res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
+            }
+            if (res.writableLength > 128 * 1024) {
+              disconnect.abort()
+              res.destroy()
+              return
+            }
+            res.write(JSON.stringify(event) + '\n')
+          })
+        res.end()
+      } finally {
+        res.off('close', closed)
+      }
+      return
+    }
+    throw new CoreError('not_found')
+  }
+
+  return server
+}
