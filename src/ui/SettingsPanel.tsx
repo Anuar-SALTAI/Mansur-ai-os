@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { cloudConsentModes, MOCK_MODEL, type CloudConsentMode, type ErrorCode, type Limits, type Locale, type Settings } from '../../shared/protocol'
+import { cloudConsentModes, isReplyProfile, MOCK_MODEL, replyProfiles, type CloudConsentMode, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings } from '../../shared/protocol'
 import { copy, errors } from '../i18n'
 
 function units(value: string, decimals: number) {
@@ -10,7 +10,7 @@ function units(value: string, decimals: number) {
 }
 
 export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
-  onDialogueConsent, onLimits, onReconcile }: {
+  onDialogueConsent, onReplyProfile, onLimits, onReconcile }: {
   locale: Locale
   model: string
   settings: Settings
@@ -21,12 +21,14 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   dialogueConsent: boolean
   onConsentMode: (mode: CloudConsentMode, confirmed: boolean) => Promise<boolean>
   onDialogueConsent?: (allowed: boolean) => Promise<boolean>
+  onReplyProfile: (profile: ReplyProfile) => Promise<boolean>
   onLimits: (limits: Limits) => Promise<boolean>
   onReconcile: (id: string, costNanos: number) => Promise<boolean>
 }) {
   const t = copy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
   const [chosen, setChosen] = useState<string>(MOCK_MODEL)
+  const [profile, setProfile] = useState(settings.replyProfile)
   const [consentMode, setConsentMode] = useState(settings.cloudConsentMode)
   const [standingConsent, setStandingConsent] = useState(false)
   const { billing } = settings
@@ -140,6 +142,23 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
             disabled={busy} onClick={() => void onDialogueConsent(!dialogueConsent)}>
             {dialogueConsent ? t.revokeDialogueConsent : t.allowDialogueConsent}
           </button>}
+        </form>
+
+        <form onSubmit={async (event) => {
+          event.preventDefault()
+          if (profile !== settings.replyProfile) setSaved(await onReplyProfile(profile))
+        }}>
+          <label htmlFor="reply-profile">{t.answerLength}</label>
+          <select id="reply-profile" value={profile} disabled={busy} onChange={(event) => {
+            if (isReplyProfile(event.target.value)) setProfile(event.target.value)
+            setSaved(false)
+          }}>
+            {Object.entries(replyProfiles).map(([id, tokens]) => (
+              <option key={id} value={id}>{t[id as ReplyProfile]} · {tokens.toLocaleString(locale === 'kk' ? 'kk-KZ' : 'ru-RU')}</option>
+            ))}
+          </select>
+          <p>{t.answerLengthHint}</p>
+          <button type="submit" className="bl-btn" disabled={busy || profile === settings.replyProfile}>{t.saveAnswerLength}</button>
         </form>
 
         <section aria-label={t.usage}>

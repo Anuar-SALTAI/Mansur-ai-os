@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
+import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type ReplyProfile, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
 import { CoreError } from './errors.ts'
 
@@ -30,6 +30,11 @@ const migrations = [
     owner_id TEXT PRIMARY KEY,
     mode TEXT NOT NULL CHECK (mode IN ('per-message', 'per-conversation', 'always'))
   );`,
+  `ALTER TABLE turns ADD COLUMN continued_from TEXT;
+  CREATE TABLE reply_preferences (
+    owner_id TEXT PRIMARY KEY,
+    profile TEXT NOT NULL CHECK (profile IN ('short', 'standard', 'detailed', 'deep'))
+  );`,
 ]
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed'
 type ConversationRow = Omit<Conversation, 'cloudTextAllowed'> & { cloudTextAllowed: number }
@@ -37,7 +42,7 @@ type ConversationRow = Omit<Conversation, 'cloudTextAllowed'> & { cloudTextAllow
 function savedConversation(row: ConversationRow): Conversation {
   return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error'
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom'
 const historyPage = 50
 
 export class Memory {
@@ -130,6 +135,17 @@ export class Memory {
     })
   }
 
+  replyProfile(owner: string): ReplyProfile {
+    const row = this.#db.prepare('SELECT profile FROM reply_preferences WHERE owner_id = ?')
+      .get(owner) as { profile: ReplyProfile } | undefined
+    return row?.profile ?? defaultReplyProfile
+  }
+
+  setReplyProfile(owner: string, profile: ReplyProfile) {
+    this.#db.prepare(`INSERT INTO reply_preferences (owner_id, profile) VALUES (?, ?)
+      ON CONFLICT(owner_id) DO UPDATE SET profile = excluded.profile`).run(owner, profile)
+  }
+
   cloudConsentMode(owner: string): CloudConsentMode {
     const row = this.#db.prepare('SELECT mode FROM cloud_consent WHERE owner_id = ?')
       .get(owner) as { mode: CloudConsentMode } | undefined
@@ -174,19 +190,33 @@ export class Memory {
       .get(conversationId, turnId) as Turn | undefined
   }
 
+  requireContinuation(conversationId: string, turnId: string) {
+    const latest = this.#db.prepare(`SELECT ${turnFields} FROM turns
+      WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 1`).get(conversationId) as Turn | undefined
+    if (latest?.id !== turnId || !canContinue(latest)) throw new CoreError('continuation_unavailable')
+  }
+
+  checkpoint(conversationId: string, turnId: string, output: string) {
+    this.#db.prepare("UPDATE turns SET output = ? WHERE conversation_id = ? AND id = ? AND status = 'running'")
+      .run(output, conversationId, turnId)
+  }
+
   start(owner: string, conversationId: string, turnId: string, input: string, locale: Locale, personaVersion: string,
-    reservation?: Reservation, confirmed = false) {
+    { reservation, confirmed = false, continuedFrom }: {
+      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string
+    } = {}) {
     return this.#transaction(() => {
       if (this.getTurn(conversationId, turnId)) throw new CoreError('conflict')
       // The policy may have changed while the provider counted tokens.
       if (reservation) this.requireCloudConsent(owner, conversationId, confirmed)
+      if (continuedFrom) this.requireContinuation(conversationId, continuedFrom)
       const chargeId = reservation && this.billing.reserve(owner, conversationId, turnId, reservation)
       const touched = this.#db.prepare(`UPDATE conversations SET
         title = coalesce(title, ?), updated_at = ? WHERE id = ? AND owner_id = ?`)
         .run(Array.from(input.replace(/\s+/g, ' ')).slice(0, 72).join(''), Date.now(), conversationId, owner)
       if (touched.changes !== 1) throw new Error('conversation_scope')
-      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version)
-        VALUES (?, ?, ?, 'running', ?, ?)`).run(turnId, conversationId, input, locale, personaVersion)
+      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from)
+        VALUES (?, ?, ?, 'running', ?, ?, ?)`).run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null)
       return chargeId
     })
   }
@@ -201,7 +231,8 @@ export class Memory {
   }
 
   context(conversationId: string) {
-    return this.#db.prepare(`SELECT input, output FROM turns WHERE conversation_id = ?
-      AND status = 'completed' ORDER BY sequence DESC LIMIT 12`).all(conversationId) as { input: string; output: string }[]
+    return this.#db.prepare(`SELECT input, output, status, error FROM turns WHERE conversation_id = ?
+      AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY sequence DESC LIMIT 12`)
+      .all(conversationId) as Pick<Turn, 'input' | 'output' | 'status' | 'error'>[]
   }
 }

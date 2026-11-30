@@ -448,8 +448,8 @@ test('concurrent connections cannot exceed the budget; the committed reservation
     assert.equal(generations, 1)
     assert.deepEqual(await replies.find((reply) => reply.status === 409)?.json(), { error: 'budget_limit' })
     const report = await (await b.call('/settings', { token: tb })).json() as Settings
-    assert.equal(report.billing.pendingNanos, 5_700_000)
-    assert.equal(report.billing.remainingNanos, 4_300_000)
+    assert.equal(report.billing.pendingNanos, 7_048_000)
+    assert.equal(report.billing.remainingNanos, 2_952_000)
     complete.resolve()
     await replies.find((reply) => reply.status === 200)?.text()
   } finally {
@@ -468,7 +468,7 @@ test('insufficient per-request, day or month budget blocks paid generation', asy
     method: 'POST', token, body: { model: terra, cloudConsent: true },
   })).json() as Conversation
   for (const key of ['requestCents', 'dayCents', 'monthCents']) {
-    const limits = { requestCents: 8, dayCents: 8, monthCents: 8, [key]: 6 }
+    const limits = { requestCents: 9, dayCents: 9, monthCents: 9, [key]: 8 }
     assert.equal((await call('/settings', { method: 'PUT', token, body: limits })).status, 200)
     assert.deepEqual(await (await send(token, thread.id, randomUUID(), 'Тест', true)).json(), { error: 'budget_limit' })
   }
@@ -498,7 +498,7 @@ test('known upstream rejections release a reservation; failures with unknown usa
   assert.equal(generationCalls, outcomes.length)
   const { billing } = await (await call('/settings', { token })).json() as Settings
   assert.equal(billing.pending.length, 2)
-  assert.equal(billing.pendingNanos, 1_450_000)
+  assert.equal(billing.pendingNanos, 4_146_000)
   assert.equal(billing.day.costNanos, 28450)
   assert.equal(billing.pending.at(-1)?.providerRequestId, 'req_synthetic_reference')
   assert.doesNotMatch(JSON.stringify({ billing, audit }), /synthetic-test-key/)
@@ -509,7 +509,7 @@ test('known upstream rejections release a reservation; failures with unknown usa
   })
   assert.equal(reconciled.status, 200)
   const after = (await reconciled.json() as Settings).billing
-  assert.equal(after.pendingNanos, 725_000)
+  assert.equal(after.pendingNanos, 2_073_000)
   assert.equal(after.day.costNanos, 29_350)
 })
 
@@ -532,7 +532,7 @@ test('cloud cancellation keeps the reservation and releases the turn slot', asyn
   assert.equal((await call(`/conversations/${thread.id}/turns/${turn}/cancel`, { method: 'POST', token })).status, 204)
   assert.match(await active.text(), /"status":"cancelled"/)
   const report = await (await call('/settings', { token })).json() as Settings
-  assert.equal(report.billing.pendingNanos, 725_000)
+  assert.equal(report.billing.pendingNanos, 2_073_000)
   assert.equal(report.billing.pending.length, 1)
   assert.match(await (await send(token, await create(token), randomUUID())).text(), /"status":"completed"/)
 })
@@ -708,4 +708,131 @@ test('revocation during token counting prevents generation and leaves no reserva
   assert.equal(configuration.billing.day.costNanos, 0)
   const detail = await (await client.call(`/conversations/${thread.id}`, { token })).json() as ConversationDetail
   assert.equal(detail.turns.length, 0)
+})
+
+test('long partial output retains its cause and tail, with a separately metered continuation', async (t) => {
+  const cutoff = 'Соңғы көрінген сөз тіркесі'
+  const partial = 'Қазақша ұзын мәтін. '.repeat(2_000) + cutoff
+  const requests: { instructions: string; input: { role: string; content: string }[]; max_output_tokens: number }[] = []
+  const reserves: number[] = []
+  const generationStarted = Promise.withResolvers<void>()
+  const finishFirst = Promise.withResolvers<void>()
+  let generations = 0
+  const cloud = localOpenAI(async (url, init) => {
+    requests.push(JSON.parse(String(init?.body)))
+    if (String(url).endsWith('/input_tokens')) return tokenCount(100)
+    const first = ++generations === 1
+    if (first) {
+      generationStarted.resolve()
+      await finishFirst.promise
+    }
+    const output = first ? partial : ' әрі қарай жалғасады.'
+    const outputTokens = first ? 8192 : 100
+    const stream = [
+      { type: 'response.output_text.delta', delta: output },
+      { type: first ? 'response.incomplete' : 'response.completed', response: {
+        model: terra, service_tier: 'default',
+        incomplete_details: first ? { reason: 'max_output_tokens' } : null,
+        usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 },
+          output_tokens: outputTokens, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 100 + outputTokens },
+      } },
+    ]
+    return new Response(stream.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } })
+  }, [terra])
+  const client = await fixture(t, { cloud, timeout: 5_000 })
+  const token = await client.signIn()
+  const byPath = (path: string) => client.call(path, { token })
+  const saveProfile = (profile: string) => client.call('/settings/reply-profile', { method: 'PUT', token, body: { profile } })
+  assert.equal(((await (await byPath('/settings')).json()) as Settings).replyProfile, 'standard')
+  assert.equal((await client.call('/settings/reply-profile', { method: 'PUT', body: { profile: 'deep' } })).status, 401)
+  assert.equal((await saveProfile('unlimited')).status, 400)
+  assert.equal((await saveProfile('detailed')).status, 200)
+  const thread = await (await client.call('/conversations', { method: 'POST', token,
+    body: { model: terra, cloudConsent: true } })).json() as Conversation
+  const turnId = randomUUID()
+  const turns = `/conversations/${thread.id}/turns`
+  const firstBody = { turnId, text: 'Қазақша толық түсіндір', locale: 'kk', cloudConsent: true }
+  const first = client.call(turns, { method: 'POST', token, body: firstBody })
+  let firstReply: Response
+  try {
+    await generationStarted.promise
+    const { billing } = await (await byPath('/settings')).json() as Settings
+    reserves.push(billing.pendingNanos)
+  } finally {
+    finishFirst.resolve()
+  }
+  firstReply = await first
+  const interrupted = events(await firstReply.text())
+  assert.equal(interrupted.filter((event) => event.type === 'delta').map((event) => event.delta).join(''), partial)
+  assert.deepEqual(interrupted.at(-1), { type: 'finished', conversationId: thread.id, turnId, status: 'failed', error: 'output_token_limit' })
+  assert.deepEqual(reserves, [41_210_000])
+  assert.equal(requests[1].max_output_tokens, 8192)
+
+  const stored = await (await byPath(`/conversations/${thread.id}`)).json() as ConversationDetail
+  assert.equal(stored.turns[0].output, partial)
+  assert.equal(stored.turns[0].error, 'output_token_limit')
+
+  const resume = (confirmed: boolean, continuedFrom = turnId) => client.call(turns, { method: 'POST', token,
+    body: { turnId: randomUUID(), continuedFrom, locale: 'kk', cloudConsent: confirmed } })
+  assert.equal((await resume(false)).status, 403)
+  assert.equal((await resume(true, randomUUID())).status, 409)
+  assert.equal(requests.length, 2)
+  assert.equal((await saveProfile('deep')).status, 200)
+  assert.deepEqual(await (await resume(true)).json(), { error: 'budget_limit' })
+  assert.equal(requests.length, 2)
+  const limits = await client.call('/settings', { method: 'PUT', token, body: { requestCents: 9, dayCents: 100, monthCents: 500 } })
+  assert.equal(limits.status, 200)
+
+  const continued = await resume(true)
+  assert.match(await continued.text(), /"status":"completed"/)
+  assert.equal(generations, 2)
+  assert.equal(requests[3].max_output_tokens, 16_384)
+  assert.deepEqual(requests[2].input, requests[3].input)
+  assert.match(requests[3].instructions, /reason: output_token_limit/)
+  assert.match(requests[3].instructions, /Do not repeat/)
+  assert.equal(requests[3].input[0].content, firstBody.text)
+  assert.ok(requests[3].input[1].content.endsWith(cutoff))
+  assert.ok(requests[3].input[1].content.length < partial.length)
+  assert.equal(requests[3].input.at(-1)?.content, 'Жауапты жалғастыру')
+  const after = await (await byPath(`/conversations/${thread.id}`)).json() as ConversationDetail
+  assert.equal(after.turns[1].continuedFrom, turnId)
+  assert.equal(after.turns[1].output, ' әрі қарай жалғасады.')
+  assert.equal(after.turns[0].status, 'failed')
+  assert.equal((await resume(true)).status, 409)
+  const { billing } = await (await byPath('/settings')).json() as Settings
+  assert.equal(billing.pendingNanos, 0)
+  assert.equal(billing.month.usage.output, 8292)
+  assert.equal(billing.month.costNanos, 41_660_000)
+})
+
+test('a manually typed follow-up sees the saved partial answer and the network cause', async (t) => {
+  const notices: string[] = []
+  const inputs: { role: string; content: string }[][] = []
+  const terminal = 'data: {"type":"response.output_text.delta","delta":"Полученный фрагмент."}\n\n'
+  let generations = 0
+  const cloud = localOpenAI(async (url, init) => {
+    if (String(url).endsWith('/input_tokens')) return tokenCount()
+    const body = JSON.parse(String(init?.body))
+    notices.push(body.instructions)
+    inputs.push(body.input)
+    if (++generations === 1) return new Response(terminal, { headers: { 'Content-Type': 'text/event-stream' } })
+    return completion(luna)
+  })
+  const client = await fixture(t, { cloud })
+  const token = await client.signIn()
+  const thread = await cloudConversation(client, token)
+  const first = await client.send(token, thread.id, randomUUID(), 'Объясни подробно', true)
+  assert.match(await first.text(), /"error":"provider_connection"/)
+  const next = await client.send(token, thread.id, randomUUID(), 'Почему ты остановился?', true)
+  assert.match(await next.text(), /"status":"completed"/)
+  assert.match(notices[1], /reason: provider_connection/)
+  assert.deepEqual(inputs[1], [
+    { role: 'user', content: 'Объясни подробно' },
+    { role: 'assistant', content: 'Полученный фрагмент.' },
+    { role: 'user', content: 'Почему ты остановился?' },
+  ])
+  const { billing } = await (await client.call('/settings', { token })).json() as Settings
+  assert.equal(generations, 2)
+  assert.equal(billing.pendingNanos, 2_073_000)
 })

@@ -1,12 +1,16 @@
 import OpenAI from 'openai'
 import type { Response, ResponseUsage } from 'openai/resources/responses/responses'
-import type { Usage } from '../../shared/protocol.ts'
-import { MAX_CLOUD_OUTPUT_TOKENS } from '../tariffs.ts'
+import type { TurnError, Usage } from '../../shared/protocol.ts'
 import { ProviderError, type MeteredProvider, type ModelRequest, type RequestAccounting } from './model.ts'
 
 function upstreamError(error: unknown): never {
   if (error instanceof ProviderError) throw error
+  if (error instanceof OpenAI.APIConnectionTimeoutError) throw new ProviderError('timeout')
+  if (error instanceof OpenAI.APIConnectionError || error instanceof TypeError) {
+    throw new ProviderError('provider_connection')
+  }
   if (error instanceof OpenAI.APIError) {
+    if (error.status === 408 || error.status === 504) throw new ProviderError('timeout')
     if (error.status === 404 || (error.status === 400 && error.code === 'model_not_found')) throw new ProviderError('provider_model', true)
     if (error.status === 401 || error.status === 403) throw new ProviderError('provider_auth', true)
     if (error.status === 429) {
@@ -15,6 +19,26 @@ function upstreamError(error: unknown): never {
     if (error.status === 400 || error.status === 422) throw new ProviderError('provider_unavailable', true)
   }
   throw new ProviderError('provider_unavailable')
+}
+
+function incompleteError(reason: Response['incomplete_details']): TurnError {
+  switch (reason?.reason) {
+    case 'max_output_tokens': return 'output_token_limit'
+    case 'max_messages': return 'provider_message_limit'
+    case 'content_filter': return 'provider_filtered'
+    default: return 'provider_incomplete'
+  }
+}
+
+function failedError(code?: string | null): TurnError {
+  switch (code) {
+    case 'rate_limit_exceeded': return 'provider_rate_limit'
+    case 'vector_store_timeout': return 'timeout'
+    case 'bio_policy':
+    case 'misalignment_policy_violation':
+    case 'content_filter': return 'provider_filtered'
+    default: return 'provider_unavailable'
+  }
 }
 
 function unpackUsage(usage: ResponseUsage): Usage | undefined {
@@ -78,7 +102,7 @@ export class OpenAIProvider implements MeteredProvider {
         background: false,
         service_tier: 'default',
         prompt_cache_options: { ttl: '30m' },
-        max_output_tokens: MAX_CLOUD_OUTPUT_TOKENS,
+        max_output_tokens: request.maxOutputTokens,
       }, { signal: request.signal, headers: accounting ? { 'X-Client-Request-Id': accounting.clientRequestId } : undefined })
         .withResponse()
       if (requestId) accounting?.onRequestId(requestId)
@@ -90,11 +114,12 @@ export class OpenAIProvider implements MeteredProvider {
         }
         if (event.type === 'response.incomplete' || event.type === 'response.failed') {
           this.#usage(event.response, accounting?.onUsage)
-          throw new ProviderError(event.type === 'response.incomplete' ? 'provider_incomplete' : 'provider_unavailable')
+          throw new ProviderError(event.type === 'response.incomplete'
+            ? incompleteError(event.response?.incomplete_details) : failedError(event.response?.error?.code))
         }
-        if (event.type === 'error') throw new ProviderError('provider_unavailable')
+        if (event.type === 'error') throw new ProviderError(failedError(event.code))
       }
-      throw new ProviderError('provider_incomplete')
+      throw new ProviderError('provider_connection')
     } catch (error) {
       if (request.signal.aborted) throw error
       upstreamError(error)

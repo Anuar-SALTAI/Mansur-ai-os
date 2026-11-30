@@ -1,4 +1,4 @@
-import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type TurnEvent } from '../shared/protocol'
+import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
 export class ApiError extends Error {
   readonly code: ErrorCode
@@ -39,6 +39,9 @@ export async function login(password: string) {
 export function conversationApi(token: string) {
   return {
     settings: async () => (await request('/settings', token)).json() as Promise<Settings>,
+    replyProfile: async (profile: ReplyProfile) => (await request('/settings/reply-profile', token, {
+      method: 'PUT', body: JSON.stringify({ profile }),
+    })).json() as Promise<Settings>,
     setCloudConsentMode: async (mode: CloudConsentMode, confirmed: boolean) => (await request('/settings/cloud-consent', token, {
       method: 'PUT', body: JSON.stringify({ mode, confirmed }),
     })).json() as Promise<Settings>,
@@ -61,9 +64,9 @@ export function conversationApi(token: string) {
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text, locale, cloudConsent }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

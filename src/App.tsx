@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { MAX_MESSAGE, MOCK_MODEL, type Locale, type Turn } from '../shared/protocol'
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
+import { canContinue, continuationText, MAX_MESSAGE, MOCK_MODEL, type Locale, type Turn } from '../shared/protocol'
 import { copy, errors, statusText } from './i18n'
 import { Scene } from './scene/Scene'
 import { useStore } from './store'
@@ -9,6 +9,7 @@ import { Boot } from './ui/Boot'
 import { Hud } from './ui/Hud'
 import { SettingsPanel } from './ui/SettingsPanel'
 
+const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
 function TurnPair({ turn, locale }: { turn: Turn; locale: Locale }) {
@@ -18,7 +19,9 @@ function TurnPair({ turn, locale }: { turn: Turn; locale: Locale }) {
       <div className="mansur-message mansur-user"><span>{t.user}</span><p>{turn.input}</p></div>
       <div className="mansur-message">
         <span>{t.assistant}</span>
-        {turn.output && <p>{turn.output}</p>}
+        {turn.output && (turn.status === 'running' ? <p>{turn.output}</p> : (
+          <Suspense fallback={<p>{turn.output}</p>}><ReplyMarkdown text={turn.output} /></Suspense>
+        ))}
         {turn.status !== 'completed' && (
           <div className="mansur-turn-state">
             {turn.error ? errors[locale][turn.error] : statusText[locale][turn.status]}
@@ -51,6 +54,8 @@ export default function App() {
     || (consentMode === 'per-message' && cloudConsent)
   const canSend = !cloud || (cloudAuthorized && chat.settings?.cloud !== 'disabled')
   const active = chat.active?.conversationId === id ? chat.active : null
+  const latest = chat.detail?.turns.at(-1)
+  const continuation = cloud && canContinue(latest) ? latest : undefined
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -82,6 +87,13 @@ export default function App() {
     void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent).then((ok) => {
       if (!ok) setDraft((current) => current || text)
     })
+  }
+
+  function continueReply() {
+    if (!continuation || chat.busy || !canSend) return
+    follow.current = true
+    setCloudConsent(false)
+    void chat.send(continuationText[locale], cloud && consentMode === 'per-message' && cloudConsent, continuation.id)
   }
 
   return (
@@ -184,6 +196,8 @@ export default function App() {
                 {active ? <button type="button" className="mansur-primary" disabled={chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
                   : <button type="submit" className="mansur-primary" disabled={chat.busy || deleting || !draft.trim() || !canSend}>{t.send}</button>}
+                {continuation && !active && <button type="button" className="bl-btn mansur-continue"
+                  disabled={chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
             </Blade>
           </main>
@@ -208,7 +222,7 @@ export default function App() {
           return saved
         }}
         onDialogueConsent={id && cloud ? (allowed) => chat.setConversationConsent(id, allowed) : undefined}
-        onLimits={chat.saveLimits} onReconcile={chat.reconcile} />}
+        onReplyProfile={chat.saveReplyProfile} onLimits={chat.saveLimits} onReconcile={chat.reconcile} />}
     </>
   )
 }

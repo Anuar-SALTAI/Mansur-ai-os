@@ -8,6 +8,15 @@ export type Locale = typeof locales[number]
 export const cloudConsentModes = ['per-message', 'per-conversation', 'always'] as const
 export type CloudConsentMode = typeof cloudConsentModes[number]
 
+export const replyProfiles = { short: 1_000, standard: 4_096, detailed: 8_192, deep: 16_384 } as const
+export type ReplyProfile = keyof typeof replyProfiles
+export const defaultReplyProfile: ReplyProfile = 'standard'
+export function isReplyProfile(value: unknown): value is ReplyProfile {
+  return typeof value === 'string' && Object.hasOwn(replyProfiles, value)
+}
+
+export const continuationText = { ru: 'Продолжить ответ', kk: 'Жауапты жалғастыру' } as const
+
 export type TurnStatus = 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted'
 export type TurnError =
   | 'provider_auth'
@@ -16,6 +25,10 @@ export type TurnError =
   | 'provider_model'
   | 'provider_unavailable'
   | 'provider_incomplete'
+  | 'provider_connection'
+  | 'provider_filtered'
+  | 'provider_message_limit'
+  | 'output_token_limit'
   | 'timeout'
   | 'response_limit'
   | 'server_error'
@@ -34,6 +47,7 @@ export type ErrorCode = TurnError
   | 'cloud_consent'
   | 'model_not_allowed'
   | 'price_unknown'
+  | 'continuation_unavailable'
 
 export type Conversation = {
   id: string
@@ -52,6 +66,12 @@ export type Turn = {
   output: string
   status: TurnStatus
   error: TurnError | null
+  continuedFrom: string | null
+}
+
+export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output'> | undefined): boolean {
+  return Boolean(turn && (turn.status === 'failed' || turn.status === 'cancelled' || turn.status === 'interrupted')
+    && turn.error !== 'provider_filtered' && turn.output.trim())
 }
 
 export type ConversationDetail = { conversation: Conversation; turns: Turn[]; hasOlder: boolean }
@@ -75,7 +95,7 @@ export type UsageReport = {
   last: { model: string; costNanos: number | null; usage: Usage | null } | null
 }
 export type Settings = {
-  models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; billing: UsageReport
+  models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; replyProfile: ReplyProfile; billing: UsageReport
 }
 
 export type TurnEvent = (

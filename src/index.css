@@ -2089,3 +2089,15 @@ kbd {
   .mansur-model-content { padding: 10px; }
   .mansur-model-grid { grid-template-columns: 1.1fr 1fr; }
 }
+
+.mansur-continue { grid-column: 1 / -1; justify-self: start; }
+.mansur-markdown { overflow-x: auto; overflow-wrap: anywhere; }
+.mansur-markdown p { white-space: normal; }
+.mansur-markdown h1, .mansur-markdown h2, .mansur-markdown h3,
+.mansur-markdown h4, .mansur-markdown h5, .mansur-markdown h6 {
+  margin: .65em 0 .3em; line-height: 1.3; font-size: 1.12em;
+}
+.mansur-markdown ul, .mansur-markdown ol { padding-inline-start: 1.5em; }
+.mansur-markdown pre { margin: .6em 0; padding: .65em; overflow-x: auto; background: #06121b; white-space: pre; }
+.mansur-markdown table { margin: .6em 0; border-collapse: collapse; }
+.mansur-markdown th, .mansur-markdown td { border: 1px solid #3c626c; padding: .25em .5em; }

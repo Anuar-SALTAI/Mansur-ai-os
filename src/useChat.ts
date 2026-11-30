@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type Turn } from '../shared/protocol'
+import { MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
 import { useStore } from './store'
 import { BOOT_DURATION } from './ui/Boot'
@@ -115,7 +115,7 @@ export function useChat(locale: Locale) {
     setDetail({ ...page, turns: [...page.turns, ...detail.turns] })
   })
 
-  const send = (text: string, consent: boolean) => run(async () => {
+  const send = (text: string, consent: boolean, continuedFrom?: string) => run(async () => {
     const api = client.current
     if (!api) return
     const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
@@ -124,7 +124,7 @@ export function useChat(locale: Locale) {
     const turnId = crypto.randomUUID()
     const current = { conversationId: id, turnId, abort: new AbortController(), started: false }
     pending.current = current
-    let turn: Turn = { id: turnId, conversationId: id, input: text, output: '', status: 'running', error: null }
+    let turn: Turn = { id: turnId, conversationId: id, input: text, output: '', status: 'running', error: null, continuedFrom: continuedFrom ?? null }
     setActive(turn)
     setPhase('thinking')
     try {
@@ -137,7 +137,7 @@ export function useChat(locale: Locale) {
         }
         if (event.type === 'finished') turn = { ...turn, status: event.status, error: event.error }
         setActive(turn)
-      })
+      }, continuedFrom)
       const finalTurn = turn
       setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
     } catch (failure) {
@@ -197,6 +197,10 @@ export function useChat(locale: Locale) {
     updateConversationConsent(id, consent.cloudTextAllowed)
   })
 
+  const saveReplyProfile = (profile: ReplyProfile) => run(async () => {
+    if (client.current) setSettings(await client.current.replyProfile(profile))
+  })
+
   const saveLimits = (limits: Limits) => run(async () => {
     if (client.current) setSettings(await client.current.limits(limits))
   })
@@ -206,5 +210,5 @@ export function useChat(locale: Locale) {
   })
 
   return { settings, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
-    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveLimits, reconcile }
+    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
 }

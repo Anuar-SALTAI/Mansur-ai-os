@@ -4,6 +4,7 @@ export type ModelMessage = Readonly<{ role: 'user' | 'assistant'; content: strin
 export type ModelRequest = Readonly<{
   instructions: string
   locale: Locale
+  maxOutputTokens: number
   messages: readonly ModelMessage[]
   signal: AbortSignal
 }>

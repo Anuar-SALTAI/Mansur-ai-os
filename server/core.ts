@@ -1,23 +1,26 @@
-import { cloudConsentModes, MOCK_MODEL, type CloudState, type Locale, type ProviderStatus, type Settings,
+import { cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings,
   type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
 import { permits, type Operation, type Principal } from './access.ts'
 import { validLimits, type Reservation, type Settlement } from './billing.ts'
+import { buildContext } from './context.ts'
 import { CoreError } from './errors.ts'
 import type { Memory } from './memory.ts'
 import { persona } from './persona.ts'
-import { ProviderError, type ModelMessage, type ModelRequest } from './providers/model.ts'
+import { ProviderError, type ModelRequest } from './providers/model.ts'
 import type { CloudRoute, ModelRouter } from './providers/router.ts'
-import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, usageCost } from './tariffs.ts'
+import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from './tariffs.ts'
 
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
   finished: Promise<void>
 }
 
-const RESPONSE_LIMIT = 16_000
-const CONTEXT_LIMIT = 24_000
+const RESPONSE_LIMIT = 256 * 1024
+const STREAM_CHUNK = 8 * 1024
+const CHECKPOINT_INTERVAL = 1_000
+const replyTimeout: Record<ReplyProfile, number> = { short: 90_000, standard: 180_000, detailed: 360_000, deep: 600_000 }
 
 async function withAbort<T>(work: () => Promise<T>, signal: AbortSignal) {
   signal.throwIfAborted()
@@ -40,11 +43,11 @@ function check(principal: Principal, operation: Operation) {
 export class MansurCore {
   readonly #memory: Memory
   readonly #router: ModelRouter
-  readonly #timeoutMs: number
+  readonly #timeoutMs: number | undefined
   #cloud: CloudState
   #active: ActiveTurn | undefined
 
-  constructor(memory: Memory, router: ModelRouter, timeoutMs = 60_000) {
+  constructor(memory: Memory, router: ModelRouter, timeoutMs?: number) {
     this.#memory = memory
     this.#router = router
     this.#timeoutMs = timeoutMs
@@ -59,13 +62,21 @@ export class MansurCore {
   settings(principal: Principal): Settings {
     check(principal, 'settings:read')
     return { models: this.#router.options(), cloud: this.#cloud,
-      cloudConsentMode: this.#memory.cloudConsentMode(principal.userId), billing: this.#memory.billing.report(principal.userId) }
+      cloudConsentMode: this.#memory.cloudConsentMode(principal.userId),
+      replyProfile: this.#memory.replyProfile(principal.userId), billing: this.#memory.billing.report(principal.userId) }
   }
 
   setLimits(principal: Principal, values: Record<string, unknown>) {
     check(principal, 'settings:write')
     if (!validLimits(values)) throw new CoreError('invalid_request')
     this.#memory.billing.setLimits(principal.userId, values)
+    return this.settings(principal)
+  }
+
+  setReplyProfile(principal: Principal, values: Record<string, unknown>) {
+    check(principal, 'settings:write')
+    if (!isReplyProfile(values.profile)) throw new CoreError('invalid_request')
+    this.#memory.setReplyProfile(principal.userId, values.profile)
     return this.settings(principal)
   }
 
@@ -152,7 +163,8 @@ export class MansurCore {
     const now = Date.now()
     const initialTariff = currentTariff(route.id, now)
     if (!initialTariff) throw new CoreError('price_unknown')
-    this.#memory.billing.check(owner, maximumCost(initialTariff, 0), now)
+    const lowerOutputLimit = outputTokenLimit(initialTariff, MAX_CLOUD_INPUT_TOKENS, request.maxOutputTokens)
+    this.#memory.billing.check(owner, maximumCost(initialTariff, 0, lowerOutputLimit), now)
     let count: number
     try {
       const client = route.client
@@ -170,19 +182,22 @@ export class MansurCore {
     const openedAt = Date.now()
     const tariff = currentTariff(route.id, openedAt)
     if (!tariff) throw new CoreError('price_unknown')
+    const maxOutputTokens = outputTokenLimit(tariff, count, request.maxOutputTokens)
+    if (maxOutputTokens < 16) throw new CoreError('invalid_request')
     const reservation: Reservation = { model: route.id, tariffVersion: tariff.version,
-      maxNanos: maximumCost(tariff, count), openedAt }
-    return { tariff, reservation }
+      maxNanos: maximumCost(tariff, count, maxOutputTokens), openedAt }
+    return { tariff, reservation, count, maxOutputTokens }
   }
 
   async run(
     principal: Principal,
     input: TurnInput,
     transportSignal: AbortSignal,
-    emit: (event: TurnEvent) => void,
+    emit: (event: TurnEvent) => void | Promise<void>,
   ) {
     check(principal, 'turn:start')
-    const { conversationId, turnId, text, locale } = input
+    const { conversationId, turnId, locale, continuedFrom } = input
+    const text = continuedFrom ? continuationText[locale] : input.text
     const conversation = this.#memory.find(principal.userId, conversationId)
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
@@ -192,21 +207,21 @@ export class MansurCore {
     if (route.provider !== 'mock') this.#memory.requireCloudConsent(principal.userId, conversationId, confirmed)
     transportSignal.throwIfAborted()
 
-    const messages: ModelMessage[] = [{ role: 'user', content: text }]
-    let budget = CONTEXT_LIMIT - text.length
-    for (const pair of this.#memory.context(conversationId)) {
-      budget -= pair.input.length + pair.output.length
-      if (budget < 0) break
-      messages.unshift({ role: 'user', content: pair.input }, { role: 'assistant', content: pair.output })
+    if (continuedFrom) {
+      if (route.provider === 'mock') throw new CoreError('continuation_unavailable')
+      this.#memory.requireContinuation(conversationId, continuedFrom)
     }
-
+    const context = buildContext(this.#memory.context(conversationId), text, Boolean(continuedFrom))
+    const profile = this.#memory.replyProfile(principal.userId)
     const controller = new AbortController()
     const finish = Promise.withResolvers<void>()
     this.#active = { userId: principal.userId, conversationId, turnId, controller, finished: finish.promise }
-    const deadline = AbortSignal.timeout(this.#timeoutMs)
+    const deadline = AbortSignal.timeout(this.#timeoutMs ?? (route.provider === 'mock' ? 60_000 : replyTimeout[profile]))
     const signal = AbortSignal.any([controller.signal, transportSignal, deadline])
-    const request: ModelRequest = { messages, locale, instructions: persona.instructions(locale), signal }
+    const instructions = [persona.instructions(locale), context.instructions].filter(Boolean).join('\n\n')
+    const request: ModelRequest = { messages: context.messages, locale, instructions, signal, maxOutputTokens: replyProfiles[profile] }
     let output = ''
+    let lastCheckpoint = Date.now()
     let status: Exclude<TurnStatus, 'running'> = 'completed'
     let failure: TurnError | null = null
     let iterator: AsyncIterator<string> | undefined
@@ -216,14 +231,17 @@ export class MansurCore {
     try {
       const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request)
       signal.throwIfAborted()
-      const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, quote?.reservation, confirmed)
+      const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, {
+        reservation: quote?.reservation, confirmed, continuedFrom,
+      })
       started = true
       if (quote) settlement = 'released'
       try {
         emit({ type: 'started', conversationId, turnId })
         signal.throwIfAborted()
         if (quote) settlement = 'unconfirmed'
-        const stream = route.client.stream(request, chargeId ? {
+        const generation = quote ? { ...request, maxOutputTokens: quote.maxOutputTokens } : request
+        const stream = route.client.stream(generation, chargeId ? {
           clientRequestId: chargeId,
           onRequestId: (id) => this.#memory.billing.noteRequest(chargeId, id),
           onUsage: (reported) => { usage = reported },
@@ -234,28 +252,44 @@ export class MansurCore {
           signal.throwIfAborted()
           if (chunk.done) break
           if (!chunk.value) continue
-          if (output.length + chunk.value.length > RESPONSE_LIMIT) throw new ProviderError('response_limit')
-          output += chunk.value
-          emit({ type: 'delta', conversationId, turnId, delta: chunk.value })
+          const available = RESPONSE_LIMIT - output.length
+          const visible = chunk.value.slice(0, available)
+          for (let offset = 0; offset < visible.length; offset += STREAM_CHUNK) {
+            const delta = visible.slice(offset, offset + STREAM_CHUNK)
+            output += delta
+            const drained = emit({ type: 'delta', conversationId, turnId, delta })
+            if (drained) await withAbort(() => drained, signal)
+            signal.throwIfAborted()
+          }
+          const now = Date.now()
+          if (now - lastCheckpoint >= CHECKPOINT_INTERVAL) {
+            this.#memory.checkpoint(conversationId, turnId, output)
+            lastCheckpoint = now
+          }
+          if (visible.length < chunk.value.length) throw new ProviderError('response_limit')
         }
         if (!output.trim()) throw new ProviderError('provider_incomplete')
         if (quote) this.#cloud = 'available'
       } catch (error) {
         if (quote && error instanceof ProviderError && error.rejected) settlement = 'released'
-        if (controller.signal.aborted || transportSignal.aborted) {
+        if (controller.signal.aborted) {
           status = 'cancelled'
         } else {
           status = 'failed'
-          failure = deadline.aborted ? 'timeout'
+          failure = transportSignal.aborted ? 'provider_connection' : deadline.aborted ? 'timeout'
             : error instanceof ProviderError ? error.code : 'provider_unavailable'
-          if (quote) this.#cloud = 'error'
+          if (quote) this.#cloud = failure === 'output_token_limit' || failure === 'provider_filtered'
+            || failure === 'provider_message_limit' || failure === 'provider_incomplete' ? 'available' : 'error'
         }
       } finally {
         if (quote && usage) {
-          const costNanos = usageCost(quote.tariff, usage)
+          const costNanos = usageCost(quote.tariff, usage, quote.count, quote.maxOutputTokens)
           if (costNanos !== undefined) settlement = { costNanos, usage }
         }
       }
+    } catch (error) {
+      if (deadline.aborted && !(error instanceof CoreError)) throw new CoreError('timeout')
+      throw error
     } finally {
       controller.abort()
       if (iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
