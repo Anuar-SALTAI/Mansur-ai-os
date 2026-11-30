@@ -1,0 +1,172 @@
+import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { MAX_BUDGET_CENTS, type Limits, type PendingCharge, type Spending, type Usage, type UsageReport } from '../shared/protocol.ts'
+import { CoreError } from './errors.ts'
+import { NANOS_PER_CENT } from './tariffs.ts'
+
+export const billingMigration = `
+  CREATE TABLE usage_limits (
+    owner_id TEXT PRIMARY KEY,
+    request_cents INTEGER NOT NULL,
+    day_cents INTEGER NOT NULL,
+    month_cents INTEGER NOT NULL
+  );
+  CREATE TABLE model_charges (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    tariff_version TEXT NOT NULL,
+    opened_at INTEGER NOT NULL,
+    reserved_nanos INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('reserved','unconfirmed','settled','reconciled','released')),
+    cost_nanos INTEGER,
+    input_tokens INTEGER,
+    cached_tokens INTEGER,
+    cache_write_30m INTEGER,
+    cache_write_12h INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    reconciled_at INTEGER,
+    provider_request_id TEXT,
+    UNIQUE(conversation_id, turn_id)
+  );
+  CREATE INDEX charges_owner_period ON model_charges(owner_id, opened_at);
+  CREATE INDEX charges_owner_pending ON model_charges(owner_id, state);
+`
+
+const defaults: Limits = { requestCents: 5, dayCents: 100, monthCents: 500 }
+
+export type Reservation = { model: string; tariffVersion: string; maxNanos: number; openedAt: number }
+export type Settlement = { costNanos: number; usage: Usage } | 'unconfirmed' | 'released'
+
+function utcBounds(now: number) {
+  const date = new Date(now)
+  return { day: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+    month: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) }
+}
+
+export function validLimits(value: Record<string, unknown>): value is Record<string, unknown> & Limits {
+  return [value.requestCents, value.dayCents, value.monthCents].every(
+    (amount) => typeof amount === 'number' && Number.isInteger(amount) && amount >= 0 && amount <= MAX_BUDGET_CENTS,
+  )
+}
+
+type UsageRow = Usage & { costNanos: number | null; model: string }
+const usageFields = `
+  input_tokens AS input, cached_tokens AS cached, cache_write_30m AS cacheWrite30m,
+  cache_write_12h AS cacheWrite12h, output_tokens AS output, reasoning_tokens AS reasoning
+`
+
+export class Billing {
+  readonly #db: DatabaseSync
+
+  constructor(db: DatabaseSync) {
+    this.#db = db
+  }
+
+  #limits(owner: string): Limits {
+    return this.#db.prepare(`SELECT request_cents AS requestCents, day_cents AS dayCents,
+      month_cents AS monthCents FROM usage_limits WHERE owner_id = ?`).get(owner) as Limits | undefined ?? defaults
+  }
+
+  setLimits(owner: string, { requestCents, dayCents, monthCents }: Limits) {
+    this.#db.prepare(`INSERT INTO usage_limits VALUES (?, ?, ?, ?)
+      ON CONFLICT(owner_id) DO UPDATE SET request_cents = excluded.request_cents,
+      day_cents = excluded.day_cents, month_cents = excluded.month_cents`).run(owner, requestCents, dayCents, monthCents)
+  }
+
+  #pendingNanos(owner: string) {
+    return this.#db.prepare(`SELECT coalesce(sum(reserved_nanos), 0) AS amount FROM model_charges
+      WHERE owner_id = ? AND state IN ('reserved', 'unconfirmed')`).get(owner)?.amount as number
+  }
+
+  #spending(owner: string, since: number): Spending {
+    const row = this.#db.prepare(`SELECT coalesce(sum(cost_nanos), 0) AS costNanos,
+      coalesce(sum(input_tokens), 0) AS input, coalesce(sum(cached_tokens), 0) AS cached,
+      coalesce(sum(cache_write_30m), 0) AS cacheWrite30m, coalesce(sum(cache_write_12h), 0) AS cacheWrite12h,
+      coalesce(sum(output_tokens), 0) AS output, coalesce(sum(reasoning_tokens), 0) AS reasoning
+      FROM model_charges WHERE owner_id = ? AND opened_at >= ? AND state IN ('settled', 'reconciled')`)
+      .get(owner, since) as Usage & { costNanos: number }
+    const { costNanos, ...usage } = row
+    return { costNanos, usage }
+  }
+
+  check(owner: string, amount: number, now: number) {
+    const limits = this.#limits(owner)
+    const { day, month } = utcBounds(now)
+    const pending = this.#pendingNanos(owner)
+    if (amount > limits.requestCents * NANOS_PER_CENT ||
+        pending + amount + this.#spending(owner, day).costNanos > limits.dayCents * NANOS_PER_CENT ||
+        pending + amount + this.#spending(owner, month).costNanos > limits.monthCents * NANOS_PER_CENT) {
+      throw new CoreError('budget_limit')
+    }
+  }
+
+  reserve(owner: string, conversationId: string, turnId: string, reservation: Reservation) {
+    if (!this.#db.isTransaction) throw new Error('reserve_requires_transaction')
+    const { model, tariffVersion, maxNanos, openedAt } = reservation
+    this.check(owner, maxNanos, openedAt)
+    const id = randomUUID()
+    this.#db.prepare(`INSERT INTO model_charges
+      (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved')`).run(id, owner, conversationId, turnId, model, tariffVersion, openedAt, maxNanos)
+    return id
+  }
+
+  noteRequest(id: string, providerRequestId: string) {
+    if (!/^req_[a-zA-Z0-9_-]{1,120}$/.test(providerRequestId)) return
+    this.#db.prepare("UPDATE model_charges SET provider_request_id = ? WHERE id = ? AND state = 'reserved'")
+      .run(providerRequestId, id)
+  }
+
+  finish(conversationId: string, turnId: string, settlement: Settlement) {
+    if (typeof settlement === 'string') {
+      this.#db.prepare(`UPDATE model_charges SET state = ?, cost_nanos = ?
+        WHERE conversation_id = ? AND turn_id = ? AND state = 'reserved'`)
+        .run(settlement, settlement === 'released' ? 0 : null, conversationId, turnId)
+      return
+    }
+    const { costNanos, usage } = settlement
+    this.#db.prepare(`UPDATE model_charges SET state = 'settled', cost_nanos = ?, input_tokens = ?,
+      cached_tokens = ?, cache_write_30m = ?, cache_write_12h = ?, output_tokens = ?, reasoning_tokens = ?
+      WHERE conversation_id = ? AND turn_id = ? AND state = 'reserved'`)
+      .run(costNanos, usage.input, usage.cached, usage.cacheWrite30m, usage.cacheWrite12h, usage.output, usage.reasoning,
+        conversationId, turnId)
+  }
+
+  recoverInterrupted() {
+    this.#db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
+  }
+
+  reconcile(owner: string, id: string, costNanos: number) {
+    if (!Number.isSafeInteger(costNanos) || costNanos < 0 || costNanos > MAX_BUDGET_CENTS * NANOS_PER_CENT) {
+      throw new CoreError('invalid_request')
+    }
+    const { changes } = this.#db.prepare(`UPDATE model_charges SET state = 'reconciled', cost_nanos = ?, reconciled_at = ?
+      WHERE owner_id = ? AND id = ? AND state = 'unconfirmed'`).run(costNanos, Date.now(), owner, id)
+    if (changes !== 1) throw new CoreError('not_found')
+  }
+
+  report(owner: string, now = Date.now()): UsageReport {
+    const limits = this.#limits(owner)
+    const bounds = utcBounds(now)
+    const day = this.#spending(owner, bounds.day)
+    const month = this.#spending(owner, bounds.month)
+    const pendingNanos = this.#pendingNanos(owner)
+    const pending = this.#db.prepare(`SELECT id, model, opened_at AS openedAt, reserved_nanos AS reservedNanos,
+      provider_request_id AS providerRequestId
+      FROM model_charges WHERE owner_id = ? AND state = 'unconfirmed' ORDER BY opened_at, rowid LIMIT 20`)
+      .all(owner) as PendingCharge[]
+    const last = this.#db.prepare(`SELECT model, cost_nanos AS costNanos, ${usageFields} FROM model_charges
+      WHERE owner_id = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1`).get(owner) as UsageRow | undefined
+    const remainingNanos = Math.max(0, Math.min(limits.dayCents * NANOS_PER_CENT - day.costNanos,
+      limits.monthCents * NANOS_PER_CENT - month.costNanos) - pendingNanos)
+    const latest = last ? { model: last.model, costNanos: last.costNanos, usage: last.input === null ? null : {
+      input: last.input, cached: last.cached, cacheWrite30m: last.cacheWrite30m, cacheWrite12h: last.cacheWrite12h,
+      output: last.output, reasoning: last.reasoning,
+    } } : null
+    return { limits, day, month, pendingNanos, pending, remainingNanos, last: latest }
+  }
+}

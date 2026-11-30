@@ -2054,3 +2054,50 @@ kbd {
   .mansur-footer { left: 15px; bottom: 15px; }
   .mansur-hud .corner { opacity: 0.3; }
 }
+
+.mansur-model-panel {
+  width: min(560px, calc(100vw - 28px));
+  max-height: min(820px, calc(100dvh - 28px));
+  border: 1px solid #39727c;
+  padding: 0;
+  color: #d8edf1;
+  background: #07161e;
+}
+.mansur-model-panel::backdrop { background: #02070bc9; }
+.mansur-model-panel .bl-head { position: sticky; top: 0; z-index: 1; background: #0b2732; }
+.mansur-model-content { padding: 16px; display: grid; gap: 16px; font: 13px/1.5 system-ui, sans-serif; }
+.mansur-model-content h3 { margin: 0 0 6px; color: #94dce5; font-size: 14px; }
+.mansur-model-content form { display: grid; gap: 8px; margin: 0; }
+.mansur-model-content p { margin: 0; }
+.mansur-model-content form button { justify-self: start; }
+.mansur-model-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 10px; margin: 0; }
+.mansur-model-grid dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.mansur-model-grid dt { color: #9cc4cf; }
+.mansur-model-limits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.mansur-model-content input:not([type=checkbox]), .mansur-model-content select {
+  width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #376770; color: inherit; background: #0e2530;
+}
+.mansur-consent { display: flex; gap: 8px; align-items: start; line-height: 1.4; }
+.mansur-consent input { flex: none; }
+.mansur-compose .mansur-consent { grid-column: 1 / -1; white-space: normal; text-transform: none; letter-spacing: normal; }
+.mansur-cloud-notice, .mansur-dialogue-consent { grid-column: 1 / -1; }
+.mansur-cloud-notice { margin: 0; color: var(--console-muted); font: 12px/1.4 system-ui, sans-serif; }
+.mansur-dialogue-consent { justify-self: start; white-space: normal; }
+.mansur-model-tag { margin-inline-start: 5px; color: #8bced9; }
+
+@media (max-width: 520px) {
+  .mansur-model-content { padding: 10px; }
+  .mansur-model-grid { grid-template-columns: 1.1fr 1fr; }
+}
+
+.mansur-continue { grid-column: 1 / -1; justify-self: start; }
+.mansur-markdown { overflow-x: auto; overflow-wrap: anywhere; }
+.mansur-markdown p { white-space: normal; }
+.mansur-markdown h1, .mansur-markdown h2, .mansur-markdown h3,
+.mansur-markdown h4, .mansur-markdown h5, .mansur-markdown h6 {
+  margin: .65em 0 .3em; line-height: 1.3; font-size: 1.12em;
+}
+.mansur-markdown ul, .mansur-markdown ol { padding-inline-start: 1.5em; }
+.mansur-markdown pre { margin: .6em 0; padding: .65em; overflow-x: auto; background: #06121b; white-space: pre; }
+.mansur-markdown table { margin: .6em 0; border-collapse: collapse; }
+.mansur-markdown th, .mansur-markdown td { border: 1px solid #3c626c; padding: .25em .5em; }

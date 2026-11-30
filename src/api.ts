@@ -1,4 +1,4 @@
-import { API, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Locale, type ProviderStatus, type TurnEvent } from '../shared/protocol'
+import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
 export class ApiError extends Error {
   readonly code: ErrorCode
@@ -38,17 +38,35 @@ export async function login(password: string) {
 
 export function conversationApi(token: string) {
   return {
-    provider: async () => (await request('/provider', token)).json() as Promise<ProviderStatus>,
+    settings: async () => (await request('/settings', token)).json() as Promise<Settings>,
+    replyProfile: async (profile: ReplyProfile) => (await request('/settings/reply-profile', token, {
+      method: 'PUT', body: JSON.stringify({ profile }),
+    })).json() as Promise<Settings>,
+    setCloudConsentMode: async (mode: CloudConsentMode, confirmed: boolean) => (await request('/settings/cloud-consent', token, {
+      method: 'PUT', body: JSON.stringify({ mode, confirmed }),
+    })).json() as Promise<Settings>,
+    cloudConsent: async (id: string, allowed?: boolean) =>
+      (await request(`/conversations/${id}/cloud-consent`, token, allowed === undefined ? undefined : {
+        method: 'PUT', body: JSON.stringify({ allowed }),
+      })).json() as Promise<Pick<Conversation, 'cloudTextAllowed'>>,
+    limits: async (limits: Limits) => (await request('/settings', token, {
+      method: 'PUT', body: JSON.stringify(limits),
+    })).json() as Promise<Settings>,
+    reconcile: async (id: string, costNanos: number) => (await request('/billing/reconcile', token, {
+      method: 'POST', body: JSON.stringify({ id, costNanos, verified: true }),
+    })).json() as Promise<Settings>,
     list: async (before?: string) => (await request('/conversations' + beforeQuery(before), token)).json() as Promise<ConversationPage>,
-    create: async () => (await request('/conversations', token, { method: 'POST' })).json() as Promise<Conversation>,
+    create: async (model: string, cloudConsent: boolean) => (await request('/conversations', token, {
+      method: 'POST', body: JSON.stringify({ model, cloudConsent }),
+    })).json() as Promise<Conversation>,
     detail: async (id: string, before?: string) =>
       (await request(`/conversations/${id}` + beforeQuery(before), token)).json() as Promise<ConversationDetail>,
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, signal: AbortSignal, onEvent: (event: TurnEvent) => void) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text, locale }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

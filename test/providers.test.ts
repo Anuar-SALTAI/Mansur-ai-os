@@ -8,6 +8,7 @@ function input(signal = new AbortController().signal): ModelRequest {
   return {
     instructions: 'Synthetic test persona',
     locale: 'kk',
+    maxOutputTokens: 4_096,
     messages: [{ role: 'user', content: 'Сәлем, Мансұр' }],
     signal,
   }
@@ -40,7 +41,8 @@ test('OpenAI adapter uses configured Responses model and streams text without pr
     assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer synthetic-test-key')
     assert.deepEqual(JSON.parse(String(options?.body)), {
       model: 'synthetic-model', instructions: input().instructions, input: input().messages,
-      stream: true, store: false, max_output_tokens: 1400,
+      reasoning: { effort: 'none' }, stream: true, store: false, background: false,
+      service_tier: 'default', prompt_cache_options: { ttl: '30m' }, max_output_tokens: 4096,
     })
     const events = [
       { type: 'response.output_text.delta', delta: 'Сәлем' },
@@ -55,7 +57,7 @@ test('OpenAI adapter uses configured Responses model and streams text without pr
 })
 
 test('OpenAI adapter maps HTTP failures without exposing the upstream response', async () => {
-  for (const [status, code] of [[401, 'provider_auth'], [429, 'provider_rate_limit'], [503, 'provider_unavailable']] as const) {
+  for (const [status, code] of [[401, 'provider_auth'], [429, 'provider_rate_limit'], [504, 'timeout'], [503, 'provider_unavailable']] as const) {
     const provider = new OpenAIProvider('synthetic-test-key', 'synthetic-model', async () => new Response(
       JSON.stringify({ error: { message: 'Remote message containing synthetic-test-key' } }),
       { status, headers: { 'Content-Type': 'application/json' } },
@@ -64,10 +66,43 @@ test('OpenAI adapter maps HTTP failures without exposing the upstream response',
   }
 })
 
-test('OpenAI adapter detects streams without a terminal completion', async () => {
+test('OpenAI adapter detects network interruption when the stream ends without a terminal event', async () => {
   const provider = new OpenAIProvider('synthetic-test-key', 'synthetic-model', async () => new Response(
     'data: {"type":"response.output_text.delta","delta":"fragment"}\n\n',
     { headers: { 'Content-Type': 'text/event-stream' } },
   ))
-  await assert.rejects(collect(provider), { message: 'provider_incomplete' })
+  await assert.rejects(collect(provider), { message: 'provider_connection' })
+})
+
+test('OpenAI maps recognized incomplete reasons and preserves unknown ones as incomplete', async () => {
+  for (const [reason, expected] of [
+    ['max_output_tokens', 'output_token_limit'],
+    ['max_messages', 'provider_message_limit'],
+    ['content_filter', 'provider_filtered'],
+    ['future_reason', 'provider_incomplete'],
+  ]) {
+    const provider = new OpenAIProvider('synthetic-test-key', 'synthetic-model', async () => {
+      const terminal = { type: 'response.incomplete', response: { incomplete_details: { reason } } }
+      return new Response(`data: ${JSON.stringify(terminal)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+    })
+    await assert.rejects(collect(provider), { message: expected })
+  }
+})
+
+test('OpenAI fetch failure reports a connection error without exposing or retrying the transport', async () => {
+  let calls = 0
+  const provider = new OpenAIProvider('synthetic-test-key', 'synthetic-model', async () => {
+    calls++
+    throw new TypeError('synthetic transport details')
+  })
+  await assert.rejects(collect(provider), { message: 'provider_connection' })
+  assert.equal(calls, 1)
+})
+
+test('a provider policy stop is distinct from a transport failure', async () => {
+  const provider = new OpenAIProvider('synthetic-test-key', 'synthetic-model', async () => {
+    const terminal = { type: 'response.failed', response: { error: { code: 'misalignment_policy_violation' } } }
+    return new Response(`data: ${JSON.stringify(terminal)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  await assert.rejects(collect(provider), { message: 'provider_filtered' })
 })

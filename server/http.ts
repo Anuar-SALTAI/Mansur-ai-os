@@ -1,16 +1,20 @@
+import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createReadStream, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
 import { localAccess } from './access.ts'
-import { CoreError, type MansurCore } from './core.ts'
+import type { MansurCore } from './core.ts'
+import { CoreError } from './errors.ts'
 
 export const HOST = '127.0.0.1'
+const SOCKET_IDLE_MS = 70_000
 const BODY_LIMIT = 24 * 1024
 const ID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 const isId = new RegExp(`^${ID}$`)
 const detailPath = new RegExp(`^${API}/conversations/(${ID})$`)
+const consentPath = new RegExp(`^${API}/conversations/(${ID})/cloud-consent$`)
 const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
 const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cancel$`)
 
@@ -28,7 +32,9 @@ const statusByError: Record<ErrorCode, number> = {
   not_found: 404, busy: 409, conflict: 409, login_limited: 429,
   provider_auth: 502, provider_rate_limit: 502, provider_unavailable: 502,
   provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
-  connection_lost: 503,
+  provider_connection: 502, provider_filtered: 502, provider_message_limit: 502, output_token_limit: 502,
+  continuation_unavailable: 409, connection_lost: 503, provider_quota: 502, provider_model: 502,
+  budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
 }
 
 function json(res: ServerResponse, status: number, payload: unknown) {
@@ -111,7 +117,7 @@ export function integrationApi(options: {
   })
   server.maxConnections = 32
   server.maxRequestsPerSocket = 100
-  server.setTimeout(70_000, (socket) => socket.destroy())
+  server.setTimeout(SOCKET_IDLE_MS, (socket) => socket.destroy())
 
   async function route(req: IncomingMessage, res: ServerResponse) {
     const address = server.address()
@@ -158,15 +164,43 @@ export function integrationApi(options: {
       json(res, 200, core.providerStatus(principal))
       return
     }
+    if (url.pathname === API + '/settings') {
+      if (method === 'GET') return json(res, 200, core.settings(principal))
+      if (method === 'PUT') return json(res, 200, core.setLimits(principal, await body(req)))
+    }
+    if (method === 'PUT' && url.pathname === API + '/settings/reply-profile') {
+      return json(res, 200, core.setReplyProfile(principal, await body(req)))
+    }
+    if (method === 'PUT' && url.pathname === API + '/settings/cloud-consent') {
+      return json(res, 200, core.setCloudConsentMode(principal, await body(req)))
+    }
+    if (method === 'POST' && url.pathname === API + '/billing/reconcile') {
+      const { id, costNanos, verified } = await body(req)
+      if (typeof id !== 'string' || !isId.test(id) || typeof costNanos !== 'number' || verified !== true) {
+        throw new CoreError('invalid_request')
+      }
+      return json(res, 200, core.reconcile(principal, id, costNanos))
+    }
     if (url.pathname === API + '/conversations') {
       if (method === 'GET') {
         json(res, 200, core.list(principal, cursor(url)))
         return
       }
       if (method === 'POST') {
-        json(res, 201, core.create(principal))
+        const empty = !req.headers['content-type'] && !req.headers['transfer-encoding']
+          && Number(req.headers['content-length'] ?? '0') === 0
+        const values = empty ? {} : await body(req)
+        if (values.model !== undefined && typeof values.model !== 'string') throw new CoreError('invalid_request')
+        json(res, 201, core.create(principal, values.model, values.cloudConsent === true))
         return
       }
+    }
+    const consent = consentPath.exec(url.pathname)
+    if (consent && method === 'GET') return json(res, 200, core.conversationCloudConsent(principal, consent[1]))
+    if (consent && method === 'PUT') {
+      const { allowed } = await body(req)
+      if (typeof allowed !== 'boolean') throw new CoreError('invalid_request')
+      return json(res, 200, core.setConversationCloudConsent(principal, consent[1], allowed))
     }
     const detail = detailPath.exec(url.pathname)
     if (detail && method === 'GET') {
@@ -186,33 +220,39 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale } = await body(req)
-      if (typeof turnId !== 'string' || !isId.test(turnId) || typeof text !== 'string' ||
-        !text.trim() || text.length > MAX_MESSAGE || text.includes('\u0000') || !locales.includes(locale as Locale)) {
+      const { turnId, text, locale, cloudConsent, continuedFrom } = await body(req)
+      if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
+        throw new CoreError('invalid_request')
+      }
+      if (continuedFrom === undefined) {
+        if (typeof text !== 'string' || !text.trim() || text.length > MAX_MESSAGE || text.includes('\u0000')) {
+          throw new CoreError('invalid_request')
+        }
+      } else if (typeof continuedFrom !== 'string' || !isId.test(continuedFrom) || text !== undefined) {
         throw new CoreError('invalid_request')
       }
 
+      // The core owns the generation deadline. The socket idle limit still applies to other routes.
+      res.setTimeout(0)
       const disconnect = new AbortController()
       const closed = () => disconnect.abort()
       res.once('close', closed)
       if (res.destroyed) disconnect.abort()
       try {
-        await core.run(principal, { conversationId: turns[1], turnId, text: text.trim(), locale: locale as Locale },
+        await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
+          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {
               res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' })
             }
-            if (res.writableLength > 128 * 1024) {
-              disconnect.abort()
-              res.destroy()
-              return
-            }
-            res.write(JSON.stringify(event) + '\n')
+            const written = res.write(JSON.stringify(event) + '\n')
+            if (!written && event.type === 'delta') return once(res, 'drain', { signal: disconnect.signal }).then(() => {})
           })
         res.end()
       } finally {
         res.off('close', closed)
+        res.socket?.setTimeout(SOCKET_IDLE_MS)
       }
       return
     }
