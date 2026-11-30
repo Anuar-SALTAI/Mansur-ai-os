@@ -2101,3 +2101,6 @@ kbd {
 .mansur-markdown pre { margin: .6em 0; padding: .65em; overflow-x: auto; background: #06121b; white-space: pre; }
 .mansur-markdown table { margin: .6em 0; border-collapse: collapse; }
 .mansur-markdown th, .mansur-markdown td { border: 1px solid #3c626c; padding: .25em .5em; }
+
+.mansur-voice { grid-column: 1 / -1; display: grid; gap: .35rem; }
+.mansur-voice > div { display: flex; flex-wrap: wrap; gap: .5rem; }
