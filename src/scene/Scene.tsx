@@ -1,4 +1,4 @@
-import { Component, useMemo, type ReactNode } from 'react'
+import { Component, useMemo, useState, type ReactNode } from 'react'
 import { Canvas, useFrame } from '@react-three/fiber'
 import {
   EffectComposer,
@@ -163,6 +163,20 @@ function Rig({ lite }: { lite: boolean }) {
   )
 }
 
+function SceneFallback() {
+  return <div className="scene scene-fallback" aria-hidden="true" />
+}
+
+function canRenderScene() {
+  try {
+    const context = document.createElement('canvas').getContext('webgl2')
+    context?.getExtension('WEBGL_lose_context')?.loseContext()
+    return context !== null
+  } catch {
+    return false
+  }
+}
+
 class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false }
 
@@ -171,12 +185,16 @@ class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean
   }
 
   render() {
-    return this.state.failed ? <div className="scene scene-fallback" aria-hidden="true" /> : this.props.children
+    return this.state.failed ? <SceneFallback /> : this.props.children
   }
 }
 
 export function Scene() {
   const lite = useStore((state) => state.lite)
+  // Fiber configures WebGL asynchronously, before its React error boundary can handle failures.
+  const [supported] = useState(canRenderScene)
+  if (!supported) return <SceneFallback />
+
   return (
     <SceneBoundary key={lite ? 'lite' : 'full'}>
       <Canvas
@@ -184,7 +202,7 @@ export function Scene() {
         camera={{ position: [0, 0, 6.2], fov: 45 }}
         gl={{ antialias: !lite, alpha: true, powerPreference: lite ? 'low-power' : 'default' }}
         dpr={lite ? 1 : [1, 2]}
-        fallback={<div className="scene scene-fallback" aria-hidden="true" />}
+        fallback={<SceneFallback />}
       >
         <Rig lite={lite} />
         {/*

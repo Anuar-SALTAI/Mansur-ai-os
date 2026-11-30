@@ -4,30 +4,7 @@
 
 ## Windows 11
 
-1. Установите Node.js **24 LTS** и актуальный Microsoft Edge или Google Chrome. Откройте PowerShell в корне проекта.
-2. Установите зафиксированные зависимости без lifecycle-скриптов и соберите интерфейс.
-
-   ```powershell
-   npm.cmd ci --ignore-scripts
-   npm.cmd run build
-   ```
-
-3. Задайте отдельную локальную парольную фразу длиной от 16 символов и запустите сервер.
-
-   ```powershell
-   $env:MANSUR_LOCAL_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Пароль локальной сессии' -AsSecureString)).Password
-   $env:MANSUR_PROVIDER = 'mock'
-   npm.cmd start
-   ```
-
-4. Откройте [http://127.0.0.1:8787](http://127.0.0.1:8787) и войдите с этой парольной фразой. Используйте ровно этот адрес. В интерфейсе можно переключить язык и облегчённую графику. Если порт занят, проверьте, запущен ли другой экземпляр MANSUR.
-5. После остановки сервера через Ctrl+C очистите переменную PowerShell.
-
-   ```powershell
-   Remove-Item Env:MANSUR_LOCAL_PASSWORD -ErrorAction SilentlyContinue
-   ```
-
-PowerShell-команды предназначены для Windows 11. Приёмку на Windows и физическом ПК с 16 ГБ предстоит выполнить. История по умолчанию находится в игнорируемом каталоге `.mansur-data`. Переменная `MANSUR_DATA_DIR` позволяет выбрать отдельный каталог приложения. Назначайте ему каталог, предназначенный исключительно для MANSUR.
+Начните с установки Node.js 24, скачивания ZIP и первого диалога в локальном режиме. [Пошаговая инструкция для Windows 11](docs/WINDOWS_11_FIRST_RUN.md)
 
 ## Подключение OpenAI
 
@@ -62,6 +39,7 @@ npm audit --package-lock-only
 - [Архитектура и будущие интеграции](docs/ARCHITECTURE.md)
 - [Безопасность](docs/SECURITY.md)
 - [План и критерии приёмки](docs/ROADMAP.md)
+- [Компоненты исходного JARVIS](docs/LEGACY_COMPONENTS.md)
 
 ## Лицензия
 
