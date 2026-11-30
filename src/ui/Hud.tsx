@@ -1,15 +1,16 @@
 import type { ReactNode } from 'react'
-import type { Locale, ProviderStatus } from '../../shared/protocol'
+import type { CloudState, Locale } from '../../shared/protocol'
 import { copy } from '../i18n'
 import { phaseColor, useStore } from '../store'
 import { BladeSweep } from './Blades'
 
 const corners = ['tl', 'tr', 'bl', 'br'] as const
 
-export function Hud({ locale, onLocale, provider, children }: {
+export function Hud({ locale, onLocale, provider, onSettings, children }: {
   locale: Locale
   onLocale: (value: Locale) => void
-  provider: ProviderStatus | null
+  provider: CloudState | 'local' | null
+  onSettings?: () => void
   children: ReactNode
 }) {
   const phase = useStore((s) => s.phase)
@@ -29,6 +30,7 @@ export function Hud({ locale, onLocale, provider, children }: {
             <input type="checkbox" checked={lite} onChange={(event) => setLite(event.target.checked)} />
             {t.graphics}
           </label>
+          {onSettings && <button type="button" className="bl-btn" onClick={onSettings}>{t.modelSettings}</button>}
           <select aria-label={t.language} value={locale} onChange={(event) => onLocale(event.target.value === 'kk' ? 'kk' : 'ru')}>
             <option value="kk" lang="kk">Қазақша</option>
             <option value="ru" lang="ru">Русский</option>
@@ -39,7 +41,7 @@ export function Hud({ locale, onLocale, provider, children }: {
       {provider && (
         <footer className="mansur-footer">
           <span>{t.provider}</span>
-          <span data-provider={provider.state} role="status">{t[provider.state]}</span>
+          <span data-provider={provider} role="status">{t[provider]}</span>
         </footer>
       )}
     </div>

@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
 import { localAccess } from './access.ts'
-import { CoreError, type MansurCore } from './core.ts'
+import type { MansurCore } from './core.ts'
+import { CoreError } from './errors.ts'
 
 export const HOST = '127.0.0.1'
 const BODY_LIMIT = 24 * 1024
@@ -28,7 +29,8 @@ const statusByError: Record<ErrorCode, number> = {
   not_found: 404, busy: 409, conflict: 409, login_limited: 429,
   provider_auth: 502, provider_rate_limit: 502, provider_unavailable: 502,
   provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
-  connection_lost: 503,
+  connection_lost: 503, provider_quota: 502, provider_model: 502,
+  budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
 }
 
 function json(res: ServerResponse, status: number, payload: unknown) {
@@ -158,13 +160,28 @@ export function integrationApi(options: {
       json(res, 200, core.providerStatus(principal))
       return
     }
+    if (url.pathname === API + '/settings') {
+      if (method === 'GET') return json(res, 200, core.settings(principal))
+      if (method === 'PUT') return json(res, 200, core.setLimits(principal, await body(req)))
+    }
+    if (method === 'POST' && url.pathname === API + '/billing/reconcile') {
+      const { id, costNanos, verified } = await body(req)
+      if (typeof id !== 'string' || !isId.test(id) || typeof costNanos !== 'number' || verified !== true) {
+        throw new CoreError('invalid_request')
+      }
+      return json(res, 200, core.reconcile(principal, id, costNanos))
+    }
     if (url.pathname === API + '/conversations') {
       if (method === 'GET') {
         json(res, 200, core.list(principal, cursor(url)))
         return
       }
       if (method === 'POST') {
-        json(res, 201, core.create(principal))
+        const empty = !req.headers['content-type'] && !req.headers['transfer-encoding']
+          && Number(req.headers['content-length'] ?? '0') === 0
+        const values = empty ? {} : await body(req)
+        if (values.model !== undefined && typeof values.model !== 'string') throw new CoreError('invalid_request')
+        json(res, 201, core.create(principal, values.model, values.cloudConsent === true))
         return
       }
     }
@@ -186,7 +203,7 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale } = await body(req)
+      const { turnId, text, locale, cloudConsent } = await body(req)
       if (typeof turnId !== 'string' || !isId.test(turnId) || typeof text !== 'string' ||
         !text.trim() || text.length > MAX_MESSAGE || text.includes('\u0000') || !locales.includes(locale as Locale)) {
         throw new CoreError('invalid_request')
@@ -197,7 +214,7 @@ export function integrationApi(options: {
       res.once('close', closed)
       if (res.destroyed) disconnect.abort()
       try {
-        await core.run(principal, { conversationId: turns[1], turnId, text: text.trim(), locale: locale as Locale },
+        await core.run(principal, { conversationId: turns[1], turnId, text: text.trim(), locale: locale as Locale, cloudConsent: cloudConsent === true },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {

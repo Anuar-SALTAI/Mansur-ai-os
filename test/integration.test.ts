@@ -6,11 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { request } from 'node:http'
 import { test, type TestContext } from 'node:test'
-import { API, type Conversation, type ConversationDetail, type ConversationPage, type TurnEvent } from '../shared/protocol.ts'
+import { API, type Conversation, type ConversationDetail, type ConversationPage, type Settings, type TurnEvent } from '../shared/protocol.ts'
 import { MansurCore } from '../server/core.ts'
 import { HOST, integrationApi } from '../server/http.ts'
 import { Memory } from '../server/memory.ts'
 import { MockProvider } from '../server/providers/mock.ts'
+import { OpenAIProvider } from '../server/providers/openai.ts'
+import { ModelRouter, type CloudRoute } from '../server/providers/router.ts'
 import type { ModelProvider } from '../server/providers/model.ts'
 
 const passphrase = 'synthetic local passphrase'
@@ -18,12 +20,12 @@ const message = 'Проверка истории'
 const fake = { async *stream() { yield 'Часть 1. '; yield 'Часть 2.' } } satisfies ModelProvider
 
 async function fixture(t: TestContext, {
-  path = ':memory:', provider = fake, timeout = 2000,
-}: { path?: string; provider?: ModelProvider; timeout?: number } = {}) {
+  path = ':memory:', provider = fake, timeout = 2000, cloud = [],
+}: { path?: string; provider?: ModelProvider; timeout?: number; cloud?: CloudRoute[] } = {}) {
   const memory = new Memory(path)
   memory.recoverInterrupted()
   const audit: string[] = []
-  const core = new MansurCore(memory, provider, 'mock', timeout)
+  const core = new MansurCore(memory, new ModelRouter(provider, cloud), timeout)
   const server = integrationApi({ core: () => core, password: passphrase, audit: (event) => audit.push(event) })
   server.listen(0, HOST)
   await once(server, 'listening')
@@ -66,8 +68,8 @@ async function fixture(t: TestContext, {
     return (await res.json() as Conversation).id
   }
 
-  const send = (token: string, id: string, turnId: string, text = message) =>
-    call(`/conversations/${id}/turns`, { method: 'POST', token, body: { turnId, text, locale: 'ru' } })
+  const send = (token: string, id: string, turnId: string, text = message, cloudConsent = false) =>
+    call(`/conversations/${id}/turns`, { method: 'POST', token, body: { turnId, text, locale: 'ru', cloudConsent } })
 
   return { call, signIn, create, send, close, address, audit }
 }
@@ -305,4 +307,232 @@ test('conversation history pagination can reach older conversations and turns', 
   } finally {
     memory.close()
   }
+})
+
+const luna = 'gpt-6-luna'
+const terra = 'gpt-6.1-terra'
+
+function localOpenAI(transport: typeof fetch, models = [luna]): CloudRoute[] {
+  return models.map((id) => ({ id, provider: 'openai', client: new OpenAIProvider('synthetic-test-key', id, transport) }))
+}
+
+function tokenCount(count = 100) {
+  return Response.json({ object: 'response.input_tokens', input_tokens: count })
+}
+
+function completion(model: string, { incomplete = false, usage = true } = {}) {
+  const result = {
+    model, service_tier: 'default',
+    usage: usage ? {
+      input_tokens: 100, input_tokens_details: { cached_tokens: 20, cache_write_tokens: 10,
+        cache_write_tokens_details: { ttl_30m_tokens: 10, ttl_12h_tokens: 0 } },
+      output_tokens: 40, output_tokens_details: { reasoning_tokens: 15 }, total_tokens: 140,
+    } : null,
+  }
+  const stream = [
+    { type: 'response.output_text.delta', delta: 'Облачный ответ' },
+    { type: incomplete ? 'response.incomplete' : 'response.completed', response: result },
+  ]
+  return new Response(stream.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'Content-Type': 'text/event-stream', 'X-Request-Id': 'req_synthetic_reference' },
+  })
+}
+
+test('cloud is opt-in per new dialogue and request, with isolated history and metered model choice', async (t) => {
+  const calls: { path: string; model: string; input: { role: string; content: string }[] }[] = []
+  const cloud = localOpenAI(async (url, init) => {
+    const { pathname } = new URL(String(url))
+    const { model, input } = JSON.parse(String(init?.body))
+    calls.push({ path: pathname, model, input })
+    if (pathname.endsWith('/input_tokens')) return tokenCount()
+    assert.match(new Headers(init?.headers).get('X-Client-Request-Id') ?? '', /^[\da-f-]{36}$/)
+    return completion(model)
+  }, [luna, terra])
+  const { call, signIn, create, send, audit } = await fixture(t, { cloud })
+  const token = await signIn()
+  assert.equal((await call('/settings')).status, 401)
+  const initial = await (await call('/settings', { token })).json() as Settings
+  assert.equal(initial.cloud, 'unchecked')
+  assert.deepEqual(initial.models.map(({ id }) => id), ['mock', luna, terra])
+  assert.equal(initial.billing.limits.monthCents, 500)
+
+  async function createCloud(model: string, cloudConsent: boolean) {
+    return call('/conversations', { method: 'POST', token, body: { model, cloudConsent } })
+  }
+
+  const local = await create(token)
+  await (await send(token, local, randomUUID(), 'Условный локальный текст')).text()
+  assert.equal((await createCloud(terra, false)).status, 403)
+  assert.equal((await createCloud('unlisted', true)).status, 400)
+  assert.equal(calls.length, 0)
+
+  const thread = await (await createCloud(terra, true)).json() as Conversation
+  assert.equal(thread.model, terra)
+  assert.equal((await send(token, thread.id, randomUUID(), 'Тест', false)).status, 403)
+  assert.equal(calls.length, 0)
+
+  const turn = randomUUID()
+  const reply = await send(token, thread.id, turn, 'Условный облачный текст', true)
+  assert.match(await reply.text(), /"status":"completed"/)
+  assert.deepEqual(calls.map(({ path, model }) => [path, model]),
+    [['/v1/responses/input_tokens', terra], ['/v1/responses', terra]])
+  assert.deepEqual(calls[0].input, [{ role: 'user', content: 'Условный облачный текст' }])
+  assert.deepEqual(calls[0].input, calls[1].input)
+  assert.equal((await send(token, thread.id, turn, 'Повтор', true)).status, 409)
+  const report = await (await call('/settings', { token })).json() as Settings
+  assert.equal(report.cloud, 'available')
+  assert.equal(report.billing.day.costNanos, 283500)
+  assert.deepEqual(report.billing.month.usage, { input: 100, cached: 20, cacheWrite30m: 10, cacheWrite12h: 0, output: 40, reasoning: 15 })
+  assert.doesNotMatch(JSON.stringify({ report, audit }), /synthetic-test-key|Условный облачный текст/)
+  assert.equal(report.billing.last?.costNanos, 283500)
+
+  const next = await (await createCloud(luna, true)).json() as Conversation
+  await (await send(token, next.id, randomUUID(), 'Другой облачный диалог', true)).text()
+  assert.deepEqual(calls.at(-1)?.input, [{ role: 'user', content: 'Другой облачный диалог' }])
+  assert.equal(calls.at(-1)?.model, luna)
+})
+
+test('unpriced routes and disabled OpenAI block calls; authenticated limits can be changed', async (t) => {
+  const { call, signIn, send } = await fixture(t, { cloud: [
+    { id: luna, provider: 'openai', client: null },
+    ...localOpenAI(async () => { assert.fail('No upstream call allowed') }, ['unpriced-fixture']),
+  ] })
+  const token = await signIn()
+  const disabled = await call('/conversations', { method: 'POST', token, body: { model: luna, cloudConsent: true } })
+  assert.deepEqual(await disabled.json(), { error: 'cloud_disabled' })
+  const thread = await (await call('/conversations', {
+    method: 'POST', token, body: { model: 'unpriced-fixture', cloudConsent: true },
+  })).json() as Conversation
+  const blocked = await send(token, thread.id, randomUUID(), 'Тест', true)
+  assert.deepEqual(await blocked.json(), { error: 'price_unknown' })
+  const limits = { requestCents: 3, dayCents: 9, monthCents: 25 }
+  assert.equal((await call('/settings', { method: 'PUT', body: limits })).status, 401)
+  assert.equal((await call('/settings', { method: 'PUT', token, body: limits, from: 'https://example.invalid' })).status, 403)
+  assert.equal((await call('/settings', { method: 'PUT', token, body: { ...limits, dayCents: -1 } })).status, 400)
+  assert.deepEqual(((await (await call('/settings', { method: 'PUT', token, body: limits })).json()) as Settings).billing.limits, limits)
+})
+
+test('concurrent connections cannot exceed the budget; the committed reservation precedes generation', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'mansur-finance-'))
+  const path = join(directory, 'history.sqlite')
+  const countsReady = Promise.withResolvers<void>()
+  const complete = Promise.withResolvers<void>()
+  let counts = 0
+  let generations = 0
+  const cloud = localOpenAI(async (url) => {
+    if (String(url).endsWith('/input_tokens')) {
+      if (++counts === 2) countsReady.resolve()
+      await countsReady.promise
+      return tokenCount(20_000)
+    }
+    generations++
+    await complete.promise
+    return completion(luna)
+  })
+  const a = await fixture(t, { path, cloud })
+  const b = await fixture(t, { path, cloud })
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const ta = await a.signIn()
+  const tb = await b.signIn()
+  const limits = { requestCents: 1, dayCents: 1, monthCents: 1 }
+  await a.call('/settings', { method: 'PUT', token: ta, body: limits })
+  const createCloud = async (client: typeof a, token: string) =>
+    await (await client.call('/conversations', { method: 'POST', token, body: { model: luna, cloudConsent: true } })).json() as Conversation
+  const [one, two] = await Promise.all([createCloud(a, ta), createCloud(b, tb)])
+  try {
+    const replies = await Promise.all([
+      a.send(ta, one.id, randomUUID(), 'Один', true),
+      b.send(tb, two.id, randomUUID(), 'Два', true),
+    ])
+    assert.deepEqual(replies.map((reply) => reply.status).sort(), [200, 409])
+    assert.equal(generations, 1)
+    assert.deepEqual(await replies.find((reply) => reply.status === 409)?.json(), { error: 'budget_limit' })
+    const report = await (await b.call('/settings', { token: tb })).json() as Settings
+    assert.equal(report.billing.pendingNanos, 5_700_000)
+    assert.equal(report.billing.remainingNanos, 4_300_000)
+    complete.resolve()
+    await replies.find((reply) => reply.status === 200)?.text()
+  } finally {
+    complete.resolve()
+  }
+})
+
+test('insufficient per-request, day or month budget blocks paid generation', async (t) => {
+  const cloud = localOpenAI(async (url) => {
+    assert.match(String(url), /input_tokens$/)
+    return tokenCount(24_000)
+  }, [terra])
+  const { call, signIn, send } = await fixture(t, { cloud })
+  const token = await signIn()
+  const thread = await (await call('/conversations', {
+    method: 'POST', token, body: { model: terra, cloudConsent: true },
+  })).json() as Conversation
+  for (const key of ['requestCents', 'dayCents', 'monthCents']) {
+    const limits = { requestCents: 8, dayCents: 8, monthCents: 8, [key]: 6 }
+    assert.equal((await call('/settings', { method: 'PUT', token, body: limits })).status, 200)
+    assert.deepEqual(await (await send(token, thread.id, randomUUID(), 'Тест', true)).json(), { error: 'budget_limit' })
+  }
+})
+
+test('known upstream rejections release a reservation; failures with unknown usage retain it without retry', async (t) => {
+  let generationCalls = 0
+  const outcomes = [401, 404, 429, 503, 'incomplete', 'usage-missing']
+  const cloud = localOpenAI(async (url) => {
+    if (String(url).endsWith('/input_tokens')) return tokenCount()
+    const outcome = outcomes[generationCalls++]
+    if (outcome === 'incomplete') return completion(luna, { incomplete: true })
+    if (outcome === 'usage-missing') return completion(luna, { usage: false })
+    return Response.json({ error: { code: outcome === 429 ? 'insufficient_quota' : null, message: 'synthetic-test-key' } },
+      { status: Number(outcome) })
+  })
+  const { call, signIn, send, audit } = await fixture(t, { cloud })
+  const token = await signIn()
+  const thread = await (await call('/conversations', {
+    method: 'POST', token, body: { model: luna, cloudConsent: true },
+  })).json() as Conversation
+  for (const error of ['provider_auth', 'provider_model', 'provider_quota', 'provider_unavailable', 'provider_incomplete', null]) {
+    const text = await (await send(token, thread.id, randomUUID(), 'Тест', true)).text()
+    assert.match(text, new RegExp(error ? `"error":"${error}"` : '"status":"completed"'))
+    assert.doesNotMatch(text, /synthetic-test-key/)
+  }
+  assert.equal(generationCalls, outcomes.length)
+  const { billing } = await (await call('/settings', { token })).json() as Settings
+  assert.equal(billing.pending.length, 2)
+  assert.equal(billing.pendingNanos, 1_450_000)
+  assert.equal(billing.day.costNanos, 28450)
+  assert.equal(billing.pending.at(-1)?.providerRequestId, 'req_synthetic_reference')
+  assert.doesNotMatch(JSON.stringify({ billing, audit }), /synthetic-test-key/)
+  const id = billing.pending[0].id
+  assert.equal((await call('/billing/reconcile', { method: 'POST', token, body: { id, costNanos: 0 } })).status, 400)
+  const reconciled = await call('/billing/reconcile', {
+    method: 'POST', token, body: { id, costNanos: 900, verified: true },
+  })
+  assert.equal(reconciled.status, 200)
+  const after = (await reconciled.json() as Settings).billing
+  assert.equal(after.pendingNanos, 725_000)
+  assert.equal(after.day.costNanos, 29_350)
+})
+
+test('cloud cancellation keeps the reservation and releases the turn slot', async (t) => {
+  const dispatched = Promise.withResolvers<void>()
+  const cloud = localOpenAI(async (url, options) => {
+    if (String(url).endsWith('/input_tokens')) return tokenCount()
+    dispatched.resolve()
+    await once(options!.signal!, 'abort')
+    throw new DOMException('aborted', 'AbortError')
+  })
+  const { call, signIn, send, create } = await fixture(t, { cloud })
+  const token = await signIn()
+  const thread = await (await call('/conversations', {
+    method: 'POST', token, body: { model: luna, cloudConsent: true },
+  })).json() as Conversation
+  const turn = randomUUID()
+  const active = await send(token, thread.id, turn, 'Тест', true)
+  await dispatched.promise
+  assert.equal((await call(`/conversations/${thread.id}/turns/${turn}/cancel`, { method: 'POST', token })).status, 204)
+  assert.match(await active.text(), /"status":"cancelled"/)
+  const report = await (await call('/settings', { token })).json() as Settings
+  assert.equal(report.billing.pendingNanos, 725_000)
+  assert.equal(report.billing.pending.length, 1)
+  assert.match(await (await send(token, await create(token), randomUUID())).text(), /"status":"completed"/)
 })

@@ -22,9 +22,16 @@ if (root.includes('*') || data.includes('*')) {
     console.error('Could not prepare the MANSUR data directory.')
     process.exit(1)
   }
+  // Keep provider credentials and Node debug/TLS overrides out of the child environment.
+  const env = { MANSUR_DATA_DIR: data }
+  for (const [key, value] of Object.entries(process.env)) {
+    if (['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATH', 'MANSUR_LOCAL_PASSWORD', 'MANSUR_ENABLE_OPENAI'].includes(key.toUpperCase())) {
+      env[key] = value
+    }
+  }
   const child = spawn(process.execPath, [
     '--permission', ...read, ...sqlite, join(root, 'server', 'index.ts'),
-  ], { cwd: root, env: { ...process.env, NODE_OPTIONS: '', MANSUR_DATA_DIR: data }, stdio: 'inherit' })
+  ], { cwd: root, env, stdio: 'inherit' })
   child.once('error', () => {
     console.error('Could not start the restricted MANSUR runtime.')
     process.exitCode = 1

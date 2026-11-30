@@ -40,7 +40,8 @@ test('OpenAI adapter uses configured Responses model and streams text without pr
     assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer synthetic-test-key')
     assert.deepEqual(JSON.parse(String(options?.body)), {
       model: 'synthetic-model', instructions: input().instructions, input: input().messages,
-      stream: true, store: false, max_output_tokens: 1400,
+      reasoning: { effort: 'none' }, stream: true, store: false, background: false,
+      service_tier: 'default', prompt_cache_options: { ttl: '30m' }, max_output_tokens: 1400,
     })
     const events = [
       { type: 'response.output_text.delta', delta: 'Сәлем' },

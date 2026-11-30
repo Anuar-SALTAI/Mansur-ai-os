@@ -4,10 +4,13 @@ import { MansurCore } from './core.ts'
 import { HOST, integrationApi, staticFiles } from './http.ts'
 import { Memory } from './memory.ts'
 import { MockProvider } from './providers/mock.ts'
+import { readOpenAIKey } from './credentials.ts'
+import { ModelRouter } from './providers/router.ts'
+import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
 
 const password = process.env.MANSUR_LOCAL_PASSWORD
-const name = process.env.MANSUR_PROVIDER ?? 'mock'
+const enableCloud = process.env.MANSUR_ENABLE_OPENAI
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = 8787
 
@@ -23,18 +26,24 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if (name !== 'mock' && name !== 'openai') {
-    console.error('MANSUR_PROVIDER: use mock or openai.')
+  if (enableCloud && enableCloud !== '0' && enableCloud !== '1') {
+    console.error('MANSUR_ENABLE_OPENAI: use 0 or 1.')
     process.exitCode = 1
     return
   }
-  const model = process.env.MANSUR_OPENAI_MODEL?.trim()
-  const key = name === 'openai' ? process.env.OPENAI_API_KEY?.trim() : undefined
-  if (name === 'openai' && (!model || !key || model.length > 200)) {
-    console.error('Set OPENAI_API_KEY and MANSUR_OPENAI_MODEL for the OpenAI provider.')
-    process.exitCode = 1
-    return
+  let key: string | undefined
+  if (enableCloud === '1') {
+    try {
+      key = await readOpenAIKey(process.stdin)
+    } catch {
+      console.error('Supply an OpenAI credential on stdin from the trusted host secret store.')
+      process.exitCode = 1
+      return
+    }
   }
+  const router = new ModelRouter(new MockProvider(), Object.keys(tariffs).map((id) => ({
+    id, provider: 'openai', client: key ? new OpenAIProvider(key, id) : null,
+  })))
 
   let files: ReturnType<typeof staticFiles>
   try {
@@ -61,9 +70,8 @@ async function main() {
     const directory = resolve(process.env.MANSUR_DATA_DIR || join(root, '.mansur-data'))
     memory = new Memory(join(directory, 'mansur.sqlite'))
     memory.recoverInterrupted()
-    const provider = key && model ? new OpenAIProvider(key, model) : new MockProvider()
-    core = new MansurCore(memory, provider, name)
-    console.info(`MANSUR AI OS · http://${HOST}:${port} · ${name}`)
+    core = new MansurCore(memory, router)
+    console.info(`MANSUR AI OS · http://${HOST}:${port} · mock`)
   } catch (error) {
     memory?.close()
     server.close()

@@ -31,4 +31,8 @@ public/mediapipe/
 .env
 .env.*
 !.env.example
-.mansur-data/
+.mansur-data*/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*

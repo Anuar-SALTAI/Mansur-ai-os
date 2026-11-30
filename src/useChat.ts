@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import type { ConversationDetail, ConversationPage, ErrorCode, Locale, ProviderStatus, Turn } from '../shared/protocol'
+import { MOCK_MODEL, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
 import { useStore } from './store'
 import { BOOT_DURATION } from './ui/Boot'
@@ -16,7 +16,7 @@ export function useChat(locale: Locale) {
   const client = useRef<Client | null>(null)
   const lock = useRef(false)
   const pending = useRef<Pending | null>(null)
-  const [provider, setProvider] = useState<ProviderStatus | null>(null)
+  const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
   const [detail, setDetail] = useState<ConversationDetail | null>(null)
   const [error, setError] = useState<ErrorCode | null>(null)
@@ -38,7 +38,7 @@ export function useChat(locale: Locale) {
       setError(code)
       if (code === 'unauthorized' || !client.current) {
         client.current = null
-        setProvider(null)
+        setSettings(null)
         setHistory(emptyHistory)
         setDetail(null)
         setPhase('offline')
@@ -52,12 +52,12 @@ export function useChat(locale: Locale) {
 
   const authenticate = (password: string) => run(async () => {
     const api = conversationApi(await login(password))
-    const [status, page] = await Promise.all([api.provider(), api.list()])
+    const [configuration, page] = await Promise.all([api.settings(), api.list()])
     const selected = page.conversations.at(0)
     const thread = selected ? await api.detail(selected.id) : null
     client.current = api
     setPhase('boot')
-    setProvider(status)
+    setSettings(configuration)
     setHistory(page)
     setDetail(thread)
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 250 : BOOT_DURATION
@@ -69,10 +69,10 @@ export function useChat(locale: Locale) {
     if (client.current) setDetail(await client.current.detail(id))
   })
 
-  const create = () => run(async () => {
+  const create = (model: string = MOCK_MODEL, consent = false) => run(async () => {
     const api = client.current
     if (!api) return
-    const conversation = await api.create()
+    const conversation = await api.create(model, consent)
     setDetail({ conversation, turns: [], hasOlder: false })
     setHistory(await api.list())
   })
@@ -101,10 +101,10 @@ export function useChat(locale: Locale) {
     setDetail({ ...page, turns: [...page.turns, ...detail.turns] })
   })
 
-  const send = (text: string) => run(async () => {
+  const send = (text: string, consent: boolean) => run(async () => {
     const api = client.current
     if (!api) return
-    const conversation = detail?.conversation ?? await api.create()
+    const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
     if (!detail) setDetail({ conversation, turns: [], hasOlder: false })
     const id = conversation.id
     const turnId = crypto.randomUUID()
@@ -114,7 +114,7 @@ export function useChat(locale: Locale) {
     setActive(turn)
     setPhase('thinking')
     try {
-      await api.stream(id, turnId, text, locale, current.abort.signal, (event) => {
+      await api.stream(id, turnId, text, locale, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
         if (event.type === 'started') current.started = true
         if (event.type === 'delta') {
@@ -138,10 +138,12 @@ export function useChat(locale: Locale) {
       setStopping(false)
       setActive(null)
       setPhase('dormant')
+      if (conversation.model !== MOCK_MODEL) {
+        const configuration = await api.settings().catch(() => null)
+        if (configuration) setSettings(configuration)
+      }
     }
-    const [page, status] = await Promise.all([api.list(), api.provider()])
-    setHistory(page)
-    setProvider(status)
+    setHistory(await api.list())
   })
 
   async function stop() {
@@ -160,5 +162,18 @@ export function useChat(locale: Locale) {
     }
   }
 
-  return { provider, history, detail, active, error, busy, stopping, authenticate, open, create, remove, olderConversations, olderTurns, send, stop }
+  const refreshSettings = () => run(async () => {
+    if (client.current) setSettings(await client.current.settings())
+  })
+
+  const saveLimits = (limits: Limits) => run(async () => {
+    if (client.current) setSettings(await client.current.limits(limits))
+  })
+
+  const reconcile = (id: string, costNanos: number) => run(async () => {
+    if (client.current) setSettings(await client.current.reconcile(id, costNanos))
+  })
+
+  return { settings, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
+    olderConversations, olderTurns, send, stop, refreshSettings, saveLimits, reconcile }
 }

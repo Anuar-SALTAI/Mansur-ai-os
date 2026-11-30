@@ -1,18 +1,15 @@
-import type { ErrorCode, Locale, ProviderStatus, TurnError, TurnEvent, TurnStatus } from '../shared/protocol.ts'
+import { MOCK_MODEL, type CloudState, type Locale, type ProviderStatus, type Settings,
+  type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
 import { permits, type Operation, type Principal } from './access.ts'
+import { validLimits, type Reservation, type Settlement } from './billing.ts'
+import { CoreError } from './errors.ts'
 import type { Memory } from './memory.ts'
 import { persona } from './persona.ts'
-import { ProviderError, type ModelMessage, type ModelProvider } from './providers/model.ts'
+import { ProviderError, type ModelMessage, type ModelRequest } from './providers/model.ts'
+import type { CloudRoute, ModelRouter } from './providers/router.ts'
+import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, usageCost } from './tariffs.ts'
 
-export class CoreError extends Error {
-  readonly code: ErrorCode
-  constructor(code: ErrorCode) {
-    super(code)
-    this.code = code
-  }
-}
-
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
@@ -22,7 +19,7 @@ type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
 const RESPONSE_LIMIT = 16_000
 const CONTEXT_LIMIT = 24_000
 
-async function nextChunk(iterator: AsyncIterator<string>, signal: AbortSignal) {
+async function withAbort<T>(work: () => Promise<T>, signal: AbortSignal) {
   signal.throwIfAborted()
   let abort: () => void = () => {}
   const cancelled = new Promise<never>((_resolve, reject) => {
@@ -30,7 +27,7 @@ async function nextChunk(iterator: AsyncIterator<string>, signal: AbortSignal) {
     signal.addEventListener('abort', abort, { once: true })
   })
   try {
-    return await Promise.race([iterator.next(), cancelled])
+    return await Promise.race([work(), cancelled])
   } finally {
     signal.removeEventListener('abort', abort)
   }
@@ -42,21 +39,49 @@ function check(principal: Principal, operation: Operation) {
 
 export class MansurCore {
   readonly #memory: Memory
-  readonly #provider: ModelProvider
+  readonly #router: ModelRouter
   readonly #timeoutMs: number
-  #providerStatus: ProviderStatus
+  #cloud: CloudState
   #active: ActiveTurn | undefined
 
-  constructor(memory: Memory, provider: ModelProvider, name: ProviderStatus['provider'], timeoutMs = 60_000) {
+  constructor(memory: Memory, router: ModelRouter, timeoutMs = 60_000) {
     this.#memory = memory
-    this.#provider = provider
+    this.#router = router
     this.#timeoutMs = timeoutMs
-    this.#providerStatus = { provider: name, state: name === 'mock' ? 'local' : 'unchecked' }
+    this.#cloud = router.options().some((option) => option.provider !== 'mock' && option.available) ? 'unchecked' : 'disabled'
   }
 
-  providerStatus(principal: Principal) {
+  providerStatus(principal: Principal): ProviderStatus {
     check(principal, 'provider:status')
-    return this.#providerStatus
+    return { provider: 'mock', state: 'local' }
+  }
+
+  settings(principal: Principal): Settings {
+    check(principal, 'settings:read')
+    return { models: this.#router.options(), cloud: this.#cloud, billing: this.#memory.billing.report(principal.userId) }
+  }
+
+  setLimits(principal: Principal, values: Record<string, unknown>) {
+    check(principal, 'settings:write')
+    if (!validLimits(values)) throw new CoreError('invalid_request')
+    this.#memory.billing.setLimits(principal.userId, values)
+    return this.settings(principal)
+  }
+
+  reconcile(principal: Principal, id: string, costNanos: number) {
+    check(principal, 'billing:reconcile')
+    this.#memory.billing.reconcile(principal.userId, id, costNanos)
+    return this.settings(principal)
+  }
+
+  #route(model: string, consent: boolean) {
+    const route = this.#router.get(model)
+    if (!route) throw new CoreError('model_not_allowed')
+    if (route.provider !== 'mock') {
+      if (!route.client) throw new CoreError('cloud_disabled')
+      if (!consent) throw new CoreError('cloud_consent')
+    }
+    return route
   }
 
   list(principal: Principal, before?: string) {
@@ -65,9 +90,10 @@ export class MansurCore {
     return this.#memory.list(principal.userId, before)
   }
 
-  create(principal: Principal) {
+  create(principal: Principal, model: string = MOCK_MODEL, consent = false) {
     check(principal, 'conversation:create')
-    return this.#memory.create(principal.userId)
+    this.#route(model, consent)
+    return this.#memory.create(principal.userId, model)
   }
 
   detail(principal: Principal, id: string, before?: string) {
@@ -101,6 +127,33 @@ export class MansurCore {
     await active?.finished
   }
 
+  async #quote(owner: string, route: CloudRoute, request: ModelRequest) {
+    const now = Date.now()
+    const initialTariff = currentTariff(route.id, now)
+    if (!initialTariff) throw new CoreError('price_unknown')
+    this.#memory.billing.check(owner, maximumCost(initialTariff, 0), now)
+    let count: number
+    try {
+      const client = route.client
+      if (!client) throw new CoreError('cloud_disabled')
+      count = await withAbort(() => client.countInput(request), request.signal)
+    } catch (error) {
+      if (error instanceof CoreError) throw error
+      if (!request.signal.aborted) this.#cloud = 'error'
+      throw new CoreError(error instanceof ProviderError ? error.code : request.signal.aborted ? 'timeout' : 'provider_unavailable')
+    }
+    request.signal.throwIfAborted()
+    if (!Number.isSafeInteger(count) || count < 1 || count > MAX_CLOUD_INPUT_TOKENS) {
+      throw new CoreError('invalid_request')
+    }
+    const openedAt = Date.now()
+    const tariff = currentTariff(route.id, openedAt)
+    if (!tariff) throw new CoreError('price_unknown')
+    const reservation: Reservation = { model: route.id, tariffVersion: tariff.version,
+      maxNanos: maximumCost(tariff, count), openedAt }
+    return { tariff, reservation }
+  }
+
   async run(
     principal: Principal,
     input: TurnInput,
@@ -109,9 +162,12 @@ export class MansurCore {
   ) {
     check(principal, 'turn:start')
     const { conversationId, turnId, text, locale } = input
-    if (!this.#memory.find(principal.userId, conversationId)) throw new CoreError('not_found')
+    const conversation = this.#memory.find(principal.userId, conversationId)
+    if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
     if (this.#active) throw new CoreError('busy')
+    const route = this.#route(conversation.model, input.cloudConsent === true)
+    if (!route.client) throw new CoreError('cloud_disabled')
     transportSignal.throwIfAborted()
 
     const messages: ModelMessage[] = [{ role: 'user', content: text }]
@@ -122,44 +178,67 @@ export class MansurCore {
       messages.unshift({ role: 'user', content: pair.input }, { role: 'assistant', content: pair.output })
     }
 
-    this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version)
     const controller = new AbortController()
     const finish = Promise.withResolvers<void>()
     this.#active = { userId: principal.userId, conversationId, turnId, controller, finished: finish.promise }
     const deadline = AbortSignal.timeout(this.#timeoutMs)
     const signal = AbortSignal.any([controller.signal, transportSignal, deadline])
+    const request: ModelRequest = { messages, locale, instructions: persona.instructions(locale), signal }
     let output = ''
     let status: Exclude<TurnStatus, 'running'> = 'completed'
     let failure: TurnError | null = null
     let iterator: AsyncIterator<string> | undefined
+    let started = false
+    let usage: Usage | undefined
+    let settlement: Settlement | undefined
     try {
-      emit({ type: 'started', conversationId, turnId })
-      iterator = this.#provider.stream({ messages, locale, instructions: persona.instructions(locale), signal })[Symbol.asyncIterator]()
-      for (;;) {
-        const chunk = await nextChunk(iterator, signal)
+      const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request)
+      signal.throwIfAborted()
+      const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, quote?.reservation)
+      started = true
+      if (quote) settlement = 'released'
+      try {
+        emit({ type: 'started', conversationId, turnId })
         signal.throwIfAborted()
-        if (chunk.done) break
-        if (!chunk.value) continue
-        if (output.length + chunk.value.length > RESPONSE_LIMIT) throw new ProviderError('response_limit')
-        output += chunk.value
-        emit({ type: 'delta', conversationId, turnId, delta: chunk.value })
-      }
-      if (!output.trim()) throw new ProviderError('provider_incomplete')
-      if (this.#providerStatus.provider === 'openai') this.#providerStatus = { provider: 'openai', state: 'available' }
-    } catch (error) {
-      if (controller.signal.aborted || transportSignal.aborted) {
-        status = 'cancelled'
-      } else {
-        status = 'failed'
-        failure = deadline.aborted ? 'timeout'
-          : error instanceof ProviderError ? error.code : 'provider_unavailable'
-        if (this.#providerStatus.provider === 'openai') this.#providerStatus = { provider: 'openai', state: 'error' }
+        if (quote) settlement = 'unconfirmed'
+        const stream = route.client.stream(request, chargeId ? {
+          clientRequestId: chargeId,
+          onRequestId: (id) => this.#memory.billing.noteRequest(chargeId, id),
+          onUsage: (reported) => { usage = reported },
+        } : undefined)[Symbol.asyncIterator]()
+        iterator = stream
+        for (;;) {
+          const chunk = await withAbort(() => stream.next(), signal)
+          signal.throwIfAborted()
+          if (chunk.done) break
+          if (!chunk.value) continue
+          if (output.length + chunk.value.length > RESPONSE_LIMIT) throw new ProviderError('response_limit')
+          output += chunk.value
+          emit({ type: 'delta', conversationId, turnId, delta: chunk.value })
+        }
+        if (!output.trim()) throw new ProviderError('provider_incomplete')
+        if (quote) this.#cloud = 'available'
+      } catch (error) {
+        if (quote && error instanceof ProviderError && error.rejected) settlement = 'released'
+        if (controller.signal.aborted || transportSignal.aborted) {
+          status = 'cancelled'
+        } else {
+          status = 'failed'
+          failure = deadline.aborted ? 'timeout'
+            : error instanceof ProviderError ? error.code : 'provider_unavailable'
+          if (quote) this.#cloud = 'error'
+        }
+      } finally {
+        if (quote && usage) {
+          const costNanos = usageCost(quote.tariff, usage)
+          if (costNanos !== undefined) settlement = { costNanos, usage }
+        }
       }
     } finally {
       controller.abort()
       if (iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       try {
-        this.#memory.finish(conversationId, turnId, output, status, failure)
+        if (started) this.#memory.finish(conversationId, turnId, output, status, failure, settlement)
       } finally {
         this.#active = undefined
         finish.resolve()
