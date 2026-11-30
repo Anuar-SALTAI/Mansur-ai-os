@@ -4,13 +4,19 @@ import { MansurCore } from './core.ts'
 import { HOST, integrationApi, staticFiles } from './http.ts'
 import { Memory } from './memory.ts'
 import { MockProvider } from './providers/mock.ts'
-import { readOpenAIKey } from './credentials.ts'
+import { readServiceKeys } from './credentials.ts'
 import { ModelRouter } from './providers/router.ts'
 import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
 
+import { AzureSpeech, OpenAITranscription } from './voice/providers.ts'
+import { VoiceSessionManager } from './voice/session.ts'
+import { azureRate } from './voice/tariffs.ts'
+
 const password = process.env.MANSUR_LOCAL_PASSWORD
-const enableCloud = process.env.MANSUR_ENABLE_OPENAI
+const enableCloud = process.env.MANSUR_ENABLE_OPENAI ?? '0'
+const enableTranscription = process.env.MANSUR_ENABLE_OPENAI_STT ?? '0'
+const enableSynthesis = process.env.MANSUR_ENABLE_AZURE_TTS ?? '0'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = 8787
 
@@ -26,23 +32,34 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if (enableCloud && enableCloud !== '0' && enableCloud !== '1') {
-    console.error('MANSUR_ENABLE_OPENAI: use 0 or 1.')
+  if ([enableCloud, enableTranscription, enableSynthesis].some((setting) => setting !== '0' && setting !== '1')) {
+    console.error('Provider switches accept only 0 or 1.')
     process.exitCode = 1
     return
   }
-  let key: string | undefined
-  if (enableCloud === '1') {
+  const useOpenAI = enableCloud === '1' || enableTranscription === '1'
+  const useAzure = enableSynthesis === '1'
+  const rate = useAzure ? azureRate(process.env.MANSUR_AZURE_MAX_USD_PER_MILLION) : undefined
+  if (useAzure && !rate) {
+    console.error('Azure East US synthesis requires an approved USD rate ceiling.')
+    process.exitCode = 1
+    return
+  }
+  let openAIKey: string | undefined
+  let azureKey: string | undefined
+  if (useOpenAI || useAzure) {
     try {
-      key = await readOpenAIKey(process.stdin)
+      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure))
+      openAIKey = useOpenAI ? keys.shift() : undefined
+      azureKey = useAzure ? keys.shift() : undefined
     } catch {
-      console.error('Supply an OpenAI credential on stdin from the trusted host secret store.')
+      console.error('Supply enabled provider credentials on stdin from the trusted host secret store.')
       process.exitCode = 1
       return
     }
   }
   const router = new ModelRouter(new MockProvider(), Object.keys(tariffs).map((id) => ({
-    id, provider: 'openai', client: key ? new OpenAIProvider(key, id) : null,
+    id, provider: 'openai', client: openAIKey && enableCloud === '1' ? new OpenAIProvider(openAIKey, id) : null,
   })))
 
   let files: ReturnType<typeof staticFiles>
@@ -55,9 +72,10 @@ async function main() {
   }
 
   let core: MansurCore
+  let voice: VoiceSessionManager
   let memory: Memory | undefined
   const server = integrationApi({
-    core: () => core, password, files,
+    core: () => core, voice: () => voice, password, files,
     audit: (event) => console.info('[mansur]', event),
   })
   try {
@@ -71,6 +89,10 @@ async function main() {
     memory = new Memory(join(directory, 'mansur.sqlite'))
     memory.recoverInterrupted()
     core = new MansurCore(memory, router)
+    voice = new VoiceSessionManager(memory, {
+      stt: openAIKey && enableTranscription === '1' ? new OpenAITranscription(openAIKey) : undefined,
+      tts: azureKey && rate ? { provider: new AzureSpeech(azureKey), nanosPerCharacter: rate } : undefined,
+    })
     console.info(`MANSUR AI OS · http://${HOST}:${port} · mock`)
   } catch (error) {
     memory?.close()
@@ -82,7 +104,7 @@ async function main() {
   }
 
   const stop = () => {
-    server.close(() => void core.stop().finally(() => memory?.close()))
+    server.close(() => void Promise.all([core.stop(), voice.stop()]).finally(() => memory?.close()))
     server.closeAllConnections()
   }
   process.once('SIGINT', stop)

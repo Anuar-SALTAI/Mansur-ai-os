@@ -1,5 +1,7 @@
 import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
+import type { Transcribed, VoiceReport, VoiceSettings } from '../shared/voice'
+
 export class ApiError extends Error {
   readonly code: ErrorCode
   constructor(code: ErrorCode) {
@@ -14,9 +16,9 @@ async function request(path: string, token?: string, init?: RequestInit) {
     response = await fetch(API + path, {
       ...init, credentials: 'omit', redirect: 'error', cache: 'no-store',
       headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
         ...init?.headers,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       },
     })
   } catch {
@@ -38,6 +40,21 @@ export async function login(password: string) {
 
 export function conversationApi(token: string) {
   return {
+    voice: {
+      report: async () => (await request('/voice/settings', token)).json() as Promise<VoiceReport>,
+      save: async (settings: VoiceSettings) => (await request('/voice/settings', token, {
+        method: 'PUT', body: JSON.stringify(settings),
+      })).json() as Promise<VoiceReport>,
+      transcribe: async (conversation: string, operation: string, wav: ArrayBuffer, signal: AbortSignal) =>
+        (await request('/voice/transcribe?' + new URLSearchParams({ conversation, operation }), token, {
+          method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav, signal,
+        })).json() as Promise<Transcribed>,
+      speak: async (operation: string, locale: Locale, signal: AbortSignal,
+        target?: { conversation: string; turn: string; automatic: boolean }) =>
+        (await request('/voice/speak', token, {
+          method: 'POST', body: JSON.stringify({ ...target, operation, locale }), signal,
+        })).blob(),
+    },
     settings: async () => (await request('/settings', token)).json() as Promise<Settings>,
     replyProfile: async (profile: ReplyProfile) => (await request('/settings/reply-profile', token, {
       method: 'PUT', body: JSON.stringify({ profile }),
@@ -64,9 +81,9 @@ export function conversationApi(token: string) {
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

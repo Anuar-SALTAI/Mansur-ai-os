@@ -16,12 +16,14 @@ export function useChat(locale: Locale) {
   const client = useRef<Client | null>(null)
   const lock = useRef(false)
   const pending = useRef<Pending | null>(null)
+  const [voice, setVoice] = useState<Client['voice']>()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
   const [detail, setDetail] = useState<ConversationDetail | null>(null)
   const [error, setError] = useState<ErrorCode | null>(null)
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState<Turn | null>(null)
+  const [newReply, setNewReply] = useState<{ conversation: string; turn: string } | null>(null)
   const [stopping, setStopping] = useState(false)
   const setPhase = useStore((state) => state.setPhase)
 
@@ -38,9 +40,11 @@ export function useChat(locale: Locale) {
       setError(code)
       if (code === 'unauthorized' || !client.current) {
         client.current = null
+        setVoice(undefined)
         setSettings(null)
         setHistory(emptyHistory)
         setDetail(null)
+        setNewReply(null)
         setPhase('offline')
       }
       return false
@@ -70,6 +74,7 @@ export function useChat(locale: Locale) {
     const selected = page.conversations.at(0)
     const thread = selected ? await api.detail(selected.id) : null
     client.current = api
+    setVoice(api.voice)
     setPhase('boot')
     setSettings(configuration)
     setHistory(page)
@@ -115,7 +120,9 @@ export function useChat(locale: Locale) {
     setDetail({ ...page, turns: [...page.turns, ...detail.turns] })
   })
 
-  const send = (text: string, consent: boolean, continuedFrom?: string) => run(async () => {
+  const send = (text: string, consent: boolean, {
+    continuedFrom, voiceSession, language = locale,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale } = {}) => run(async () => {
     const api = client.current
     if (!api) return
     const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
@@ -128,7 +135,7 @@ export function useChat(locale: Locale) {
     setActive(turn)
     setPhase('thinking')
     try {
-      await api.stream(id, turnId, text, locale, consent, current.abort.signal, (event) => {
+      await api.stream(id, turnId, text, language, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
         if (event.type === 'started') current.started = true
         if (event.type === 'delta') {
@@ -137,8 +144,9 @@ export function useChat(locale: Locale) {
         }
         if (event.type === 'finished') turn = { ...turn, status: event.status, error: event.error }
         setActive(turn)
-      }, continuedFrom)
+      }, continuedFrom, voiceSession)
       const finalTurn = turn
+      if (finalTurn.status === 'completed') setNewReply({ conversation: id, turn: turnId })
       setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
     } catch (failure) {
       if (current.abort.signal.aborted || current.started) {
@@ -209,6 +217,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, newReply, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
 }

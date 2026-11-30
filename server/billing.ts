@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { MAX_BUDGET_CENTS, type Limits, type PendingCharge, type Spending, type Usage, type UsageReport } from '../shared/protocol.ts'
+import type { ChargeStage, VoiceReport } from '../shared/voice.ts'
 import { CoreError } from './errors.ts'
 import { NANOS_PER_CENT } from './tariffs.ts'
 
@@ -38,8 +39,8 @@ export const billingMigration = `
 
 const defaults: Limits = { requestCents: 5, dayCents: 100, monthCents: 500 }
 
-export type Reservation = { model: string; tariffVersion: string; maxNanos: number; openedAt: number }
-export type Settlement = { costNanos: number; usage: Usage } | 'unconfirmed' | 'released'
+export type Reservation = { model: string; tariffVersion: string; maxNanos: number; openedAt: number; stage?: ChargeStage; group?: string }
+export type Settlement = { costNanos: number; usage?: Usage } | 'unconfirmed' | 'released'
 
 function utcBounds(now: number) {
   const date = new Date(now)
@@ -93,11 +94,15 @@ export class Billing {
     return { costNanos, usage }
   }
 
-  check(owner: string, amount: number, now: number) {
+  check(owner: string, amount: number, now: number, group?: string) {
     const limits = this.#limits(owner)
     const { day, month } = utcBounds(now)
     const pending = this.#pendingNanos(owner)
-    if (amount > limits.requestCents * NANOS_PER_CENT ||
+    const groupTotal = group ? this.#db.prepare(`SELECT coalesce(sum(
+        CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos ELSE cost_nanos END
+      ), 0) AS amount FROM model_charges WHERE owner_id = ? AND coalesce(group_id, turn_id) = ?`)
+      .get(owner, group)?.amount as number : 0
+    if (groupTotal + amount > limits.requestCents * NANOS_PER_CENT ||
         pending + amount + this.#spending(owner, day).costNanos > limits.dayCents * NANOS_PER_CENT ||
         pending + amount + this.#spending(owner, month).costNanos > limits.monthCents * NANOS_PER_CENT) {
       throw new CoreError('budget_limit')
@@ -106,12 +111,13 @@ export class Billing {
 
   reserve(owner: string, conversationId: string, turnId: string, reservation: Reservation) {
     if (!this.#db.isTransaction) throw new Error('reserve_requires_transaction')
-    const { model, tariffVersion, maxNanos, openedAt } = reservation
-    this.check(owner, maxNanos, openedAt)
+    const { model, tariffVersion, maxNanos, openedAt, stage = 'text', group } = reservation
+    this.check(owner, maxNanos, openedAt, group)
     const id = randomUUID()
     this.#db.prepare(`INSERT INTO model_charges
-      (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved')`).run(id, owner, conversationId, turnId, model, tariffVersion, openedAt, maxNanos)
+      (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state, stage, group_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)`)
+      .run(id, owner, conversationId, turnId, model, tariffVersion, openedAt, maxNanos, stage, group ?? null)
     return id
   }
 
@@ -132,7 +138,8 @@ export class Billing {
     this.#db.prepare(`UPDATE model_charges SET state = 'settled', cost_nanos = ?, input_tokens = ?,
       cached_tokens = ?, cache_write_30m = ?, cache_write_12h = ?, output_tokens = ?, reasoning_tokens = ?
       WHERE conversation_id = ? AND turn_id = ? AND state = 'reserved'`)
-      .run(costNanos, usage.input, usage.cached, usage.cacheWrite30m, usage.cacheWrite12h, usage.output, usage.reasoning,
+      .run(costNanos, usage?.input ?? null, usage?.cached ?? null, usage?.cacheWrite30m ?? null,
+        usage?.cacheWrite12h ?? null, usage?.output ?? null, usage?.reasoning ?? null,
         conversationId, turnId)
   }
 
@@ -147,6 +154,22 @@ export class Billing {
     const { changes } = this.#db.prepare(`UPDATE model_charges SET state = 'reconciled', cost_nanos = ?, reconciled_at = ?
       WHERE owner_id = ? AND id = ? AND state = 'unconfirmed'`).run(costNanos, Date.now(), owner, id)
     if (changes !== 1) throw new CoreError('not_found')
+  }
+
+  voiceCosts(owner: string, now = Date.now()): VoiceReport['costs'] {
+    const { day, month } = utcBounds(now)
+    const groups = this.#db.prepare(`SELECT stage,
+      coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS day,
+      coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS month,
+      coalesce(sum(CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos END), 0) AS reserved
+      FROM model_charges WHERE owner_id = ? GROUP BY stage`).all(day, month, owner)
+    const zero = { day: 0, month: 0, reserved: 0 }
+    const costs: VoiceReport['costs'] = { text: zero, stt: zero, tts: zero }
+    for (const row of groups) {
+      const stage = row.stage as ChargeStage
+      costs[stage] = { day: Number(row.day), month: Number(row.month), reserved: Number(row.reserved) }
+    }
+    return costs
   }
 
   report(owner: string, now = Date.now()): UsageReport {

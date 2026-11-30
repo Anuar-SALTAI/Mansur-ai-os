@@ -4,6 +4,8 @@ import { createReadStream, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
+import { MAX_RECORD_BYTES } from '../shared/voice.ts'
+import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess } from './access.ts'
 import type { MansurCore } from './core.ts'
 import { CoreError } from './errors.ts'
@@ -20,8 +22,8 @@ const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cance
 
 const securityHeaders = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -34,6 +36,7 @@ const statusByError: Record<ErrorCode, number> = {
   provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
   provider_connection: 502, provider_filtered: 502, provider_message_limit: 502, output_token_limit: 502,
   continuation_unavailable: 409, connection_lost: 503, provider_quota: 502, provider_model: 502,
+  voice_disabled: 403, voice_consent: 403, voice_audio: 400, voice_length: 400, voice_empty: 400, voice_session: 409,
   budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
 }
 
@@ -42,20 +45,29 @@ function json(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
+async function readBytes(req: IncomingMessage, limit: number) {
+  if (Number(req.headers['content-length']) > limit) throw new CoreError('body_limit')
+  let length = 0
+  const chunks: Buffer[] = []
+  try {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      chunks.push(chunk)
+      length += chunk.length
+      if (length > limit) throw new CoreError('body_limit')
+    }
+    return Buffer.concat(chunks, length)
+  } finally {
+    chunks.forEach((chunk) => chunk.fill(0))
+  }
+}
+
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
-  if (Number(req.headers['content-length']) > BODY_LIMIT) throw new CoreError('body_limit')
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new CoreError('invalid_request')
   }
-  let length = 0
-  const chunks: Buffer[] = []
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    length += chunk.length
-    if (length > BODY_LIMIT) throw new CoreError('body_limit')
-    chunks.push(chunk)
-  }
+  const data = await readBytes(req, BODY_LIMIT)
   try {
-    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
   } catch {
     throw new CoreError('invalid_request')
@@ -93,6 +105,7 @@ type AuditEvent = 'login_ok' | 'unexpected_error'
 export function integrationApi(options: {
   core: () => MansurCore
   password: string
+  voice?: () => VoiceSessionManager
   files?: ReturnType<typeof staticFiles>
   audit?: (event: AuditEvent) => void
 }) {
@@ -159,6 +172,53 @@ export function integrationApi(options: {
 
     const principal = access.authenticate(req.headers.authorization)
     if (!principal) throw new CoreError('unauthorized')
+    if (url.pathname.startsWith(API + '/voice/')) {
+      const voice = options.voice?.()
+      if (!voice) throw new CoreError('not_found')
+      const path = url.pathname.slice(API.length)
+      if (path === '/voice/settings') {
+        if (method === 'GET') return json(res, 200, voice.report(principal))
+        if (method === 'PUT') return json(res, 200, voice.update(principal, await body(req)))
+      }
+      if (method !== 'POST') throw new CoreError('not_found')
+      const disconnect = new AbortController()
+      const close = () => disconnect.abort()
+      res.once('close', close)
+      if (res.destroyed) close()
+      try {
+        if (path === '/voice/transcribe') {
+          const conversation = url.searchParams.get('conversation')
+          const operation = url.searchParams.get('operation')
+          if (!conversation || !operation || !isId.test(conversation) || !isId.test(operation) ||
+              req.headers['content-type'] !== 'audio/wav') throw new CoreError('invalid_request')
+          const audio = await readBytes(req, MAX_RECORD_BYTES)
+          res.setTimeout(0)
+          return json(res, 200, await voice.transcribe(principal, conversation, operation, audio, disconnect.signal))
+        }
+        if (path === '/voice/speak') {
+          const { operation, conversation, turn, automatic, locale } = await body(req)
+          if (typeof operation !== 'string' || !isId.test(operation) || !locales.includes(locale as Locale) ||
+              (automatic !== undefined && typeof automatic !== 'boolean')) throw new CoreError('invalid_request')
+          let target: { conversation: string; turn: string; automatic: boolean } | undefined
+          if (conversation !== undefined || turn !== undefined) {
+            if (typeof conversation !== 'string' || typeof turn !== 'string' || !isId.test(conversation) || !isId.test(turn)) {
+              throw new CoreError('invalid_request')
+            }
+            target = { conversation, turn, automatic: automatic === true }
+          } else if (automatic) throw new CoreError('invalid_request')
+          res.setTimeout(0)
+          const result = await voice.speak(principal, operation, target, locale as Locale, disconnect.signal)
+          res.writeHead(200, { 'Content-Type': result.type, 'Content-Length': result.audio.length })
+          res.once('close', () => result.audio.fill(0))
+          res.end(result.audio)
+          return
+        }
+        throw new CoreError('not_found')
+      } finally {
+        res.off('close', close)
+        res.socket?.setTimeout(SOCKET_IDLE_MS)
+      }
+    }
     const core = options.core()
     if (method === 'GET' && url.pathname === API + '/provider') {
       json(res, 200, core.providerStatus(principal))
@@ -220,8 +280,11 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale, cloudConsent, continuedFrom } = await body(req)
+      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession } = await body(req)
       if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
+        throw new CoreError('invalid_request')
+      }
+      if (voiceSession !== undefined && (typeof voiceSession !== 'string' || !isId.test(voiceSession) || continuedFrom !== undefined)) {
         throw new CoreError('invalid_request')
       }
       if (continuedFrom === undefined) {
@@ -240,7 +303,7 @@ export function integrationApi(options: {
       if (res.destroyed) disconnect.abort()
       try {
         await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
-          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom },
+          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {

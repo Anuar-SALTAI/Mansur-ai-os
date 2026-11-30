@@ -25,7 +25,8 @@ if (root.includes('*') || data.includes('*')) {
   // Keep provider credentials and Node debug/TLS overrides out of the child environment.
   const env = { MANSUR_DATA_DIR: data }
   for (const [key, value] of Object.entries(process.env)) {
-    if (['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATH', 'MANSUR_LOCAL_PASSWORD', 'MANSUR_ENABLE_OPENAI'].includes(key.toUpperCase())) {
+    if (['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATH', 'MANSUR_LOCAL_PASSWORD', 'MANSUR_ENABLE_OPENAI',
+      'MANSUR_ENABLE_OPENAI_STT', 'MANSUR_ENABLE_AZURE_TTS', 'MANSUR_AZURE_MAX_USD_PER_MILLION'].includes(key.toUpperCase())) {
       env[key] = value
     }
   }

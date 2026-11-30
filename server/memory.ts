@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type ReplyProfile, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
+import { defaultVoice, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
 import { CoreError } from './errors.ts'
 
@@ -34,6 +35,18 @@ const migrations = [
   CREATE TABLE reply_preferences (
     owner_id TEXT PRIMARY KEY,
     profile TEXT NOT NULL CHECK (profile IN ('short', 'standard', 'detailed', 'deep'))
+  );`,
+  `ALTER TABLE model_charges ADD COLUMN stage TEXT NOT NULL DEFAULT 'text' CHECK (stage IN ('text', 'stt', 'tts'));
+  ALTER TABLE model_charges ADD COLUMN group_id TEXT;
+  CREATE INDEX charge_group ON model_charges(owner_id, coalesce(group_id, turn_id));
+  ALTER TABLE turns ADD COLUMN voice_group TEXT;
+  CREATE TABLE voice_settings (owner_id TEXT PRIMARY KEY, config TEXT NOT NULL);
+  CREATE TABLE voice_operations (
+    owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('stt', 'tts')),
+    state TEXT NOT NULL CHECK (state IN ('running', 'ready', 'done', 'failed')),
+    auto_for TEXT, used_by TEXT, created_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, id), UNIQUE (owner_id, conversation_id, auto_for)
   );`,
 ]
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed'
@@ -85,6 +98,7 @@ export class Memory {
     this.#transaction(() => {
       this.#db.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'running'")
       this.billing.recoverInterrupted()
+      this.#db.exec("UPDATE voice_operations SET state = 'failed' WHERE state = 'running'")
     })
   }
 
@@ -132,6 +146,59 @@ export class Memory {
         throw new CoreError('busy')
       }
       return this.#db.prepare('DELETE FROM conversations WHERE owner_id = ? AND id = ?').run(owner, id).changes === 1
+    })
+  }
+
+  voiceSettings(owner: string): VoiceSettings {
+    const row = this.#db.prepare('SELECT config FROM voice_settings WHERE owner_id = ?').get(owner)
+    return row ? { ...defaultVoice, ...JSON.parse(String(row.config)) } : { ...defaultVoice }
+  }
+
+  setVoiceSettings(owner: string, settings: VoiceSettings) {
+    this.#db.prepare(`INSERT INTO voice_settings VALUES (?, ?)
+      ON CONFLICT(owner_id) DO UPDATE SET config = excluded.config`).run(owner, JSON.stringify(settings))
+  }
+
+  requireVoiceSession(owner: string, conversation: string, session: string) {
+    const row = this.#db.prepare(`SELECT 1 FROM voice_operations WHERE owner_id = ? AND conversation_id = ?
+      AND id = ? AND stage = 'stt' AND state = 'ready' AND used_by IS NULL AND created_at >= ?`)
+      .get(owner, conversation, session, Date.now() - 30 * 60 * 1000)
+    if (!row) throw new CoreError('voice_session')
+  }
+
+  voiceReply(owner: string, conversation: string, turn: string) {
+    const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId FROM turns
+      JOIN conversations ON turns.conversation_id = conversations.id
+      WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
+      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null } | undefined
+    if (!reply) throw new CoreError('not_found')
+    return reply
+  }
+
+  beginVoiceOperation(owner: string, conversation: string, id: string, stage: VoiceStage,
+    cloud: boolean, automaticFor: string | null, reservation?: Reservation) {
+    this.#transaction(() => {
+      if (conversation !== 'preview' && !this.find(owner, conversation)) throw new CoreError('not_found')
+      const settings = this.voiceSettings(owner)
+      if (!settings.enabled || (automaticFor && !settings.autoplay)) throw new CoreError('voice_disabled')
+      const selectedCloud = stage === 'stt' ? settings.stt === 'openai' : settings.tts === 'azure'
+      if (selectedCloud !== cloud) throw new CoreError('conflict')
+      if (cloud && !(stage === 'stt' ? settings.audioConsent : settings.synthesisConsent)) {
+        throw new CoreError('voice_consent')
+      }
+      const result = this.#db.prepare(`INSERT OR IGNORE INTO voice_operations
+        (owner_id, conversation_id, id, stage, state, auto_for, created_at) VALUES (?, ?, ?, ?, 'running', ?, ?)`)
+        .run(owner, conversation, id, stage, automaticFor, Date.now())
+      if (result.changes !== 1) throw new CoreError('conflict')
+      if (reservation) this.billing.reserve(owner, conversation, id, reservation)
+    })
+  }
+
+  finishVoiceOperation(owner: string, conversation: string, id: string, state: 'ready' | 'done' | 'failed', settlement?: Settlement) {
+    this.#transaction(() => {
+      const result = this.#db.prepare(`UPDATE voice_operations SET state = ? WHERE owner_id = ?
+        AND conversation_id = ? AND id = ? AND state = 'running'`).run(state, owner, conversation, id)
+      if (settlement && result.changes === 1) this.billing.finish(conversation, id, settlement)
     })
   }
 
@@ -202,21 +269,28 @@ export class Memory {
   }
 
   start(owner: string, conversationId: string, turnId: string, input: string, locale: Locale, personaVersion: string,
-    { reservation, confirmed = false, continuedFrom }: {
-      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string
+    { reservation, confirmed = false, continuedFrom, voiceSession }: {
+      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string
     } = {}) {
     return this.#transaction(() => {
       if (this.getTurn(conversationId, turnId)) throw new CoreError('conflict')
       // The policy may have changed while the provider counted tokens.
       if (reservation) this.requireCloudConsent(owner, conversationId, confirmed)
       if (continuedFrom) this.requireContinuation(conversationId, continuedFrom)
-      const chargeId = reservation && this.billing.reserve(owner, conversationId, turnId, reservation)
+      if (voiceSession) {
+        this.requireVoiceSession(owner, conversationId, voiceSession)
+        this.#db.prepare('UPDATE voice_operations SET used_by = ? WHERE owner_id = ? AND id = ?').run(turnId, owner, voiceSession)
+      }
+      const chargeId = reservation && this.billing.reserve(owner, conversationId, turnId, {
+        ...reservation, group: voiceSession,
+      })
       const touched = this.#db.prepare(`UPDATE conversations SET
         title = coalesce(title, ?), updated_at = ? WHERE id = ? AND owner_id = ?`)
         .run(Array.from(input.replace(/\s+/g, ' ')).slice(0, 72).join(''), Date.now(), conversationId, owner)
       if (touched.changes !== 1) throw new Error('conversation_scope')
-      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from)
-        VALUES (?, ?, ?, 'running', ?, ?, ?)`).run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null)
+      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group)
+        VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`)
+        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null)
       return chargeId
     })
   }

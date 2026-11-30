@@ -101,7 +101,7 @@ test('local API authenticates and verifies loopback Host and exact Origin', asyn
   assert.equal(valid.status, 200)
   assert.deepEqual(await valid.json(), { provider: 'mock', state: 'local' })
   assert.equal(valid.headers.get('cache-control'), 'no-store')
-  assert.match(valid.headers.get('permissions-policy') ?? '', /camera=\(\), microphone=\(\)/)
+  assert.match(valid.headers.get('permissions-policy') ?? '', /camera=\(\), microphone=\(self\)/)
   assert.ok(!valid.headers.has('access-control-allow-origin'))
   assert.equal((await call('/provider', { token: 'incorrect' })).status, 401)
   assert.equal((await call('/provider', { token, from: 'http://127.0.0.1:3000' })).status, 403)
