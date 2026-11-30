@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { Component, useMemo, type ReactNode } from 'react'
 import { Canvas, useFrame } from '@react-three/fiber'
 import {
   EffectComposer,
@@ -12,17 +12,14 @@ import * as THREE from 'three'
 import { Core } from './Core'
 import { Particles } from './Particles'
 import { Orbits } from './Orbits'
-import { useStore, phaseColor, accentFor, type Phase } from '../store'
+import { useStore, phaseColor, type Phase } from '../store'
 
 /** Rings spin harder while JARVIS is working — reads as effort. */
 const spinFor: Record<Phase, number> = {
   offline: 0.08, // barely turning — the machine is off
   boot: 3.2,
   dormant: 0.25,
-  waking: 4.5,
-  listening: 1.1,
   thinking: 2.8,
-  tooling: 3.6,
   speaking: 1.4,
 }
 
@@ -106,7 +103,7 @@ function aim(tint: Tint, css: string): THREE.Color {
 
 const STYLE_INDEX = { ring: 0, sphere: 1, wire: 2 } as const
 
-function Rig() {
+function Rig({ lite }: { lite: boolean }) {
   const drive = useMemo<Drive>(
     () => ({
       color: new THREE.Color(phaseColor.offline),
@@ -126,36 +123,11 @@ function Rig() {
     [],
   )
   const target = useMemo<Tint>(() => ({ key: '', color: new THREE.Color() }), [])
-  const reactorTarget = useMemo<Tint>(
-    () => ({ key: '', color: new THREE.Color() }),
-    [],
-  )
-
   useFrame((state, dt) => {
-    // Read imperatively rather than subscribing — see the note on Drive.
-    const { phase, level, ui } = useStore.getState()
-
-    // accentFor owns the accent -> palette -> phase resolution order. The scene
-    // asking the store for the answer rather than working it out again is what
-    // keeps the orb and the HUD from ever disagreeing about the colour.
-    const accent = accentFor(phase, ui)
+    const { phase } = useStore.getState()
+    const accent = phaseColor[phase]
     drive.color.lerp(aim(target, accent), Math.min(1, dt * 2.5))
-
-    const r = ui.reactor
-    drive.reactor.color.lerp(
-      aim(reactorTarget, r.color ?? accent),
-      Math.min(1, dt * 2.5),
-    )
-    // Smoothed rather than assigned, so "make it twice the size" grows into
-    // place instead of snapping. The style is the exception: it is a mode, and
-    // easing between two of them would drag the picture through the third.
-    const k = Math.min(1, dt * 5)
-    drive.reactor.scale += (r.scale - drive.reactor.scale) * k
-    drive.reactor.intensity += (r.intensity - drive.reactor.intensity) * k
-    drive.reactor.spin += (r.spin - drive.reactor.spin) * k
-    drive.reactor.style = STYLE_INDEX[r.style] ?? STYLE_INDEX.ring
-    drive.reactor.visible = r.visible
-
+    drive.reactor.color.copy(drive.color)
     drive.spin += (spinFor[phase] - drive.spin) * Math.min(1, dt * 2)
     drive.amp = phase === 'dormant' || phase === 'offline' ? AMP_CALM : AMP_LIVE
     // Held shut until the reactor is powered on, so the ring builds itself out
@@ -166,8 +138,7 @@ function Rig() {
     const idle = phase === 'offline' ? 0.02 : phase === 'dormant' ? 0.05 : 0.12
     const breathe =
       (Math.sin(state.clock.elapsedTime * 0.9) * 0.5 + 0.5) * idle
-    const want = Math.max(level, breathe)
-    drive.level += (want - drive.level) * Math.min(1, dt * 9)
+    drive.level += (breathe - drive.level) * Math.min(1, dt * 9)
 
     // Slow drift on the camera keeps handheld-ish life in the shot.
     const t = state.clock.elapsedTime
@@ -186,55 +157,71 @@ function Rig() {
   return (
     <>
       <Core drive={drive} />
-      <Particles drive={drive} />
+      {!lite && <Particles drive={drive} />}
       <Orbits />
     </>
   )
 }
 
-export function Scene() {
-  return (
-    <Canvas
-      className="scene"
-      camera={{ position: [0, 0, 6.2], fov: 45 }}
-      gl={{ antialias: true, alpha: true }}
-      dpr={[1, 2]}
-    >
-      <Rig />
-      {/*
-        multisampling={0} on purpose. The default is 8, which allocates a
-        half-float MSAA target — at dpr 2 that is a 3200x1800 buffer — and there
-        is not one polygon edge in this scene for it to smooth: everything is
-        additive blobs, point sprites and lines, all of which are already
-        soft-edged by their own falloff and then blurred again by bloom.
+class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
 
-        Tone mapping is also deliberate, if less obviously so. EffectComposer
-        forces gl.toneMapping to NoToneMapping while it is mounted (there is no
-        prop for it), so the additive output clips instead of rolling off. That
-        hard clip to white is the neon look this piece wants — the sweep and the
-        rim are meant to blow out. If you ever want the filmic roll-off back,
-        add a <ToneMapping mode={ToneMappingMode.ACES_FILMIC} /> effect at the
-        end of this chain rather than touching the renderer.
-      */}
-      <EffectComposer multisampling={0}>
-        {/* Bloom is what turns additive lines into "hologram". */}
-        <Bloom
-          intensity={1.15}
-          // A higher threshold keeps the mid-tones intact so the orb doesn't
-          // flatten into a solid white disc.
-          luminanceThreshold={0.22}
-          luminanceSmoothing={0.85}
-          mipmapBlur
-          radius={0.72}
-        />
-        <ChromaticAberration
-          offset={new THREE.Vector2(0.0009, 0.0012)}
-          radialModulation={false}
-          modulationOffset={0}
-        />
-        <Noise opacity={0.035} blendFunction={BlendFunction.OVERLAY} />
-        <Vignette eskil={false} offset={0.22} darkness={0.95} />
-      </EffectComposer>
-    </Canvas>
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  render() {
+    return this.state.failed ? <div className="scene scene-fallback" aria-hidden="true" /> : this.props.children
+  }
+}
+
+export function Scene() {
+  const lite = useStore((state) => state.lite)
+  return (
+    <SceneBoundary key={lite ? 'lite' : 'full'}>
+      <Canvas
+        className="scene"
+        camera={{ position: [0, 0, 6.2], fov: 45 }}
+        gl={{ antialias: !lite, alpha: true, powerPreference: lite ? 'low-power' : 'default' }}
+        dpr={lite ? 1 : [1, 2]}
+        fallback={<div className="scene scene-fallback" aria-hidden="true" />}
+      >
+        <Rig lite={lite} />
+        {/*
+          multisampling={0} on purpose. The default is 8, which allocates a
+          half-float MSAA target — at dpr 2 that is a 3200x1800 buffer — and there
+          is not one polygon edge in this scene for it to smooth: everything is
+          additive blobs, point sprites and lines, all of which are already
+          soft-edged by their own falloff and then blurred again by bloom.
+
+          Tone mapping is also deliberate, if less obviously so. EffectComposer
+          forces gl.toneMapping to NoToneMapping while it is mounted (there is no
+          prop for it), so the additive output clips instead of rolling off. That
+          hard clip to white is the neon look this piece wants — the sweep and the
+          rim are meant to blow out. If you ever want the filmic roll-off back,
+          add a <ToneMapping mode={ToneMappingMode.ACES_FILMIC} /> effect at the
+          end of this chain rather than touching the renderer.
+        */}
+        {!lite && <EffectComposer multisampling={0}>
+          {/* Bloom is what turns additive lines into "hologram". */}
+          <Bloom
+            intensity={1.15}
+            // A higher threshold keeps the mid-tones intact so the orb doesn't
+            // flatten into a solid white disc.
+            luminanceThreshold={0.22}
+            luminanceSmoothing={0.85}
+            mipmapBlur
+            radius={0.72}
+          />
+          <ChromaticAberration
+            offset={new THREE.Vector2(0.0009, 0.0012)}
+            radialModulation={false}
+            modulationOffset={0}
+          />
+          <Noise opacity={0.035} blendFunction={BlendFunction.OVERLAY} />
+          <Vignette eskil={false} offset={0.22} darkness={0.95} />
+        </EffectComposer>}
+      </Canvas>
+    </SceneBoundary>
   )
 }

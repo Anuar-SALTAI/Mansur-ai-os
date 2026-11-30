@@ -1,0 +1,73 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+
+export type Principal = Readonly<{
+  userId: string
+  channel: 'local-web'
+  deviceId: string
+}>
+
+export type Operation = 'conversation:list' | 'conversation:create' | 'conversation:read'
+  | 'conversation:delete' | 'turn:start' | 'turn:cancel' | 'provider:status'
+
+const operations = new Set<Operation>([
+  'conversation:list', 'conversation:create', 'conversation:read', 'conversation:delete',
+  'turn:start', 'turn:cancel', 'provider:status',
+])
+
+export function permits(principal: Principal, operation: Operation) {
+  return principal.channel === 'local-web' && principal.userId === 'local-owner' && operations.has(operation)
+}
+
+const hash = (value: string) => createHash('sha256').update(value).digest()
+const SESSION_TTL = 8 * 60 * 60 * 1_000
+const LOGIN_WINDOW = 60_000
+const MAX_FAILURES = 8
+const MAX_SESSIONS = 16
+
+export function localAccess(password: string) {
+  const passwordHash = hash(password)
+  const sessions = new Map<string, { principal: Principal; expiresAt: number }>()
+  let failures = 0
+  let nextWindow = 0
+
+  return {
+    login(candidate: string): { token: string } | { error: 'unauthorized' | 'login_limited' } {
+      const now = Date.now()
+      if (now >= nextWindow) {
+        failures = 0
+        nextWindow = now + LOGIN_WINDOW
+      }
+      if (failures >= MAX_FAILURES) return { error: 'login_limited' }
+      if (!timingSafeEqual(hash(candidate), passwordHash)) {
+        failures++
+        return { error: 'unauthorized' }
+      }
+      failures = 0
+      for (const [key, session] of sessions) {
+        if (session.expiresAt <= now) sessions.delete(key)
+      }
+      if (sessions.size >= MAX_SESSIONS) {
+        const oldest = sessions.keys().next()
+        if (!oldest.done) sessions.delete(oldest.value)
+      }
+      const token = randomBytes(32).toString('base64url')
+      sessions.set(hash(token).toString('hex'), {
+        principal: { userId: 'local-owner', channel: 'local-web', deviceId: 'loopback' },
+        expiresAt: now + SESSION_TTL,
+      })
+      return { token }
+    },
+    authenticate(authorization?: string) {
+      const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? '')?.[1]
+      if (!token) return undefined
+      const key = hash(token).toString('hex')
+      const session = sessions.get(key)
+      if (!session) return undefined
+      if (session.expiresAt <= Date.now()) {
+        sessions.delete(key)
+        return undefined
+      }
+      return session.principal
+    },
+  }
+}
