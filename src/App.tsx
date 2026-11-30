@@ -7,6 +7,7 @@ import { useChat } from './useChat'
 import { Blade } from './ui/Blades'
 import { Boot } from './ui/Boot'
 import { Hud } from './ui/Hud'
+import { VoiceControls } from './ui/VoiceControls'
 import { SettingsPanel } from './ui/SettingsPanel'
 
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
@@ -182,6 +183,12 @@ export default function App() {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
+                {!chat.busy && !deleting && !settingsOpen && <VoiceControls key={JSON.stringify([id, locale])}
+                  locale={locale} reply={latest?.status === 'completed' ? latest.output : undefined}
+                  append={(text) => {
+                    setDraft((value) => [value, text].filter(Boolean).join(' ').slice(0, MAX_MESSAGE))
+                    setCloudConsent(false)
+                  }} />}
                 {cloud && <p className="mansur-cloud-notice">{t.cloudTextNotice}</p>}
                 {cloud && consentMode === 'per-message' && <label className="mansur-consent">
                   <input type="checkbox" checked={cloudConsent} disabled={chat.busy || chat.settings.cloud === 'disabled'}
