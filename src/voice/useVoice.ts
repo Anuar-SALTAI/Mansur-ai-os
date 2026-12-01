@@ -3,14 +3,14 @@ import type { ErrorCode, Locale } from '../../shared/protocol'
 import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings } from '../../shared/voice'
 import { ApiError, type conversationApi } from '../api'
 import { useStore, type VoicePhase } from '../store'
-import { CaptureError, openRecorder, soundMeter } from './capture'
-import { SpeechGate } from './handsFree'
+import { CaptureError, openMicMonitor, openRecorder, soundMeter } from './capture'
+import { InterruptionGate, SpeechGate, type Sensitivity } from './handsFree'
 
 type VoiceClient = ReturnType<typeof conversationApi>['voice']
 type Target = { conversation: string; turn: string }
 export type VoiceError = ErrorCode | CaptureError['code'] | 'playback_blocked'
 
-type Playback = { element: HTMLAudioElement; url: string; disposeMeter?: () => void; context?: AudioContext; settle?: (played: boolean) => void }
+type Playback = { element: HTMLAudioElement; url: string; disposeMeter?: () => void; context?: AudioContext; settle?: (played: boolean) => void; monitor?: AbortController; interrupt?: () => void }
 type AudioCache = { key: string; blob: Blob }
 
 const level = (value: number) => useStore.getState().setAudioLevel(value)
@@ -21,6 +21,9 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const [phase, setPhase] = useState<VoicePhase>('idle')
   const [error, setError] = useState<VoiceError | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
+  const [sensitivity, setSensitivity] = useState<Sensitivity>('normal')
+  const [headphoneInterrupt, setHeadphoneInterrupt] = useState(false)
+  const [monitorFailed, setMonitorFailed] = useState(false)
   const current = useRef<AbortController | null>(null)
   const recorder = useRef<Awaited<ReturnType<typeof openRecorder>> | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -39,6 +42,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     const playing = audio.current
     audio.current = null
     if (!playing) return
+    playing.monitor?.abort()
     playing.settle?.(false)
     playing.element.onended = null
     playing.element.onerror = null
@@ -144,7 +148,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       })
       if (controller.signal.aborted) return null
       recorder.current = capture
-      if (automatic) gate = new SpeechGate(performance.now())
+      if (automatic) gate = new SpeechGate(performance.now(), sensitivity)
       setPhase('listening')
       void refreshDevices()
       timer.current = window.setTimeout(capture.stop, MAX_RECORD_SECONDS * 1000)
@@ -179,6 +183,10 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     }
   }
 
+  function interrupt() {
+    audio.current?.interrupt?.()
+  }
+
   const speak = useCallback(async (target?: Target, automatic = false, waitForEnd = false): Promise<boolean> => {
     if (!client || !settings.enabled || !ttsReady || current.current) return false
     disposePlayback()
@@ -186,6 +194,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     current.current = controller
     setError(null)
     setPhase('preparing')
+    setMonitorFailed(false)
     const key = [target?.conversation, target?.turn, settings.tts, settings.voice, settings.language, target ? '' : locale].join('|')
     let context: AudioContext | undefined
     try {
@@ -207,7 +216,13 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       element.playbackRate = settings.speed
       let settle: ((played: boolean) => void) | undefined
       const ended = waitForEnd ? new Promise<boolean>((resolve) => { settle = resolve }) : null
-      audio.current = { element, url, context, settle }
+      const interruptPlayback = () => {
+        if (controller.signal.aborted || audio.current?.element !== element) return
+        settle?.(true)
+        disposePlayback()
+        setPhase('idle')
+      }
+      audio.current = { element, url, context, settle, interrupt: waitForEnd ? interruptPlayback : undefined }
       if (context?.state === 'running') {
         const source = context.createMediaElementSource(element)
         source.connect(context.destination)
@@ -228,7 +243,19 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       } catch {
         throw new CaptureError('audio_unavailable')
       }
-      if (!controller.signal.aborted && audio.current?.element === element) setPhase('playing')
+      if (!controller.signal.aborted && audio.current?.element === element) {
+        setPhase('playing')
+        if (waitForEnd && headphoneInterrupt) {
+          const monitor = new AbortController()
+          audio.current.monitor = monitor
+          const gate = new InterruptionGate(sensitivity)
+          void openMicMonitor(settings.device, monitor.signal, value => {
+            if (!monitor.signal.aborted && gate.sample(value)) interruptPlayback()
+          }).catch(() => {
+            if (!monitor.signal.aborted) setMonitorFailed(true)
+          })
+        }
+      }
       return ended ? await ended : !controller.signal.aborted
     } catch (reason) {
       if (current.current === controller) disposePlayback()
@@ -245,7 +272,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         if (updated) setReport(updated)
       }
     }
-  }, [client, disposePlayback, locale, settings, ttsReady])
+  }, [client, disposePlayback, locale, settings, ttsReady, headphoneInterrupt, sensitivity])
 
   useEffect(() => {
     if (!newReply || autoSeen.current === newReply.turn) return
@@ -268,5 +295,6 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     sttReady)
   const canSpeak = Boolean(client && settings.enabled &&
     ttsReady)
-  return { report: client ? report : null, phase, error, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, canRecord, canSpeak }
+  return { report: client ? report : null, phase, error, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
+    sensitivity, setSensitivity, headphoneInterrupt, setHeadphoneInterrupt, monitorFailed }
 }

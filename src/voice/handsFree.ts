@@ -1,14 +1,38 @@
 // Local amplitude-based speech gate, not a neural speech classifier.
 // Meter values are scaled RMS (0..1); no audio or network access here.
+export const speechThresholds = { high: 0.025, normal: 0.06, low: 0.10 } as const
+export type Sensitivity = keyof typeof speechThresholds
+
+// A sustained local sound can interrupt playback only in explicitly enabled
+// headphone mode. This gate does not identify a speaker or recognize words.
+export class InterruptionGate {
+  #consecutive = 0
+  #fired = false
+  readonly #threshold: number
+  constructor(sensitivity: Sensitivity) {
+    this.#threshold = Math.max(0.05, speechThresholds[sensitivity] * 1.6)
+  }
+  sample(level: number): boolean {
+    if (this.#fired) return false
+    this.#consecutive = level >= this.#threshold ? this.#consecutive + 1 : 0
+    if (this.#consecutive < 4) return false
+    this.#fired = true
+    return true
+  }
+}
+
 export class SpeechGate {
   #startedAt: number
   #lastSpeech: number
   #consecutive = 0
   #speech = false
-  constructor(now: number) { this.#startedAt = now; this.#lastSpeech = now }
+  readonly #threshold: number
+  constructor(now: number, sensitivity: Sensitivity = 'normal') {
+    this.#startedAt = now; this.#lastSpeech = now; this.#threshold = speechThresholds[sensitivity]
+  }
   get heardSpeech() { return this.#speech }
   sample(level: number, now: number): 'continue' | 'finish' | 'idle' {
-    if (level >= 0.06) {
+    if (level >= this.#threshold) {
       this.#consecutive++
       if (this.#speech || this.#consecutive >= 3) {
         this.#speech = true

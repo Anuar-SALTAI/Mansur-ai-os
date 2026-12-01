@@ -289,6 +289,8 @@ export default function App() {
                   <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
                     title={handsFree ? v.handsFreeActive : v.handsFreeHint}
                     onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>
+                  {handsFree && voice.phase === 'playing' && <button className="bl-btn" type="button"
+                    onClick={voice.interrupt}>{v.interrupt}</button>}
                   {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
                     title={v.limit} onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
                       aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">

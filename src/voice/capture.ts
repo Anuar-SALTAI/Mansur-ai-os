@@ -37,7 +37,7 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: {
       ...(device ? { deviceId: { exact: device } } : {}),
-      channelCount: 1, echoCancellation: true, noiseSuppression: true,
+      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
     }, video: false })
   } catch (error) {
     const name = (error as DOMException).name
@@ -124,6 +124,42 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
     release()
     stopMeter?.()
     void context?.close().catch(() => {})
+    throw error
+  }
+}
+
+
+// Headphone-only interruption detector: analyze microphone RMS locally.
+// No MediaRecorder, blobs, transcription or network calls during playback.
+export async function openMicMonitor(device: string, signal: AbortSignal, onLevel: (value: number) => void) {
+  if (!navigator.mediaDevices?.getUserMedia || !globalThis.AudioContext) throw new CaptureError('audio_unavailable')
+  signal.throwIfAborted()
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    ...(device ? { deviceId: { exact: device } } : {}),
+    channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+  }, video: false })
+  let context: AudioContext | undefined
+  let stopMeter: (() => void) | undefined
+  let closed = false
+  const close = () => {
+    if (closed) return
+    closed = true
+    signal.removeEventListener('abort', close)
+    stream.getTracks().forEach(track => track.stop())
+    stopMeter?.()
+    void context?.close().catch(() => {})
+  }
+  try {
+    signal.throwIfAborted()
+    signal.addEventListener('abort', close, { once: true })
+    context = new AudioContext()
+    await context.resume()
+    signal.throwIfAborted()
+    stopMeter = soundMeter(context, context.createMediaStreamSource(stream), value => {
+      if (!signal.aborted) onLevel(value)
+    })
+  } catch (error) {
+    close()
     throw error
   }
 }
