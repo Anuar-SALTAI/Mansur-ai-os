@@ -136,7 +136,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     const controller = new AbortController()
     current.current = controller
     try {
-      const gate = automatic ? new SpeechGate(performance.now()) : null
+      let gate: SpeechGate | null = null
       const capture = await openRecorder(settings.device, controller.signal, (value) => {
         level(value)
         const action = gate?.sample(value, performance.now())
@@ -144,6 +144,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       })
       if (controller.signal.aborted) return null
       recorder.current = capture
+      if (automatic) gate = new SpeechGate(performance.now())
       setPhase('listening')
       void refreshDevices()
       timer.current = window.setTimeout(capture.stop, MAX_RECORD_SECONDS * 1000)

@@ -12,6 +12,7 @@ import { voiceLabels } from './voice/labels'
 import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
 import { useVoice } from './voice/useVoice'
 import { runHandsFree } from './voice/handsFree'
+import type { Transcribed } from '../shared/voice'
 
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
@@ -100,8 +101,8 @@ export default function App() {
     session.current = controller
     setHandsFree(true)
     try {
-      await runHandsFree(controller.signal, {
-        capture: () => voice.start(true),
+      await runHandsFree<Transcribed, { conversation: string; turn: string }>(controller.signal, {
+        capture: () => document.hidden ? Promise.resolve(null) : voice.start(true),
         send: async (result) => {
           const text = result.text.trim().slice(0, MAX_MESSAGE)
           if (!text || controller.signal.aborted || document.hidden) return null
@@ -113,8 +114,11 @@ export default function App() {
           })
           return ok ? reply : null
         },
-        play: (target) => voice.speak(target, true, true),
+        play: (target) => document.hidden ? Promise.resolve(false) : voice.speak(target, true, true),
       })
+    } catch {
+      // Unexpected client failures also end the session; never retry a cloud turn.
+      voice.stop()
     } finally {
       if (session.current === controller) {
         session.current = null
