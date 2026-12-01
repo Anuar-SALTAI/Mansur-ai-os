@@ -44,10 +44,15 @@ export class OpenAITranscription implements SpeechToTextProvider {
         billedSeconds: result.usage?.type === 'duration' ? result.usage.seconds : undefined,
       }
     } catch (error) {
-      if (error instanceof OpenAI.APIError && (error.status === 401 || error.status === 403)) {
-        throw new VoiceProviderError('provider_auth', true)
+      if (error instanceof OpenAI.APIError) {
+        if (error.status === 404 || ([400, 403].includes(error.status ?? 0) && error.code === 'model_not_found')) {
+          throw new VoiceProviderError('provider_model', true)
+        }
+        if (error.status === 401 || error.status === 403) throw new VoiceProviderError('provider_auth', true)
+        if (error.status === 429) {
+          throw new VoiceProviderError(error.code === 'insufficient_quota' ? 'provider_quota' : 'provider_rate_limit', true)
+        }
       }
-      if (error instanceof OpenAI.APIError && error.status === 429) throw new VoiceProviderError('provider_rate_limit', true)
       if (error instanceof OpenAI.APIConnectionTimeoutError) throw new VoiceProviderError('timeout')
       if (error instanceof OpenAI.APIConnectionError) throw new VoiceProviderError('provider_connection')
       throw new VoiceProviderError('provider_unavailable')
