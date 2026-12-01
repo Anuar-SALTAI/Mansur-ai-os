@@ -8,11 +8,14 @@ import { Blade } from './ui/Blades'
 import { Boot } from './ui/Boot'
 import { Hud } from './ui/Hud'
 import { SettingsPanel } from './ui/SettingsPanel'
+import { voiceLabels } from './voice/labels'
+import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
+import { useVoice } from './voice/useVoice'
 
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
-function TurnPair({ turn, locale }: { turn: Turn; locale: Locale }) {
+function TurnPair({ turn, locale, onSpeak }: { turn: Turn; locale: Locale; onSpeak?: () => void }) {
   const t = copy[locale]
   return (
     <div className="mansur-turn">
@@ -22,6 +25,8 @@ function TurnPair({ turn, locale }: { turn: Turn; locale: Locale }) {
         {turn.output && (turn.status === 'running' ? <p>{turn.output}</p> : (
           <Suspense fallback={<p>{turn.output}</p>}><ReplyMarkdown text={turn.output} /></Suspense>
         ))}
+        {turn.status === 'completed' && turn.output && onSpeak && <button className="bl-btn mansur-read-answer"
+          type="button" onClick={onSpeak}>{voiceLabels[locale].speak}</button>}
         {turn.status !== 'completed' && (
           <div className="mansur-turn-state">
             {turn.error ? errors[locale][turn.error] : statusText[locale][turn.status]}
@@ -38,6 +43,8 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [voiceOpen, setVoiceOpen] = useState(false)
+  const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale } | null>(null)
   const [cloudConsent, setCloudConsent] = useState(false)
   const area = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -45,6 +52,20 @@ export default function App() {
   const chat = useChat(locale)
   const t = copy[locale]
   const id = chat.detail?.conversation.id
+  const voice = useVoice(chat.voice, locale, id, chat.newReply, (result) => {
+    setDraft(result.text.slice(0, MAX_MESSAGE))
+    setVoiceDraft({ session: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined })
+    setCloudConsent(false)
+  })
+  const v = voiceLabels[locale]
+  const recording = voice.phase === 'listening'
+  const capturing = ['requesting', 'listening', 'recognizing'].includes(voice.phase)
+  const soundActive = voice.phase === 'preparing' || voice.phase === 'playing'
+
+  function clearVoiceDraft() {
+    if (voiceDraft) setDraft('')
+    setVoiceDraft(null)
+  }
   const model = chat.detail?.conversation.model ?? MOCK_MODEL
   const cloud = model !== MOCK_MODEL
   const provider = chat.settings ? (cloud ? chat.settings.cloud : 'local') : null
@@ -73,6 +94,8 @@ export default function App() {
   function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!password) return
+    clearVoiceDraft()
+    voice.reset()
     void chat.authenticate(password)
     setPassword('')
   }
@@ -80,12 +103,14 @@ export default function App() {
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || chat.busy || !canSend) return
+    if (!text || chat.busy || !canSend || capturing) return
     follow.current = true
     setDraft('')
     setCloudConsent(false)
-    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent).then((ok) => {
-      if (!ok) setDraft((current) => current || text)
+    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent,
+      { voiceSession: voiceDraft?.session, language: voiceDraft?.language }).then((ok) => {
+      if (ok) setVoiceDraft(null)
+      else setDraft((current) => current || text)
     })
   }
 
@@ -93,13 +118,14 @@ export default function App() {
     if (!continuation || chat.busy || !canSend) return
     follow.current = true
     setCloudConsent(false)
-    void chat.send(continuationText[locale], cloud && consentMode === 'per-message' && cloudConsent, continuation.id)
+    void chat.send(continuationText[locale], cloud && consentMode === 'per-message' && cloudConsent, { continuedFrom: continuation.id })
   }
 
   return (
     <>
       <Scene />
       <Hud locale={locale} onLocale={setLocale} provider={provider}
+        onVoiceSettings={voice.report && phase !== 'boot' ? () => setVoiceOpen(true) : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
           void chat.refreshSettings().then((loaded) => { if (loaded) setSettingsOpen(true) })
         } : undefined}>
@@ -124,6 +150,8 @@ export default function App() {
               <button className="bl-btn" disabled={chat.busy} onClick={() => {
                 setDeleting(false)
                 setCloudConsent(false)
+                voice.reset()
+                clearVoiceDraft()
                 if (cloud) setDraft('')
                 void chat.create()
               }}>{t.newChat}</button>
@@ -135,6 +163,9 @@ export default function App() {
                     aria-current={entry.id === id ? 'true' : undefined} onClick={() => {
                       setDeleting(false)
                       setCloudConsent(false)
+                      if (entry.id === id) return
+                      voice.reset()
+                      clearVoiceDraft()
                       if (cloud || entry.model !== MOCK_MODEL) setDraft('')
                       void chat.open(entry.id)
                     }}>
@@ -159,6 +190,8 @@ export default function App() {
                   <button type="button" className="bl-btn" onClick={() => setDeleting(false)}>{t.cancelDelete}</button>
                   <button type="button" className="bl-btn" onClick={() => {
                     setDeleting(false)
+                    voice.reset()
+                    clearVoiceDraft()
                     void chat.remove(id)
                   }}>{t.confirmDelete}</button>
                 </div>
@@ -171,17 +204,36 @@ export default function App() {
                 {chat.detail?.hasOlder && <button className="bl-btn mansur-more" disabled={chat.busy}
                   onClick={() => { follow.current = false; void chat.olderTurns() }}>{t.more}</button>}
                 {(!chat.detail?.turns.length && !active) && <p className="mansur-empty">{t.emptyDialog}</p>}
-                {chat.detail?.turns.map((turn) => <TurnPair key={turn.id} turn={turn} locale={locale} />)}
+                {chat.detail?.turns.map((turn) => <TurnPair key={turn.id} turn={turn} locale={locale}
+                  onSpeak={voice.canSpeak && !capturing && voice.phase !== 'preparing'
+                    ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
               {chat.error && <p className="mansur-error" role="alert">{errors[locale][chat.error] ?? errors[locale].server_error}</p>}
               <form className="mansur-compose" onSubmit={send}>
                 <label htmlFor="message">{t.message}</label>
                 <textarea id="message" rows={2} value={draft} maxLength={MAX_MESSAGE}
-                  disabled={deleting} onChange={(event) => {
+                  disabled={deleting || capturing} onChange={(event) => {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
+                {voice.report?.settings.enabled && <div className="mansur-voice-controls">
+                  <VoiceStatus locale={locale} voice={voice} />
+                  {!capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
+                    onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
+                      aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
+                      <rect x="9" y="3" width="6" height="12" rx="3" />
+                      <path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6" />
+                    </svg>{v.record}</button>}
+                  {recording && <button className="bl-btn" type="button" onClick={voice.stopRecording}>{v.finish}</button>}
+                  {capturing && <button className="bl-btn" type="button" onClick={voice.stop}>{v.cancel}</button>}
+                  {soundActive && <button className="bl-btn" type="button" onClick={voice.stop}>{v.stop}</button>}
+                  <p>{!id ? v.create : v.limit}</p>
+                </div>}
+                {voiceDraft && <div className="mansur-voice-controls">
+                  <p>{v.draft}</p>
+                  <button className="bl-btn" type="button" disabled={chat.busy} onClick={clearVoiceDraft}>{v.discard}</button>
+                </div>}
                 {cloud && <p className="mansur-cloud-notice">{t.cloudTextNotice}</p>}
                 {cloud && consentMode === 'per-message' && <label className="mansur-consent">
                   <input type="checkbox" checked={cloudConsent} disabled={chat.busy || chat.settings.cloud === 'disabled'}
@@ -195,7 +247,7 @@ export default function App() {
                 )}
                 {active ? <button type="button" className="mansur-primary" disabled={chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
-                  : <button type="submit" className="mansur-primary" disabled={chat.busy || deleting || !draft.trim() || !canSend}>{t.send}</button>}
+                  : <button type="submit" className="mansur-primary" disabled={chat.busy || deleting || capturing || !draft.trim() || !canSend}>{t.send}</button>}
                 {continuation && !active && <button type="button" className="bl-btn mansur-continue"
                   disabled={chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
@@ -204,11 +256,14 @@ export default function App() {
         )}
       </Hud>
       {phase === 'boot' && <Boot locale={locale} />}
+      {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} close={() => setVoiceOpen(false)} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
         onCreate={async (nextModel, consent) => {
           const created = await chat.create(nextModel, consent)
           if (created) {
+            voice.reset()
+            setVoiceDraft(null)
             setDeleting(false)
             setDraft('')
             setCloudConsent(false)

@@ -2101,3 +2101,30 @@ kbd {
 .mansur-markdown pre { margin: .6em 0; padding: .65em; overflow-x: auto; background: #06121b; white-space: pre; }
 .mansur-markdown table { margin: .6em 0; border-collapse: collapse; }
 .mansur-markdown th, .mansur-markdown td { border: 1px solid #3c626c; padding: .25em .5em; }
+
+.mansur-voice-controls {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: var(--console-muted);
+  font-size: 12px;
+}
+.mansur-voice-controls p { margin: 2px 0; }
+.mansur-voice-controls button { display: inline-flex; align-items: center; gap: 6px; }
+.mansur-voice-status { display: inline-flex; align-items: center; gap: 6px; }
+.mansur-voice-status[data-voice-phase="listening"] { color: #42f5dd; }
+.mansur-voice-status[data-voice-phase="playing"] { color: #c3b0ff; }
+.mansur-voice-status[data-voice-phase="error"] { color: #ffb8a8; }
+.mansur-wave { display: inline-flex; align-items: center; gap: 2px; height: 16px; }
+.mansur-wave i { width: 2px; height: 14px; border-radius: 2px; background: currentColor; }
+.mansur-read-answer { margin-top: 7px; }
+.mansur-voice-panel { width: min(610px, calc(100vw - 32px)); }
+.mansur-voice-form { display: grid; gap: 9px; padding: 12px 16px; }
+.mansur-voice-form label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mansur-voice-form select { max-width: 100%; }
+.mansur-voice-form button { justify-self: start; }
+.mansur-voice-form p { margin: 0; color: var(--console-muted); line-height: 1.4; }
+.mansur-voice-form table { width: 100%; text-align: left; font-size: 12px; }
+.mansur-voice-form caption { text-align: left; padding-bottom: 6px; }

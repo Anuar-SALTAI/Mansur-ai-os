@@ -48,6 +48,12 @@ export type ErrorCode = TurnError
   | 'model_not_allowed'
   | 'price_unknown'
   | 'continuation_unavailable'
+  | 'voice_disabled'
+  | 'voice_consent'
+  | 'voice_audio'
+  | 'voice_length'
+  | 'voice_empty'
+  | 'voice_session'
 
 export type Conversation = {
   id: string

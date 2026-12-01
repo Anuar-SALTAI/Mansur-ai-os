@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import icon from './assets/mansur.svg'
 
+export type VoicePhase = 'idle' | 'requesting' | 'listening' | 'recognizing' | 'preparing' | 'playing' | 'stopped' | 'error'
+
 export type Phase = 'offline' | 'boot' | 'dormant' | 'thinking' | 'speaking'
 
 export type OrbitObject = {
@@ -22,6 +24,10 @@ const orbits: OrbitObject[] = [
 type SceneState = {
   phase: Phase
   setPhase: (phase: Phase) => void
+  voicePhase: VoicePhase
+  setVoicePhase: (voicePhase: VoicePhase) => void
+  audioLevel: number
+  setAudioLevel: (level: number) => void
   lite: boolean
   setLite: (lite: boolean) => void
   orbits: OrbitObject[]
@@ -30,6 +36,10 @@ type SceneState = {
 export const useStore = create<SceneState>((set) => ({
   phase: 'offline',
   setPhase: (phase) => set({ phase }),
+  voicePhase: 'idle',
+  setVoicePhase: (voicePhase) => set({ voicePhase }),
+  audioLevel: 0,
+  setAudioLevel: (audioLevel: number) => set({ audioLevel }),
   lite: window.localStorage.getItem('mansur.graphics') === 'lite',
   setLite: (lite) => {
     window.localStorage.setItem('mansur.graphics', lite ? 'lite' : 'full')
@@ -44,4 +54,9 @@ export const phaseColor: Record<Phase, string> = {
   dormant: '#40e2ff',
   thinking: '#ffcc79',
   speaking: '#9baeff',
+}
+
+export const voicePhaseColor: Partial<Record<VoicePhase, string>> = {
+  requesting: '#79dfff', listening: '#42f5dd', recognizing: '#98b2ff', preparing: '#ffcc79',
+  playing: '#bb9dff', stopped: '#829ba6', error: '#ff9a85',
 }

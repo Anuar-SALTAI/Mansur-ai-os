@@ -1,5 +1,5 @@
 // A trusted host supplies this one-shot pipe from its OS secret store.
-export async function readOpenAIKey(stream: NodeJS.ReadableStream & { isTTY?: boolean }) {
+export async function readServiceKeys(stream: NodeJS.ReadableStream & { isTTY?: boolean }, count: number) {
   if (stream.isTTY) throw new Error('missing_credential_pipe')
   const chunks: Buffer[] = []
   let size = 0
@@ -9,7 +9,16 @@ export async function readOpenAIKey(stream: NodeJS.ReadableStream & { isTTY?: bo
     if (size > 1024) throw new Error('invalid_credential')
     chunks.push(bytes)
   }
-  const key = Buffer.concat(chunks).toString('utf8').trim()
-  if (key.length < 16 || !/^[A-Za-z0-9_-]+$/.test(key)) throw new Error('invalid_credential')
-  return key
+  const bytes = Buffer.concat(chunks)
+  chunks.forEach((chunk) => chunk.fill(0))
+  const keys = bytes.toString('utf8').trim().split(/\r?\n/)
+  bytes.fill(0)
+  if (keys.length !== count || keys.some((key) => key.length < 16 || !/^[A-Za-z0-9_-]+$/.test(key))) {
+    throw new Error('invalid_credential')
+  }
+  return keys
+}
+
+export async function readOpenAIKey(stream: NodeJS.ReadableStream & { isTTY?: boolean }) {
+  return (await readServiceKeys(stream, 1))[0]
 }

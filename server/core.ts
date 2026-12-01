@@ -10,7 +10,7 @@ import { ProviderError, type ModelRequest } from './providers/model.ts'
 import type { CloudRoute, ModelRouter } from './providers/router.ts'
 import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from './tariffs.ts'
 
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
@@ -159,12 +159,12 @@ export class MansurCore {
     await active?.finished
   }
 
-  async #quote(owner: string, route: CloudRoute, request: ModelRequest) {
+  async #quote(owner: string, route: CloudRoute, request: ModelRequest, group?: string) {
     const now = Date.now()
     const initialTariff = currentTariff(route.id, now)
     if (!initialTariff) throw new CoreError('price_unknown')
     const lowerOutputLimit = outputTokenLimit(initialTariff, MAX_CLOUD_INPUT_TOKENS, request.maxOutputTokens)
-    this.#memory.billing.check(owner, maximumCost(initialTariff, 0, lowerOutputLimit), now)
+    this.#memory.billing.check(owner, maximumCost(initialTariff, 0, lowerOutputLimit), now, group)
     let count: number
     try {
       const client = route.client
@@ -196,7 +196,7 @@ export class MansurCore {
     emit: (event: TurnEvent) => void | Promise<void>,
   ) {
     check(principal, 'turn:start')
-    const { conversationId, turnId, locale, continuedFrom } = input
+    const { conversationId, turnId, locale, continuedFrom, voiceSession } = input
     const text = continuedFrom ? continuationText[locale] : input.text
     const conversation = this.#memory.find(principal.userId, conversationId)
     if (!conversation) throw new CoreError('not_found')
@@ -211,6 +211,7 @@ export class MansurCore {
       if (route.provider === 'mock') throw new CoreError('continuation_unavailable')
       this.#memory.requireContinuation(conversationId, continuedFrom)
     }
+    if (voiceSession) this.#memory.requireVoiceSession(principal.userId, conversationId, voiceSession)
     const context = buildContext(this.#memory.context(conversationId), text, Boolean(continuedFrom))
     const profile = this.#memory.replyProfile(principal.userId)
     const controller = new AbortController()
@@ -229,10 +230,10 @@ export class MansurCore {
     let usage: Usage | undefined
     let settlement: Settlement | undefined
     try {
-      const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request)
+      const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request, voiceSession)
       signal.throwIfAborted()
       const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, {
-        reservation: quote?.reservation, confirmed, continuedFrom,
+        reservation: quote?.reservation, confirmed, continuedFrom, voiceSession,
       })
       started = true
       if (quote) settlement = 'released'

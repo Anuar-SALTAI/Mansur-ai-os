@@ -12,7 +12,7 @@ import * as THREE from 'three'
 import { Core } from './Core'
 import { Particles } from './Particles'
 import { Orbits } from './Orbits'
-import { useStore, phaseColor, type Phase } from '../store'
+import { useStore, phaseColor, voicePhaseColor, type Phase } from '../store'
 
 /** Rings spin harder while JARVIS is working — reads as effort. */
 const spinFor: Record<Phase, number> = {
@@ -124,8 +124,8 @@ function Rig({ lite }: { lite: boolean }) {
   )
   const target = useMemo<Tint>(() => ({ key: '', color: new THREE.Color() }), [])
   useFrame((state, dt) => {
-    const { phase } = useStore.getState()
-    const accent = phaseColor[phase]
+    const { phase, voicePhase, audioLevel } = useStore.getState()
+    const accent = (phase === 'dormant' ? voicePhaseColor[voicePhase] : undefined) ?? phaseColor[phase]
     drive.color.lerp(aim(target, accent), Math.min(1, dt * 2.5))
     drive.reactor.color.copy(drive.color)
     drive.spin += (spinFor[phase] - drive.spin) * Math.min(1, dt * 2)
@@ -138,7 +138,7 @@ function Rig({ lite }: { lite: boolean }) {
     const idle = phase === 'offline' ? 0.02 : phase === 'dormant' ? 0.05 : 0.12
     const breathe =
       (Math.sin(state.clock.elapsedTime * 0.9) * 0.5 + 0.5) * idle
-    drive.level += (breathe - drive.level) * Math.min(1, dt * 9)
+    drive.level += (breathe + audioLevel * 0.6 - drive.level) * Math.min(1, dt * 9)
 
     // Slow drift on the camera keeps handheld-ish life in the shot.
     const t = state.clock.elapsedTime
