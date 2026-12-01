@@ -16,3 +16,7 @@ Explicit local budget ceilings (USD, not actual invoice charges): MANSUR_AZURE_S
 In the UI, select each provider and grant its individual consent before use. For an economical daily configuration, Azure STT with an explicit language and Azure TTS; for multilingual automatic STT, Scribe v3; for premium TTS, Adi. Disable autoplay to conserve credits.
 
 See [VOICE_V0.3.md](VOICE_V0.3.md) for baseline procedures. Before deployment run npm run lint, npm test, npm run build; back up .mansur-data with server stopped. Real speech acceptance on a trusted Windows host is required before merge.
+
+## Windows launcher
+
+`start-mansur-voice-all.cmd` is an optional interactive pilot launcher for a trusted personal host. It prompts for explicit rate-ceiling approval, the local password and three hidden keys. It uses the existing stdin credential path and does not persist keys. Prefer the OS secret store for routine use. The launcher cannot determine actual subscription rates, voice multipliers, or remaining credits. Check them before approving. It does not install dependencies or change the database location. Run lint/test/build before starting. The default $0.05 per-turn limit may reject long ElevenLabs readings; shorten the answer or select Azure rather than increasing the limit automatically. The configured local ceilings are not provider-level quota enforcement.

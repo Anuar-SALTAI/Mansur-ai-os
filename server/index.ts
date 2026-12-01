@@ -113,7 +113,7 @@ async function main() {
       elevenStt: eleven && enableElevenStt === '1' && elevenSttRate ? { provider: eleven, nanosPerSecond: elevenSttRate } : undefined,
       elevenTts: eleven && enableElevenTts === '1' && elevenTtsRate ? { provider: eleven, nanosPerCharacter: elevenTtsRate } : undefined,
     })
-    console.info(`MANSUR AI OS · http://${HOST}:${port} · mock`)
+    console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()
     server.close()
