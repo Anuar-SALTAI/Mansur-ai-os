@@ -2128,3 +2128,13 @@ kbd {
 .mansur-voice-form p { margin: 0; color: var(--console-muted); line-height: 1.4; }
 .mansur-voice-form table { width: 100%; text-align: left; font-size: 12px; }
 .mansur-voice-form caption { text-align: left; padding-bottom: 6px; }
+
+/* Keep the transcript readable on short laptop displays. */
+@media (min-width: 921px) {
+  .mansur-workspace { inset-block-start: 80px; inset-block-end: 48px; grid-template-columns: minmax(190px, 18%) minmax(0, 1fr) minmax(340px, 40%); gap: 16px; }
+}
+.mansur-chat .mansur-transcript { flex: 1 1 40%; min-height: 72px; }
+.mansur-compose { flex: 0 1 auto; min-height: 0; max-height: 65%; overflow-y: auto; gap: 5px; padding: 8px; }
+.mansur-compose textarea { min-height: 40px; }
+.mansur-compose .mansur-voice-controls { gap: 4px 6px; }
+.mansur-compose .mansur-error { flex-basis: 100%; padding: 3px 0; overflow-wrap: anywhere; }

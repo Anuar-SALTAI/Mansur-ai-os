@@ -99,6 +99,8 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
         <input type="range" min={0} max={1} step={0.05} value={draft.volume}
           onChange={(event) => set('volume', event.target.valueAsNumber)} />
       </label>
+      <p>{t.handsFreeHint}</p>
+      <p>{t.limit}</p>
       <p>{t.cloud}</p>
       <label><input type="checkbox" checked={draft.audioConsent}
         onChange={(event) => set('audioConsent', event.target.checked)} />{t.audioConsent}</label>

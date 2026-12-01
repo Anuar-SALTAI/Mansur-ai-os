@@ -61,6 +61,8 @@ export default function App() {
     setVoiceDraft({ session: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined })
     setCloudConsent(false)
   })
+  const { stop: stopVoice } = voice
+  const { stop: stopChat } = chat
   const v = voiceLabels[locale]
   const recording = voice.phase === 'listening'
   const capturing = ['requesting', 'listening', 'recognizing'].includes(voice.phase)
@@ -134,13 +136,13 @@ export default function App() {
         session.current.abort()
         session.current = null
         setHandsFree(false)
-        voice.stop()
-        void chat.stop()
+        stopVoice()
+        void stopChat()
       }
     }
     document.addEventListener('visibilitychange', stopHidden)
     return () => document.removeEventListener('visibilitychange', stopHidden)
-  }, [handsFree, voice.stop, chat.stop])
+  }, [handsFree, stopVoice, stopChat])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -218,7 +220,7 @@ export default function App() {
                 voice.reset()
                 clearVoiceDraft()
                 if (cloud) setDraft('')
-                void chat.create()
+                void chat.create(model)
               }}>{t.newChat}</button>
             }>
               <nav className="bl-body mansur-history-body" aria-label={t.history}>
@@ -285,10 +287,10 @@ export default function App() {
                 {voice.report?.settings.enabled && <div className="mansur-voice-controls">
                   <VoiceStatus locale={locale} voice={voice} />
                   <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
+                    title={handsFree ? v.handsFreeActive : v.handsFreeHint}
                     onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>
-                  <p>{handsFree ? v.handsFreeActive : v.handsFreeHint}</p>
                   {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
-                    onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
+                    title={v.limit} onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
                       aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
                       <rect x="9" y="3" width="6" height="12" rx="3" />
                       <path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6" />
@@ -296,7 +298,7 @@ export default function App() {
                   {!handsFree && recording && <button className="bl-btn" type="button" onClick={voice.stopRecording}>{v.finish}</button>}
                   {!handsFree && capturing && <button className="bl-btn" type="button" onClick={voice.stop}>{v.cancel}</button>}
                   {!handsFree && soundActive && <button className="bl-btn" type="button" onClick={voice.stop}>{v.stop}</button>}
-                  <p>{!id ? v.create : v.limit}</p>
+                  {!id && <p>{v.create}</p>}
                 </div>}
                 {voiceDraft && <div className="mansur-voice-controls">
                   <p>{v.draft}</p>
