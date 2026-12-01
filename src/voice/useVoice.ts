@@ -4,12 +4,13 @@ import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcri
 import { ApiError, type conversationApi } from '../api'
 import { useStore, type VoicePhase } from '../store'
 import { CaptureError, openRecorder, soundMeter } from './capture'
+import { SpeechGate } from './handsFree'
 
 type VoiceClient = ReturnType<typeof conversationApi>['voice']
 type Target = { conversation: string; turn: string }
 export type VoiceError = ErrorCode | CaptureError['code'] | 'playback_blocked'
 
-type Playback = { element: HTMLAudioElement; url: string; disposeMeter?: () => void; context?: AudioContext }
+type Playback = { element: HTMLAudioElement; url: string; disposeMeter?: () => void; context?: AudioContext; settle?: (played: boolean) => void }
 type AudioCache = { key: string; blob: Blob }
 
 const level = (value: number) => useStore.getState().setAudioLevel(value)
@@ -38,6 +39,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     const playing = audio.current
     audio.current = null
     if (!playing) return
+    playing.settle?.(false)
     playing.element.onended = null
     playing.element.onerror = null
     playing.element.pause()
@@ -127,15 +129,20 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     recorder.current?.stop()
   }
 
-  async function start() {
-    if (!client || !conversation || !settings.enabled || current.current) return
+  async function start(automatic = false): Promise<Transcribed | null> {
+    if (!client || !conversation || !settings.enabled || !sttReady || current.current || audio.current) return null
     setError(null)
     setPhase('requesting')
     const controller = new AbortController()
     current.current = controller
     try {
-      const capture = await openRecorder(settings.device, controller.signal, level)
-      if (controller.signal.aborted) return
+      const gate = automatic ? new SpeechGate(performance.now()) : null
+      const capture = await openRecorder(settings.device, controller.signal, (value) => {
+        level(value)
+        const action = gate?.sample(value, performance.now())
+        if (action === 'finish' || action === 'idle') recorder.current?.stop()
+      })
+      if (controller.signal.aborted) return null
       recorder.current = capture
       setPhase('listening')
       void refreshDevices()
@@ -143,21 +150,24 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       const wav = await capture.result
       if (!wav) {
         if (!controller.signal.aborted) throw new ApiError('voice_audio')
-        return
+        return null
       }
       try {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted) return null
         recorder.current = null
+        if (gate && !gate.heardSpeech) { setPhase('idle'); return null }
         setPhase('recognizing')
         const result = await client.transcribe(conversation, crypto.randomUUID(), wav, controller.signal)
-        if (controller.signal.aborted) return
-        acceptLatest.current(result)
+        if (controller.signal.aborted) return null
+        if (!automatic) acceptLatest.current(result)
         setPhase('idle')
+        return result.text.trim() ? result : null
       } finally {
         new Uint8Array(wav).fill(0)
       }
     } catch (reason) {
       if (!controller.signal.aborted) fail(reason, 'audio_unavailable')
+      return null
     } finally {
       if (current.current === controller) {
         current.current = null
@@ -168,8 +178,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     }
   }
 
-  const speak = useCallback(async (target?: Target, automatic = false) => {
-    if (!client || !settings.enabled || current.current) return
+  const speak = useCallback(async (target?: Target, automatic = false, waitForEnd = false): Promise<boolean> => {
+    if (!client || !settings.enabled || !ttsReady || current.current) return false
     disposePlayback()
     const controller = new AbortController()
     current.current = controller
@@ -188,19 +198,22 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       }
       const blob = cache.current?.key === key ? cache.current.blob
         : await client.speak(crypto.randomUUID(), locale, controller.signal, target && { ...target, automatic })
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted) return false
       cache.current = { key, blob }
       const url = URL.createObjectURL(blob)
       const element = new Audio(url)
       element.volume = settings.volume
       element.playbackRate = settings.speed
-      audio.current = { element, url, context }
+      let settle: ((played: boolean) => void) | undefined
+      const ended = waitForEnd ? new Promise<boolean>((resolve) => { settle = resolve }) : null
+      audio.current = { element, url, context, settle }
       if (context?.state === 'running') {
         const source = context.createMediaElementSource(element)
         source.connect(context.destination)
         audio.current.disposeMeter = soundMeter(context, source, level)
       }
       element.onended = () => {
+        settle?.(true)
         disposePlayback()
         setPhase('idle')
       }
@@ -215,12 +228,14 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         throw new CaptureError('audio_unavailable')
       }
       if (!controller.signal.aborted && audio.current?.element === element) setPhase('playing')
+      return ended ? await ended : !controller.signal.aborted
     } catch (reason) {
       if (current.current === controller) disposePlayback()
       if (!controller.signal.aborted) {
         setError(reason instanceof ApiError ? reason.code : 'playback_blocked')
         setPhase('error')
       }
+      return false
     } finally {
       if (context && audio.current?.context !== context && context.state !== 'closed') void context.close().catch(() => {})
       if (current.current === controller) {
@@ -229,7 +244,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         if (updated) setReport(updated)
       }
     }
-  }, [client, disposePlayback, locale, settings])
+  }, [client, disposePlayback, locale, settings, ttsReady])
 
   useEffect(() => {
     if (!newReply || autoSeen.current === newReply.turn) return

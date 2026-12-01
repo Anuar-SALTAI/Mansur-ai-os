@@ -11,6 +11,7 @@ import { SettingsPanel } from './ui/SettingsPanel'
 import { voiceLabels } from './voice/labels'
 import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
 import { useVoice } from './voice/useVoice'
+import { runHandsFree } from './voice/handsFree'
 
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
@@ -46,6 +47,8 @@ export default function App() {
   const [voiceOpen, setVoiceOpen] = useState(false)
   const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale } | null>(null)
   const [cloudConsent, setCloudConsent] = useState(false)
+  const [handsFree, setHandsFree] = useState(false)
+  const session = useRef<AbortController | null>(null)
   const area = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const phase = useStore((s) => s.phase)
@@ -77,6 +80,63 @@ export default function App() {
   const active = chat.active?.conversationId === id ? chat.active : null
   const latest = chat.detail?.turns.at(-1)
   const continuation = cloud && canContinue(latest) ? latest : undefined
+  // Per-message cloud approval must remain manual. Never auto-check consent.
+  const handsFreeAllowed = Boolean(id && voice.canRecord && voice.canSpeak && voice.report?.settings.autoplay &&
+    !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && !document.hidden &&
+    (!cloud || (canSend && consentMode !== 'per-message')))
+
+  function stopHandsFree() {
+    if (!session.current) return
+    session.current.abort()
+    session.current = null
+    setHandsFree(false)
+    voice.stop()
+    void chat.stop()
+  }
+
+  async function startHandsFree() {
+    if (!handsFreeAllowed || session.current) return
+    const controller = new AbortController()
+    session.current = controller
+    setHandsFree(true)
+    try {
+      await runHandsFree(controller.signal, {
+        capture: () => voice.start(true),
+        send: async (result) => {
+          const text = result.text.trim().slice(0, MAX_MESSAGE)
+          if (!text || controller.signal.aborted || document.hidden) return null
+          let reply: { conversation: string; turn: string } | null = null
+          follow.current = true
+          const ok = await chat.send(text, false, {
+            voiceSession: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined,
+            onCompleted: (target) => { reply = target },
+          })
+          return ok ? reply : null
+        },
+        play: (target) => voice.speak(target, true, true),
+      })
+    } finally {
+      if (session.current === controller) {
+        session.current = null
+        setHandsFree(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!handsFree) return
+    const stopHidden = () => {
+      if (document.hidden && session.current) {
+        session.current.abort()
+        session.current = null
+        setHandsFree(false)
+        voice.stop()
+        void chat.stop()
+      }
+    }
+    document.addEventListener('visibilitychange', stopHidden)
+    return () => document.removeEventListener('visibilitychange', stopHidden)
+  }, [handsFree, voice.stop, chat.stop])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -103,7 +163,7 @@ export default function App() {
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || chat.busy || !canSend || capturing) return
+    if (!text || chat.busy || !canSend || capturing || session.current) return
     follow.current = true
     setDraft('')
     setCloudConsent(false)
@@ -115,7 +175,7 @@ export default function App() {
   }
 
   function continueReply() {
-    if (!continuation || chat.busy || !canSend) return
+    if (!continuation || chat.busy || !canSend || session.current) return
     follow.current = true
     setCloudConsent(false)
     void chat.send(continuationText[locale], cloud && consentMode === 'per-message' && cloudConsent, { continuedFrom: continuation.id })
@@ -124,9 +184,10 @@ export default function App() {
   return (
     <>
       <Scene />
-      <Hud locale={locale} onLocale={setLocale} provider={provider}
-        onVoiceSettings={voice.report && phase !== 'boot' ? () => setVoiceOpen(true) : undefined}
+      <Hud locale={locale} onLocale={(next) => { stopHandsFree(); setLocale(next) }} provider={provider}
+        onVoiceSettings={voice.report && phase !== 'boot' ? () => { stopHandsFree(); setVoiceOpen(true) } : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
+          stopHandsFree()
           void chat.refreshSettings().then((loaded) => { if (loaded) setSettingsOpen(true) })
         } : undefined}>
         {phase === 'offline' && (
@@ -147,7 +208,7 @@ export default function App() {
         {chat.settings && phase !== 'boot' && phase !== 'offline' && (
           <main className="mansur-workspace">
             <Blade area="history" title={t.history} actions={
-              <button className="bl-btn" disabled={chat.busy} onClick={() => {
+              <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => {
                 setDeleting(false)
                 setCloudConsent(false)
                 voice.reset()
@@ -159,7 +220,7 @@ export default function App() {
               <nav className="bl-body mansur-history-body" aria-label={t.history}>
                 {chat.history.conversations.length === 0 && <p className="mansur-empty">{t.emptyHistory}</p>}
                 {chat.history.conversations.map((entry) => (
-                  <button className="mansur-thread" type="button" key={entry.id} disabled={chat.busy}
+                  <button className="mansur-thread" type="button" key={entry.id} disabled={chat.busy || handsFree}
                     aria-current={entry.id === id ? 'true' : undefined} onClick={() => {
                       setDeleting(false)
                       setCloudConsent(false)
@@ -177,12 +238,12 @@ export default function App() {
                     </time>
                   </button>
                 ))}
-                {chat.history.hasOlder && <button className="bl-btn mansur-more" disabled={chat.busy}
+                {chat.history.hasOlder && <button className="bl-btn mansur-more" disabled={chat.busy || handsFree}
                   onClick={() => void chat.olderConversations()}>{t.more}</button>}
               </nav>
             </Blade>
             <Blade area="chat" title={t.dialog} actions={id && (
-              <button className="bl-btn" disabled={chat.busy} onClick={() => setDeleting(true)}>{t.deleteChat}</button>
+              <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>
             )}>
               {deleting && id && (
                 <div className="mansur-delete" role="alertdialog" aria-label={t.deletePrompt}>
@@ -201,11 +262,11 @@ export default function App() {
                   const el = area.current
                   if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
                 }}>
-                {chat.detail?.hasOlder && <button className="bl-btn mansur-more" disabled={chat.busy}
+                {chat.detail?.hasOlder && <button className="bl-btn mansur-more" disabled={chat.busy || handsFree}
                   onClick={() => { follow.current = false; void chat.olderTurns() }}>{t.more}</button>}
                 {(!chat.detail?.turns.length && !active) && <p className="mansur-empty">{t.emptyDialog}</p>}
                 {chat.detail?.turns.map((turn) => <TurnPair key={turn.id} turn={turn} locale={locale}
-                  onSpeak={voice.canSpeak && !capturing && voice.phase !== 'preparing'
+                  onSpeak={!handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
@@ -213,21 +274,24 @@ export default function App() {
               <form className="mansur-compose" onSubmit={send}>
                 <label htmlFor="message">{t.message}</label>
                 <textarea id="message" rows={2} value={draft} maxLength={MAX_MESSAGE}
-                  disabled={deleting || capturing} onChange={(event) => {
+                  disabled={deleting || capturing || handsFree} onChange={(event) => {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
                 {voice.report?.settings.enabled && <div className="mansur-voice-controls">
                   <VoiceStatus locale={locale} voice={voice} />
-                  {!capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
+                  <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
+                    onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>
+                  <p>{handsFree ? v.handsFreeActive : v.handsFreeHint}</p>
+                  {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
                     onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
                       aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
                       <rect x="9" y="3" width="6" height="12" rx="3" />
                       <path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6" />
                     </svg>{v.record}</button>}
-                  {recording && <button className="bl-btn" type="button" onClick={voice.stopRecording}>{v.finish}</button>}
-                  {capturing && <button className="bl-btn" type="button" onClick={voice.stop}>{v.cancel}</button>}
-                  {soundActive && <button className="bl-btn" type="button" onClick={voice.stop}>{v.stop}</button>}
+                  {!handsFree && recording && <button className="bl-btn" type="button" onClick={voice.stopRecording}>{v.finish}</button>}
+                  {!handsFree && capturing && <button className="bl-btn" type="button" onClick={voice.stop}>{v.cancel}</button>}
+                  {!handsFree && soundActive && <button className="bl-btn" type="button" onClick={voice.stop}>{v.stop}</button>}
                   <p>{!id ? v.create : v.limit}</p>
                 </div>}
                 {voiceDraft && <div className="mansur-voice-controls">
@@ -245,11 +309,11 @@ export default function App() {
                     disabled={chat.busy || chat.settings.cloud === 'disabled'}
                     onClick={() => void chat.setConversationConsent(id, true)}>{t.allowDialogueConsent}</button>
                 )}
-                {active ? <button type="button" className="mansur-primary" disabled={chat.stopping || active.status !== 'running'}
+                {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
-                  : <button type="submit" className="mansur-primary" disabled={chat.busy || deleting || capturing || !draft.trim() || !canSend}>{t.send}</button>}
+                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || !draft.trim() || !canSend}>{t.send}</button>}
                 {continuation && !active && <button type="button" className="bl-btn mansur-continue"
-                  disabled={chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
+                  disabled={handsFree || chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
             </Blade>
           </main>
