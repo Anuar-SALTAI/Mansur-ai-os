@@ -11,12 +11,17 @@ import { OpenAIProvider } from './providers/openai.ts'
 
 import { AzureSpeech, OpenAITranscription } from './voice/providers.ts'
 import { VoiceSessionManager } from './voice/session.ts'
-import { azureRate } from './voice/tariffs.ts'
+import { azureRate, hourlyRate, elevenCharacterRate } from './voice/tariffs.ts'
+import { AzureTranscription } from './voice/azure-stt.ts'
+import { ElevenLabsVoice } from './voice/elevenlabs.ts'
 
 const password = process.env.MANSUR_LOCAL_PASSWORD
 const enableCloud = process.env.MANSUR_ENABLE_OPENAI ?? '0'
 const enableTranscription = process.env.MANSUR_ENABLE_OPENAI_STT ?? '0'
 const enableSynthesis = process.env.MANSUR_ENABLE_AZURE_TTS ?? '0'
+const enableAzureStt = process.env.MANSUR_ENABLE_AZURE_STT ?? '0'
+const enableElevenStt = process.env.MANSUR_ENABLE_ELEVEN_STT ?? '0'
+const enableElevenTts = process.env.MANSUR_ENABLE_ELEVEN_TTS ?? '0'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = 8787
 
@@ -32,26 +37,37 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if ([enableCloud, enableTranscription, enableSynthesis].some((setting) => setting !== '0' && setting !== '1')) {
+  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts].some((setting) => setting !== '0' && setting !== '1')) {
     console.error('Provider switches accept only 0 or 1.')
     process.exitCode = 1
     return
   }
   const useOpenAI = enableCloud === '1' || enableTranscription === '1'
-  const useAzure = enableSynthesis === '1'
-  const rate = useAzure ? azureRate(process.env.MANSUR_AZURE_MAX_USD_PER_MILLION) : undefined
-  if (useAzure && !rate) {
+  const useAzure = enableSynthesis === '1' || enableAzureStt === '1'
+  const useEleven = enableElevenStt === '1' || enableElevenTts === '1'
+  const rate = enableSynthesis === '1' ? azureRate(process.env.MANSUR_AZURE_MAX_USD_PER_MILLION) : undefined
+  if (enableSynthesis === '1' && !rate) {
     console.error('Azure East US synthesis requires an approved USD rate ceiling.')
+    process.exitCode = 1
+    return
+  }
+  const azureSttRate = hourlyRate(process.env.MANSUR_AZURE_STT_MAX_USD_PER_HOUR)
+  const elevenSttRate = hourlyRate(process.env.MANSUR_ELEVEN_STT_MAX_USD_PER_HOUR)
+  const elevenTtsRate = elevenCharacterRate(process.env.MANSUR_ELEVEN_TTS_MAX_USD_PER_MILLION)
+  if ((enableAzureStt === '1' && !azureSttRate) || (enableElevenStt === '1' && !elevenSttRate) || (enableElevenTts === '1' && !elevenTtsRate)) {
+    console.error('Enabled speech providers require explicit approved USD rate ceilings.')
     process.exitCode = 1
     return
   }
   let openAIKey: string | undefined
   let azureKey: string | undefined
-  if (useOpenAI || useAzure) {
+  let elevenKey: string | undefined
+  if (useOpenAI || useAzure || useEleven) {
     try {
-      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure))
+      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven))
       openAIKey = useOpenAI ? keys.shift() : undefined
       azureKey = useAzure ? keys.shift() : undefined
+      elevenKey = useEleven ? keys.shift() : undefined
     } catch {
       console.error('Supply enabled provider credentials on stdin from the trusted host secret store.')
       process.exitCode = 1
@@ -89,9 +105,13 @@ async function main() {
     memory = new Memory(join(directory, 'mansur.sqlite'))
     memory.recoverInterrupted()
     core = new MansurCore(memory, router)
+    const eleven = elevenKey ? new ElevenLabsVoice(elevenKey, 'wbGUrCE6cHpRbU9idaMy') : undefined
     voice = new VoiceSessionManager(memory, {
       stt: openAIKey && enableTranscription === '1' ? new OpenAITranscription(openAIKey) : undefined,
       tts: azureKey && rate ? { provider: new AzureSpeech(azureKey), nanosPerCharacter: rate } : undefined,
+      azureStt: azureKey && enableAzureStt === '1' && azureSttRate ? { provider: new AzureTranscription(azureKey), nanosPerSecond: azureSttRate } : undefined,
+      elevenStt: eleven && enableElevenStt === '1' && elevenSttRate ? { provider: eleven, nanosPerSecond: elevenSttRate } : undefined,
+      elevenTts: eleven && enableElevenTts === '1' && elevenTtsRate ? { provider: eleven, nanosPerCharacter: elevenTtsRate } : undefined,
     })
     console.info(`MANSUR AI OS · http://${HOST}:${port} · mock`)
   } catch (error) {

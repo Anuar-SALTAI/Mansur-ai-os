@@ -6,8 +6,8 @@ const endpoint = 'https://api.elevenlabs.io/v1'
 export const elevenSttModel = 'scribe_v3'
 export const elevenTtsModel = 'eleven_v4'
 
-// Transport only. Runtime wiring must separately authorize this provider and
-// reserve credits/cost before either method is called. Never retry automatically.
+// Runtime authorizes the selected provider and reserves estimated cost before calling.
+// Never retry automatically.
 export class ElevenLabsVoice implements SpeechToTextProvider, TextToSpeechProvider {
   readonly #key: string
   readonly #voiceId: string

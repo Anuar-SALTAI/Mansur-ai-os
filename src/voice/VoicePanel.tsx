@@ -68,21 +68,24 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
       <button className="bl-btn" type="button" onClick={() => void voice.refreshDevices()}>{t.devices}</button>
       <label>{t.language}
         <select value={draft.language} onChange={(event) => set('language', event.target.value as VoiceSettings['language'])}>
-          <option value="auto">{t.auto}</option><option value="kk">Қазақша</option><option value="ru">Русский</option>
+          <option value="auto" disabled={draft.stt === 'azure'}>{t.auto}</option><option value="kk">Қазақша</option><option value="ru">Русский</option>
         </select>
       </label>
       <label>{t.stt}
-        <select value={draft.stt} onChange={(event) => set('stt', event.target.value as VoiceSettings['stt'])}>
+        <select value={draft.stt} onChange={(event) => { const stt = event.target.value as VoiceSettings['stt']; setDraft(current => ({ ...current, stt, language: stt === 'azure' && current.language === 'auto' ? locale : current.language })) }}>
           <option value="mock">{t.mock}</option><option value="openai" disabled={!voice.report?.available.openai}>OpenAI · gpt-transcribe</option>
+          <option value="azure" disabled={!voice.report?.available.azureStt}>Azure Speech (KK / RU)</option>
+          <option value="elevenlabs" disabled={!voice.report?.available.elevenStt}>ElevenLabs · Scribe v3</option>
         </select>
       </label>
       <label>{t.tts}
         <select value={draft.tts} onChange={(event) => set('tts', event.target.value as VoiceSettings['tts'])}>
           <option value="mock">{t.mock}</option><option value="azure" disabled={!voice.report?.available.azure}>Microsoft Azure Speech</option>
+          <option value="elevenlabs" disabled={!voice.report?.available.elevenTts}>ElevenLabs · Adi (v4)</option>
         </select>
       </label>
       <label>{t.voice}
-        <select value={draft.voice} onChange={(event) => set('voice', event.target.value as VoiceSettings['voice'])}>
+        <select disabled={draft.tts === 'elevenlabs'} value={draft.voice} onChange={(event) => set('voice', event.target.value as VoiceSettings['voice'])}>
           <option value="auto">{t.auto}</option>
           {maleVoices.map((item) => <option key={item} value={item}>{item}</option>)}
         </select>
@@ -101,6 +104,12 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
         onChange={(event) => set('audioConsent', event.target.checked)} />{t.audioConsent}</label>
       <label><input type="checkbox" checked={draft.synthesisConsent}
         onChange={(event) => set('synthesisConsent', event.target.checked)} />{t.synthesisConsent}</label>
+      <label><input type="checkbox" checked={draft.azureAudioConsent}
+        onChange={(event) => set('azureAudioConsent', event.target.checked)} />{t.azureAudioConsent}</label>
+      <label><input type="checkbox" checked={draft.elevenAudioConsent}
+        onChange={(event) => set('elevenAudioConsent', event.target.checked)} />{t.elevenAudioConsent}</label>
+      <label><input type="checkbox" checked={draft.elevenSynthesisConsent}
+        onChange={(event) => set('elevenSynthesisConsent', event.target.checked)} />{t.elevenSynthesisConsent}</label>
       <button className="mansur-primary" type="submit" disabled={saving}>{t.save}</button>
     </form>
     <section className="mansur-voice-form">

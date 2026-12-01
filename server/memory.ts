@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type ReplyProfile, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
-import { defaultVoice, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
+import { defaultVoice, sttConsent, ttsConsent, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
 import { CoreError } from './errors.ts'
 
@@ -181,9 +181,9 @@ export class Memory {
       if (conversation !== 'preview' && !this.find(owner, conversation)) throw new CoreError('not_found')
       const settings = this.voiceSettings(owner)
       if (!settings.enabled || (automaticFor && !settings.autoplay)) throw new CoreError('voice_disabled')
-      const selectedCloud = stage === 'stt' ? settings.stt === 'openai' : settings.tts === 'azure'
+      const selectedCloud = stage === 'stt' ? settings.stt !== 'mock' : settings.tts !== 'mock'
       if (selectedCloud !== cloud) throw new CoreError('conflict')
-      if (cloud && !(stage === 'stt' ? settings.audioConsent : settings.synthesisConsent)) {
+      if (cloud && !(stage === 'stt' ? sttConsent(settings) : ttsConsent(settings))) {
         throw new CoreError('voice_consent')
       }
       const result = this.#db.prepare(`INSERT OR IGNORE INTO voice_operations

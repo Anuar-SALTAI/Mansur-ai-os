@@ -1,6 +1,6 @@
 import type { Locale } from '../../shared/protocol.ts'
 import { MAX_MESSAGE } from '../../shared/protocol.ts'
-import { maleVoices, type Transcribed, type VoiceReport, type VoiceSettings, type VoiceStage } from '../../shared/voice.ts'
+import { maleVoices, sttConsent, ttsConsent, type Transcribed, type VoiceReport, type VoiceSettings, type VoiceStage } from '../../shared/voice.ts'
 import { permits, type Principal } from '../access.ts'
 import type { Reservation, Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
@@ -23,18 +23,20 @@ const preview = {
 }
 
 function voiceSettings(body: Record<string, unknown>): VoiceSettings {
-  const { enabled, device, language, stt, tts, voice, autoplay, speed, volume, audioConsent, synthesisConsent } = body
+  const { enabled, device, language, stt, tts, voice, autoplay, speed, volume, audioConsent, synthesisConsent, azureAudioConsent = false, elevenAudioConsent = false, elevenSynthesisConsent = false } = body
   if (typeof enabled !== 'boolean' || typeof device !== 'string' || device.length > 256 ||
       (language !== 'auto' && language !== 'kk' && language !== 'ru') ||
-      (stt !== 'mock' && stt !== 'openai') || (tts !== 'mock' && tts !== 'azure') ||
+      (stt !== 'mock' && stt !== 'openai' && stt !== 'azure' && stt !== 'elevenlabs') ||
+      (tts !== 'mock' && tts !== 'azure' && tts !== 'elevenlabs') || (stt === 'azure' && language === 'auto') ||
       (voice !== 'auto' && !maleVoices.some((name) => name === voice)) || typeof autoplay !== 'boolean' ||
       typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0.75 || speed > 1.5 ||
       typeof volume !== 'number' || !Number.isFinite(volume) || volume < 0 || volume > 1 ||
-      typeof audioConsent !== 'boolean' || typeof synthesisConsent !== 'boolean') {
+      typeof audioConsent !== 'boolean' || typeof synthesisConsent !== 'boolean' || typeof azureAudioConsent !== 'boolean' ||
+      typeof elevenAudioConsent !== 'boolean' || typeof elevenSynthesisConsent !== 'boolean') {
     throw new CoreError('invalid_request')
   }
   return { enabled, device, language, stt, tts, voice: voice as VoiceSettings['voice'], autoplay, speed, volume,
-    audioConsent, synthesisConsent }
+    audioConsent, synthesisConsent, azureAudioConsent, elevenAudioConsent, elevenSynthesisConsent }
 }
 
 export class VoiceSessionManager {
@@ -42,14 +44,23 @@ export class VoiceSessionManager {
   readonly #mock = new MockVoiceProvider()
   readonly #stt?: SpeechToTextProvider
   readonly #tts?: { provider: TextToSpeechProvider; nanosPerCharacter: number }
+  readonly #azureStt?: { provider: SpeechToTextProvider; nanosPerSecond: number }
+  readonly #elevenStt?: { provider: SpeechToTextProvider; nanosPerSecond: number }
+  readonly #elevenTts?: { provider: TextToSpeechProvider; nanosPerCharacter: number }
   #active: { owner: string; controller: AbortController; finished: Promise<void> } | undefined
 
   constructor(store: VoiceStore, providers: {
     stt?: SpeechToTextProvider; tts?: { provider: TextToSpeechProvider; nanosPerCharacter: number }
+    azureStt?: { provider: SpeechToTextProvider; nanosPerSecond: number }
+    elevenStt?: { provider: SpeechToTextProvider; nanosPerSecond: number }
+    elevenTts?: { provider: TextToSpeechProvider; nanosPerCharacter: number }
   } = {}) {
     this.#store = store
     this.#stt = providers.stt
     this.#tts = providers.tts
+    this.#azureStt = providers.azureStt
+    this.#elevenStt = providers.elevenStt
+    this.#elevenTts = providers.elevenTts
   }
 
   #owner(principal: Principal) {
@@ -59,7 +70,8 @@ export class VoiceSessionManager {
 
   report(principal: Principal): VoiceReport {
     const owner = this.#owner(principal)
-    return { settings: this.#store.voiceSettings(owner), available: { openai: Boolean(this.#stt), azure: Boolean(this.#tts) },
+    return { settings: this.#store.voiceSettings(owner), available: { openai: Boolean(this.#stt), azure: Boolean(this.#tts), azureStt: Boolean(this.#azureStt),
+      elevenStt: Boolean(this.#elevenStt), elevenTts: Boolean(this.#elevenTts) },
       costs: this.#store.billing.voiceCosts(owner) }
   }
 
@@ -68,8 +80,8 @@ export class VoiceSessionManager {
     const previous = this.#store.voiceSettings(owner)
     const settings = voiceSettings(body)
     this.#store.setVoiceSettings(owner, settings)
-    if (this.#active?.owner === owner && (!settings.enabled || (previous.audioConsent && !settings.audioConsent)
-      || (previous.synthesisConsent && !settings.synthesisConsent) || previous.stt !== settings.stt || previous.tts !== settings.tts)) {
+    if (this.#active?.owner === owner && (!settings.enabled || (sttConsent(previous) && !sttConsent(settings))
+      || (ttsConsent(previous) && !ttsConsent(settings)) || previous.stt !== settings.stt || previous.tts !== settings.tts)) {
       this.#active.controller.abort()
     }
     return this.report(principal)
@@ -127,18 +139,21 @@ export class VoiceSessionManager {
     try {
       const settings = this.#enabled(owner)
       const seconds = duration(audio)
-      const provider = settings.stt === 'mock' ? this.#mock : this.#stt
+      const extra = settings.stt === 'azure' ? this.#azureStt : settings.stt === 'elevenlabs' ? this.#elevenStt : undefined
+      const provider = settings.stt === 'mock' ? this.#mock : settings.stt === 'openai' ? this.#stt : extra?.provider
       if (!provider) throw new CoreError('voice_disabled')
       const ceiling = Math.ceil(seconds)
-      const reservation = settings.stt === 'openai'
-        ? voiceReservation('stt', id, ceiling * openaiNanosPerSecond, 'openai-gpt-transcribe-2026-12-01') : undefined
+      const rate = settings.stt === 'openai' ? openaiNanosPerSecond : extra?.nanosPerSecond
+      const model = settings.stt === 'azure' ? 'azure-stt-eastus' : settings.stt === 'elevenlabs' ? 'scribe_v3' : 'gpt-transcribe'
+      const reservation = rate === undefined ? undefined
+        : voiceReservation('stt', id, ceiling * rate, extra ? `estimated-${model}-${rate}` : 'openai-gpt-transcribe-2026-12-01', model)
       return await this.#operate(owner, conversation, id, 'stt', null, reservation, disconnect, async (signal) => {
         const { text, languages, billedSeconds } = await provider.transcribe(audio, settings.language, signal)
         const clean = text.trim()
         if (!clean) throw new CoreError('voice_empty')
         if (clean.length > MAX_MESSAGE || clean.includes('\u0000')) throw new CoreError('voice_length')
         const result: Transcribed = { session: id, text: clean, languages }
-        const costNanos = billedSeconds !== undefined && Number.isFinite(billedSeconds) && billedSeconds > 0
+        const costNanos = extra ? reservation?.maxNanos : billedSeconds !== undefined && Number.isFinite(billedSeconds) && billedSeconds > 0
           ? Math.ceil(billedSeconds * openaiNanosPerSecond) : undefined
         return { result, costNanos }
       })
@@ -159,12 +174,13 @@ export class VoiceSessionManager {
     const text = reply ? spokenText(reply.output, lang) : preview[lang]
     if (!text) throw new CoreError('voice_empty')
     if (text.length > 6_000) throw new CoreError('voice_length')
-    const azure = settings.tts === 'azure' ? this.#tts : undefined
-    if (settings.tts === 'azure' && !azure) throw new CoreError('voice_disabled')
-    const provider = azure?.provider ?? this.#mock
-    const maxNanos = azure ? escapeXml(text).length * azure.nanosPerCharacter : undefined
+    const cloud = settings.tts === 'azure' ? this.#tts : settings.tts === 'elevenlabs' ? this.#elevenTts : undefined
+    if (settings.tts !== 'mock' && !cloud) throw new CoreError('voice_disabled')
+    const provider = cloud?.provider ?? this.#mock
+    const model = settings.tts === 'elevenlabs' ? 'eleven_v4' : 'azure-neural-eastus'
+    const maxNanos = cloud ? (settings.tts === 'azure' ? escapeXml(text).length : text.length) * cloud.nanosPerCharacter : undefined
     const reservation = maxNanos === undefined ? undefined
-      : voiceReservation('tts', reply?.groupId ?? target?.turn ?? id, maxNanos, `azure-neural-2026-12-01-${azure?.nanosPerCharacter}`)
+      : voiceReservation('tts', reply?.groupId ?? target?.turn ?? id, maxNanos, `estimated-${model}-${cloud?.nanosPerCharacter}`, model)
     return this.#operate(owner, target?.conversation ?? 'preview', id, 'tts', target?.automatic ? target.turn : null,
       reservation, disconnect, async (signal) => ({ result: await provider.speak(text, voice, signal), costNanos: maxNanos }))
   }

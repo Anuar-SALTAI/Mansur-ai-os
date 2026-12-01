@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ErrorCode, Locale } from '../../shared/protocol'
-import { defaultVoice, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings } from '../../shared/voice'
+import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings } from '../../shared/voice'
 import { ApiError, type conversationApi } from '../api'
 import { useStore, type VoicePhase } from '../store'
 import { CaptureError, openRecorder, soundMeter } from './capture'
@@ -28,6 +28,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const autoSeen = useRef<string | null>(null)
   const acceptLatest = useRef(accept)
   const settings = report?.settings ?? defaultVoice
+  const sttReady = settings.stt === 'mock' || (sttConsent(settings) && (settings.stt === 'openai' ? report?.available.openai : settings.stt === 'azure' ? report?.available.azureStt : report?.available.elevenStt))
+  const ttsReady = settings.tts === 'mock' || (ttsConsent(settings) && (settings.tts === 'azure' ? report?.available.azure : report?.available.elevenTts))
 
   useEffect(() => { acceptLatest.current = accept }, [accept])
   useEffect(() => { useStore.getState().setVoicePhase(settings.enabled ? phase : 'idle') }, [phase, settings.enabled])
@@ -93,7 +95,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       setReport(await client.save(next))
       if (!next.enabled || next.stt !== settings.stt || next.tts !== settings.tts || next.voice !== settings.voice ||
           next.device !== settings.device || next.language !== settings.language ||
-          (settings.audioConsent && !next.audioConsent) || (settings.synthesisConsent && !next.synthesisConsent)) {
+          (sttConsent(settings) && !sttConsent(next)) || (ttsConsent(settings) && !ttsConsent(next))) {
         dispose()
         cache.current = null
         setPhase('idle')
@@ -232,7 +234,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   useEffect(() => {
     if (!newReply || autoSeen.current === newReply.turn) return
     if (newReply.conversation === conversation && settings.enabled && settings.autoplay &&
-        (settings.tts === 'mock' || (report?.available.azure && settings.synthesisConsent))) {
+        ttsReady) {
       let live = true
       queueMicrotask(() => {
         if (live) {
@@ -244,11 +246,11 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       return () => { live = false }
     }
     autoSeen.current = newReply.turn
-  }, [conversation, newReply, report?.available.azure, settings, speak])
+  }, [conversation, newReply, ttsReady, settings, speak])
 
   const canRecord = Boolean(client && conversation && settings.enabled &&
-    (settings.stt === 'mock' || (report?.available.openai && settings.audioConsent)))
+    sttReady)
   const canSpeak = Boolean(client && settings.enabled &&
-    (settings.tts === 'mock' || (report?.available.azure && settings.synthesisConsent)))
+    ttsReady)
   return { report: client ? report : null, phase, error, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, canRecord, canSpeak }
 }
