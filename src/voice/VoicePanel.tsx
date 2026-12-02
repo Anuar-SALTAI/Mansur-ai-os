@@ -31,6 +31,7 @@ export function VoiceStatus({ locale, voice }: { locale: Locale; voice: Voice })
       </span>
       {t[voice.phase]}
     </output>
+    {voice.monitorFailed && <p className="mansur-error" role="status">{t.monitorFailed}</p>}
     {voice.error && <p className="mansur-error" role="alert">{voiceError(locale, voice.error)}</p>}
   </>
 }
@@ -39,6 +40,7 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(() => ({ ...defaultVoice, ...voice.report?.settings }))
   const [saving, setSaving] = useState(false)
+  const [headphones, setHeadphones] = useState(voice.headphoneInterrupt)
   const t = voiceLabels[locale]
   const currency = new Intl.NumberFormat(locale === 'kk' ? 'kk-KZ' : 'ru-RU', { maximumFractionDigits: 9 })
   useEffect(() => { dialog.current?.showModal() }, [])
@@ -53,8 +55,10 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
     <form className="mansur-voice-form" onSubmit={async (event) => {
       event.preventDefault()
       setSaving(true)
-      if (await voice.save(draft)) close()
-      else setSaving(false)
+      if (await voice.save(draft)) {
+        voice.setHeadphoneInterrupt(headphones)
+        close()
+      } else setSaving(false)
     }}>
       <label><input type="checkbox" checked={draft.enabled} onChange={(event) => set('enabled', event.target.checked)} />{t.enabled}</label>
       <label>{t.mic}
@@ -99,6 +103,17 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
         <input type="range" min={0} max={1} step={0.05} value={draft.volume}
           onChange={(event) => set('volume', event.target.valueAsNumber)} />
       </label>
+      <label>{t.sensitivity}
+        <select value={draft.sensitivity} onChange={(event) => set('sensitivity', event.target.value as VoiceSettings['sensitivity'])}>
+          <option value="high">{t.sensitivityHigh}</option>
+          <option value="normal">{t.sensitivityNormal}</option>
+          <option value="low">{t.sensitivityLow}</option>
+        </select>
+      </label>
+      <label><input type="checkbox" checked={headphones} onChange={(event) => setHeadphones(event.target.checked)} />{t.headphoneInterrupt}</label>
+      <p>{t.interruptHint}</p>
+      <p>{t.handsFreeHint}</p>
+      <p>{t.limit}</p>
       <p>{t.cloud}</p>
       <label><input type="checkbox" checked={draft.audioConsent}
         onChange={(event) => set('audioConsent', event.target.checked)} />{t.audioConsent}</label>

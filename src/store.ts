@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import icon from './assets/mansur.svg'
 
-export type VoicePhase = 'idle' | 'requesting' | 'listening' | 'recognizing' | 'preparing' | 'playing' | 'stopped' | 'error'
+export type VoicePhase = 'idle' | 'requesting' | 'settling' | 'listening' | 'recognizing' | 'preparing' | 'playing' | 'stopped' | 'error'
 
 export type Phase = 'offline' | 'boot' | 'dormant' | 'thinking' | 'speaking'
 

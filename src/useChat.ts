@@ -121,8 +121,8 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale } = {}) => run(async () => {
+    continuedFrom, voiceSession, language = locale, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; onCompleted?: (target: { conversation: string; turn: string }) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
     const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
@@ -146,7 +146,11 @@ export function useChat(locale: Locale) {
         setActive(turn)
       }, continuedFrom, voiceSession)
       const finalTurn = turn
-      if (finalTurn.status === 'completed') setNewReply({ conversation: id, turn: turnId })
+      if (finalTurn.status === 'completed') {
+        const target = { conversation: id, turn: turnId }
+        if (onCompleted) onCompleted(target)
+        else setNewReply(target)
+      }
       setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
     } catch (failure) {
       if (current.abort.signal.aborted || current.started) {

@@ -27,7 +27,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
 }) {
   const t = copy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
-  const [chosen, setChosen] = useState<string>(MOCK_MODEL)
+  const [chosen, setChosen] = useState<string>(() => settings.models.some(option => option.id === model) ? model : MOCK_MODEL)
   const [profile, setProfile] = useState(settings.replyProfile)
   const [consentMode, setConsentMode] = useState(settings.cloudConsentMode)
   const [standingConsent, setStandingConsent] = useState(false)

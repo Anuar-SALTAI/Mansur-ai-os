@@ -1,4 +1,5 @@
 import type { VoiceStage } from '../../shared/voice.ts'
+import { CoreError } from '../errors.ts'
 import type { Reservation } from '../billing.ts'
 
 export const openaiNanosPerSecond = 75_000
@@ -11,6 +12,7 @@ export function azureRate(value: string | undefined) {
 }
 
 export function voiceReservation(stage: VoiceStage, group: string, maxNanos: number, tariffVersion: string, model?: string): Reservation {
+  if (!Number.isSafeInteger(maxNanos) || maxNanos <= 0) throw new CoreError('price_unknown')
   return { stage, group, maxNanos, tariffVersion, openedAt: Date.now(),
     model: model ?? (stage === 'stt' ? 'gpt-transcribe' : 'azure-neural-eastus') }
 }

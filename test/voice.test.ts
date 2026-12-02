@@ -305,3 +305,41 @@ test('migration upgrades the v0.2 schema without loss of text, settings or confi
     migrated.close()
   }
 })
+
+test('voice sensitivity defaults on old settings and persists without broadening provider permission', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'mansur-voice-settings-'))
+  t.after(() => rmSync(directory, { force: true, recursive: true }))
+  const filename = join(directory, 'test.sqlite')
+  new Memory(filename).close()
+  const old = new DatabaseSync(filename)
+  const { sensitivity: _sensitivity, ...saved } = defaultVoice
+  old.prepare('INSERT INTO voice_settings VALUES (?, ?)').run(owner.userId, JSON.stringify({
+    ...saved, enabled: true, autoplay: true, device: 'synthetic-device', language: 'kk', stt: 'azure', azureAudioConsent: true,
+  }))
+  old.close()
+
+  const first = new Memory(filename)
+  try {
+    const manager = new VoiceSessionManager(first)
+    const before = manager.report(owner).settings
+    assert.equal(before.sensitivity, 'normal')
+    assert.throws(() => manager.update(owner, { ...before, sensitivity: 'maximum' }), { code: 'invalid_request' })
+    manager.update(owner, { ...before, sensitivity: 'low', headphoneInterrupt: true })
+  } finally {
+    first.close()
+  }
+  const reopened = new Memory(filename)
+  try {
+    const current = reopened.voiceSettings(owner.userId)
+    assert.equal(current.sensitivity, 'low')
+    assert.equal(current.device, 'synthetic-device')
+    assert.equal(current.autoplay, true)
+    assert.equal(current.azureAudioConsent, true)
+    assert.equal(current.audioConsent, false)
+    assert.equal(current.elevenAudioConsent, false)
+    assert.equal(current.synthesisConsent, false)
+    assert.equal('headphoneInterrupt' in current, false)
+  } finally {
+    reopened.close()
+  }
+})

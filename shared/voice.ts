@@ -8,6 +8,8 @@ export const MAX_RECORD_BYTES = WAV_HEADER_BYTES + MAX_RECORD_SECONDS * SAMPLE_R
 export const maleVoices = ['kk-KZ-DauletNeural', 'ru-RU-DmitryNeural'] as const
 export type MaleVoice = typeof maleVoices[number]
 export type VoiceLanguage = 'auto' | Locale
+export const speechSensitivities = ['high', 'normal', 'low'] as const
+export type SpeechSensitivity = typeof speechSensitivities[number]
 export type VoiceStage = 'stt' | 'tts'
 export type ChargeStage = 'text' | VoiceStage
 export type VoiceSettings = {
@@ -18,6 +20,7 @@ export type VoiceSettings = {
   tts: 'mock' | 'azure' | 'elevenlabs'
   voice: 'auto' | MaleVoice
   autoplay: boolean
+  sensitivity: SpeechSensitivity
   speed: number
   volume: number
   audioConsent: boolean
@@ -28,7 +31,7 @@ export type VoiceSettings = {
 }
 export const defaultVoice: VoiceSettings = {
   enabled: false, device: '', language: 'auto', stt: 'mock', tts: 'mock', voice: 'auto',
-  autoplay: false, speed: 1, volume: 0.8, audioConsent: false, synthesisConsent: false,
+  autoplay: false, sensitivity: 'normal', speed: 1, volume: 0.8, audioConsent: false, synthesisConsent: false,
   azureAudioConsent: false, elevenAudioConsent: false, elevenSynthesisConsent: false,
 }
 export type VoiceReport = {
