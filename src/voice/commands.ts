@@ -1,23 +1,41 @@
-export type VoiceCommand = 'stop' | 'replay' | 'louder' | 'quieter' | 'faster' | 'slower'
+export type VoiceCommand = 'stop' | 'stop-speech' | 'pause' | 'resume' | 'mic-off'
+  | 'replay' | 'louder' | 'quieter' | 'faster' | 'slower' | 'clarify'
 
-const phrases = new Map<string, VoiceCommand>([
-  ['мансұр диалогті аяқта', 'stop'],
-  ['мансур заверши диалог', 'stop'],
-  ['қайта айтшы', 'replay'],
-  ['повтори ответ', 'replay'],
-  ['мансұр дауысты көтер', 'louder'],
-  ['мансұр дауысты бәсеңдет', 'quieter'],
-  ['мансұр жылдамырақ сөйле', 'faster'],
-  ['мансұр баяуырақ сөйле', 'slower'],
-  ['мансур говори громче', 'louder'],
-  ['мансур говори тише', 'quieter'],
-  ['мансур говори быстрее', 'faster'],
-  ['мансур говори медленнее', 'slower'],
-])
+// Match whole imperative utterances. Only listed substitutions are accepted.
+const grammar: readonly [Exclude<VoiceCommand, 'clarify'>, readonly RegExp[]][] = [
+  ['stop', [/^(?:заверши|закончи|прекрати|закрой) (?:этот )?(?:диалог|разговор|голосовой сеанс)$/u,
+    /^(?:(?:осы )?(?:диалогті|диалогты|әңгімені|сеансты) (?:аяқта|аякта|тоқтат)|(?:сөйлесуді|сойлесуді) аяқта)$/u]],
+  ['stop-speech', [/^(?:(?:останови|прерви|выключи) (?:озвучивание|озвучку|воспроизведение|чтение|ответ)|перестань (?:говорить|читать))$/u,
+    /^(?:жауапты|оқуды|дыбыстауды) (?:тоқтат|токтат|үзе тұр)$/u]],
+  ['pause', [/^(?:пауза|сделай паузу|поставь (?:диалог|разговор) на паузу|приостанови (?:диалог|разговор))$/u,
+    /^(?:кідіріс жаса|үзіліс жаса|сәл кідіре тұр|диалогті кідірте тұр|әңгімені кідірте тұр)$/u]],
+  ['resume', [/^(?:возобнови|продолжи) (?:диалог|разговор|голосовой сеанс)$/u,
+    /^(?:диалогті|диалогты|әңгімені|сөйлесуді) (?:жалғастыр|жалгастыр)$/u]],
+  ['mic-off', [/^(?:(?:выключи|отключи|заглуши) микрофон|микрофон выключи)$/u,
+    /^(?:микрофонды (?:өшір|ошір|ажырат|сөндір)|микрофонды өшіріп таста)$/u]],
+  ['replay', [/^(?:повтори|повтори (?:ответ|последний ответ)|скажи (?:это )?ещё раз|скажи (?:это )?еще раз)$/u,
+    /^(?:қайта айтшы|қайта айт|кайта айтшы|қайталап айтшы|соңғы жауапты қайтала|жауапты қайтала)$/u]],
+  ['louder', [/^(?:говори громче|сделай громче|прибавь громкость|увеличь громкость)$/u,
+    /^(?:дауысты көтер|дауысты күшейт|қаттырақ сөйле|қаттырек айт)$/u]],
+  ['quieter', [/^(?:говори тише|сделай тише|убавь громкость|уменьши громкость)$/u,
+    /^(?:дауысты бәсеңдет|дауысты азайт|бәсеңірек сөйле|ақырын сөйле)$/u]],
+  ['faster', [/^(?:говори быстрее|читай быстрее|увеличь скорость(?: речи)?|ускорь речь)$/u,
+    /^(?:жылдамырақ сөйле|тезірек айт|сөйлеу жылдамдығын арттыр)$/u]],
+  ['slower', [/^(?:говори медленнее|читай медленнее|уменьши скорость(?: речи)?|замедли речь)$/u,
+    /^(?:баяуырақ сөйле|баяу айт|сөйлеу жылдамдығын азайт)$/u]],
+]
 
-export function voiceCommand(transcript: string): VoiceCommand | undefined {
-  if (transcript.length > 128) return undefined
-  const phrase = transcript.normalize('NFC').trim().toLowerCase()
-    .replace(/[.!]+$/u, '').replace(/^(мансұр|мансур), */u, '$1 ').replace(/[ \t]+/gu, ' ')
-  return phrases.get(phrase)
+export function voiceCommand(transcript: string, paused = false): VoiceCommand | undefined {
+  // Quoted, interrogative, multiline and punctuated composite text remains conversation input.
+  if (transcript.length > 128 || /[«»"'„“”‘’`?:;\r\n]/u.test(transcript)) return undefined
+  const normalized = transcript.normalize('NFC').trim().toLowerCase().replace(/[.!]+$/u, '').trim()
+    .replace(/[ \t]+/gu, ' ')
+  const address = /^(?:эй )?(?:мансұр|мансур|мансор)[, ]+?(?=[а-яёәіңғүұқөһ])/u.exec(normalized)
+  let phrase = address ? normalized.slice(address[0].length) : normalized
+  phrase = phrase.replace(/^(?:пожалуйста|өтінемін),? /u, '').replace(/,? (?:пожалуйста|өтінемін)$/u, '')
+  if (address && /^(?:стоп|остановись|тоқта|токта)$/u.test(phrase)) return 'clarify'
+  if (paused && /^(?:продолжай|жалғастыр|жалгастыр)$/u.test(phrase)) return 'resume'
+  for (const [action, forms] of grammar) {
+    if (forms.some((form) => form.test(phrase))) return action
+  }
 }

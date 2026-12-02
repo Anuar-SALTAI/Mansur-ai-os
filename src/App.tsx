@@ -55,6 +55,9 @@ export default function App() {
   const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale; originalTranscript: string } | null>(null)
   const [cloudConsent, setCloudConsent] = useState(false)
   const [handsFree, setHandsFree] = useState(false)
+  const [paused, setPaused] = useState(false)
+  const pausedRef = useRef(false)
+  const [micLocked, setMicLocked] = useState(() => localStorage.getItem('mansur.micLocked') === 'true')
   const [pageVisible, setPageVisible] = useState(() => !document.hidden)
   const [commandNotice, setCommandNotice] = useState('')
   const session = useRef<AbortController | null>(null)
@@ -91,14 +94,32 @@ export default function App() {
   const continuation = cloud && canContinue(latest) ? latest : undefined
   // Per-message cloud approval must remain manual. Never auto-check consent.
   const handsFreeAllowed = Boolean(id && voice.canRecord && voice.canSpeak && voice.report?.settings.autoplay &&
-    !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && pageVisible &&
+    !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && pageVisible && !micLocked &&
     (!cloud || (canSend && consentMode !== 'per-message')))
+
+  function pauseDialogue(value: boolean) {
+    pausedRef.current = value
+    setPaused(value)
+  }
+
+  function lockMic(value: boolean) {
+    localStorage.setItem('mansur.micLocked', String(value))
+    setMicLocked(value)
+    if (!value) {
+      setCommandNotice('')
+      return
+    }
+    if (session.current) stopHandsFree()
+    else voice.stop()
+    setCommandNotice(v.micLocked)
+  }
 
   function stopHandsFree(controller = session.current) {
     if (!controller || session.current !== controller) return
     controller.abort()
     session.current = null
     setHandsFree(false)
+    pauseDialogue(false)
     voice.stop()
     voice.resetControls()
     void chat.stop()
@@ -109,20 +130,33 @@ export default function App() {
     const controller = new AbortController()
     session.current = controller
     setHandsFree(true)
+    pauseDialogue(false)
     setCommandNotice('')
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) stopHandsFree(controller)
     }, { signal: controller.signal })
     window.addEventListener('pagehide', () => stopHandsFree(controller), { signal: controller.signal })
     try {
-      await runHandsFree<Transcribed, { conversation: string; turn: string }>(controller.signal, {
+      await runHandsFree<Transcribed, { playing: Promise<boolean> }>(controller.signal, {
         capture: (afterPlayback) => document.hidden ? Promise.resolve(null) : voice.start(true, afterPlayback),
         command: async (result) => {
-          const command = voiceCommand(result.text)
-          if (!command) return false
+          const command = voiceCommand(result.text, pausedRef.current)
+          if (!command) return pausedRef.current
+          if (command === 'clarify') {
+            setCommandNotice(v.commandClarify)
+            return true
+          }
           if (command === 'stop') {
             setCommandNotice(v.commandStopped)
             stopHandsFree(controller)
+          } else if (command === 'mic-off') {
+            lockMic(true)
+          } else if (command === 'pause' || command === 'resume') {
+            const next = command === 'pause'
+            pauseDialogue(next)
+            setCommandNotice(next ? '' : v.commandResumed)
+          } else if (command === 'stop-speech') {
+            setCommandNotice(voice.interrupt() ? v.commandSpeechStopped : v.commandNoSpeech)
           } else if (command === 'replay') {
             const played = await voice.replay()
             if (!controller.signal.aborted) setCommandNotice(played ? v.commandReplayed : v.commandNoAudio)
@@ -135,17 +169,23 @@ export default function App() {
         send: async (result) => {
           const text = result.text.trim().slice(0, MAX_MESSAGE)
           if (!text || controller.signal.aborted || document.hidden) return null
-          let reply: { conversation: string; turn: string } | null = null
+          const reply: { playing?: Promise<boolean> } = {}
           follow.current = true
           setCommandNotice('')
           voice.beginModelTiming()
           const ok = await chat.send(text, false, {
             voiceSession: result.session, originalTranscript: result.text, handsFree: true, onTiming: voice.modelTiming, language: result.languages.length === 1 ? result.languages[0] : undefined,
-            onCompleted: (target) => { reply = target },
+            onCompleted: (target) => {
+              // The server emits completion after the reply and charge are committed.
+              // Start TTS while the UI refreshes history and usage.
+              if (!controller.signal.aborted && !document.hidden) {
+                reply.playing = pausedRef.current ? Promise.resolve(true) : voice.speak(target, true, true)
+              }
+            },
           })
-          return ok ? reply : null
+          return ok && reply.playing ? { playing: reply.playing } : null
         },
-        play: (target) => document.hidden ? Promise.resolve(false) : voice.speak(target, true, true),
+        play: ({ playing }) => playing,
       })
     } catch {
       // Unexpected client failures also end the session; never retry a cloud turn.
@@ -155,6 +195,7 @@ export default function App() {
       if (session.current === controller) {
         session.current = null
         setHandsFree(false)
+        pauseDialogue(false)
         voice.resetControls()
       }
     }
@@ -312,15 +353,29 @@ export default function App() {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
+                {voice.report && !voice.report.settings.enabled && <output className="mansur-mic-mode">
+                  {v.modeOff} · {v.micClosed}
+                </output>}
                 {voice.report?.settings.enabled && <div className="mansur-voice-controls">
                   <VoiceStatus locale={locale} voice={voice} />
-                  {commandNotice && <output className="mansur-voice-notice">{commandNotice}</output>}
+                  <output className="mansur-mic-mode" aria-live="polite">
+                    {handsFree || capturing ? v.modeActive : v.modeOff} · {voice.monitoring || recording || voice.phase === 'settling' ? v.micListening : v.micClosed}
+                  </output>
+                  {(commandNotice || paused) && <output className="mansur-voice-notice">{commandNotice || v.pausedExplain}</output>}
                   <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
                     title={handsFree ? v.handsFreeActive : v.handsFreeHint}
                     onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>
-                  {handsFree && voice.phase === 'playing' && <button className="bl-btn" type="button"
+                  {handsFree && soundActive && <button className="bl-btn" type="button"
                     onClick={voice.interrupt}>{v.interrupt}</button>}
-                  {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || soundActive || deleting || chat.busy}
+                  {handsFree && <button className="bl-btn" type="button" onClick={() => {
+                    pauseDialogue(!paused)
+                    if (!paused && soundActive) voice.interrupt()
+                    setCommandNotice(paused ? v.commandResumed : '')
+                  }}>{paused ? v.resumeDialogue : v.pauseDialogue}</button>}
+                  <button className="bl-btn" type="button" onClick={() => lockMic(!micLocked)}>
+                    {micLocked ? v.allowMic : v.disableMic}
+                  </button>
+                  {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || micLocked || soundActive || deleting || chat.busy}
                     title={v.limit} onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
                       aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
                       <rect x="9" y="3" width="6" height="12" rx="3" />
@@ -357,7 +412,7 @@ export default function App() {
         )}
       </Hud>
       {phase === 'boot' && <Boot locale={locale} />}
-      {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} close={() => setVoiceOpen(false)} />}
+      {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} close={() => setVoiceOpen(false)} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
         onCreate={async (nextModel, consent) => {

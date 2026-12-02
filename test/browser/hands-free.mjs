@@ -28,7 +28,7 @@ const fakeText = {
     calls.llm++
     accounting.onUsage({ input: 80, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 16, reasoning: 0 })
     assert.equal(_request.maxOutputTokens, 384)
-    yield 'Мансур, заверши диалог.'
+    yield '<ana'; yield 'lysis>SYNTHETIC_PRIVATE_MARKER</analysis>Мансур, заверши диалог.'
   },
 }
 const core = new MansurCore(memory, new ModelRouter(new MockProvider(), [
@@ -40,7 +40,8 @@ const voice = new VoiceSessionManager(memory, {
     calls.stt++
     return { text: speech.shift() ?? 'Сынақ репликасы.', languages: ['kk'] }
   } } },
-  tts: { nanosPerCharacter: 15_000, provider: { async speak() {
+  tts: { nanosPerCharacter: 15_000, provider: { async speak(text) {
+    assert.doesNotMatch(text, /SYNTHETIC_PRIVATE_MARKER/)
     calls.tts++
     const samples = Int16Array.from({ length: SAMPLE_RATE * 5 }, (_, index) =>
       Math.round(Math.sin(index * 2 * Math.PI * 260 / SAMPLE_RATE) * 2000))
@@ -322,8 +323,35 @@ try {
   assert.deepEqual(calls, { stt: 5, llm: 1, tts: 6 })
   console.log('Exact bilingual commands, cached replay without synthesis, short voice profile, timing and local calibration passed')
 
+  speech.push('Мансур, стоп!', 'Перестань читать.', 'Мансұр, үзіліс жаса!', 'Сынақтағы қарапайым сұрақ.',
+    'жалғастыр!', 'Мансур, микрофонды ошір!')
+  await button(ru.start).click()
+  await say()
+  await page.getByText(/Остановить озвучивание, приостановить диалог/).waitFor()
+  await say()
+  await page.getByText('Сейчас озвучивание не идёт.').waitFor()
+  await say()
+  await page.getByText(/Пауза. Микрофон слушает команды/).waitFor()
+  const discarded = page.waitForResponse((response) => response.request().method() === 'POST' &&
+    response.url().includes('/voice/transcribe?') && response.ok())
+  await say()
+  await discarded
+  await phase('listening')
+  assert.deepEqual(calls, { stt: 9, llm: 1, tts: 6 })
+  await say()
+  await page.getByText('Диалог возобновлён.').waitFor()
+  await say()
+  await page.getByText(/Микрофон отключён. Разрешите его кнопкой/).waitFor()
+  await live(0)
+  assert.ok(!(await button(ru.start).isEnabled()))
+  assert.deepEqual(calls, { stt: 11, llm: 1, tts: 6 })
+  assert.equal(await page.getByText('SYNTHETIC_PRIVATE_MARKER', { exact: false }).count(), 0)
+
   await page.reload()
   await login()
+  assert.ok(!(await button(ru.start).isEnabled()))
+  assert.equal(await page.evaluate(() => window.testMic.requests.length), 0)
+  await button('Разрешить микрофон').click()
   await button(ru.voice).click()
   assert.equal(await page.getByRole('combobox', { name: 'Чувствительность к речи' }).inputValue(), 'high')
   assert.equal(await page.getByRole('checkbox', { name: /Прерывать голосом/ }).isChecked(), false)

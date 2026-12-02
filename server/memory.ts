@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type ReplyProfile, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
 import { defaultVoice, sttConsent, ttsConsent, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
+import { publicReply } from './public-reply.ts'
 import { CoreError } from './errors.ts'
 
 const migrations = [
@@ -140,7 +141,7 @@ export class Memory {
         SELECT sequence FROM turns WHERE conversation_id = ? AND id = ?
       )) ORDER BY sequence DESC LIMIT ?`)
       .all(id, before ?? null, id, before ?? null, historyPage + 1) as Turn[]
-    return { conversation, turns: turns.slice(0, historyPage).reverse(), hasOlder: turns.length > historyPage }
+    return { conversation, turns: turns.slice(0, historyPage).reverse().map((turn) => ({ ...turn, output: publicReply(turn.output) })), hasOlder: turns.length > historyPage }
   }
 
   delete(owner: string, id: string): boolean {
@@ -184,7 +185,7 @@ export class Memory {
       WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
       .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null } | undefined
     if (!reply) throw new CoreError('not_found')
-    return reply
+    return { ...reply, output: publicReply(reply.output) }
   }
 
   beginVoiceOperation(owner: string, conversation: string, id: string, stage: VoiceStage,
@@ -331,8 +332,9 @@ export class Memory {
   }
 
   context(conversationId: string) {
-    return this.#db.prepare(`SELECT input, output, status, error FROM turns WHERE conversation_id = ?
+    const turns = this.#db.prepare(`SELECT input, output, status, error FROM turns WHERE conversation_id = ?
       AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY sequence DESC LIMIT 12`)
       .all(conversationId) as Pick<Turn, 'input' | 'output' | 'status' | 'error'>[]
+    return turns.map((turn) => ({ ...turn, output: publicReply(turn.output) }))
   }
 }

@@ -94,7 +94,7 @@ export class Billing {
     return { costNanos, usage }
   }
 
-  check(owner: string, amount: number, now: number, group?: string, stage: ChargeStage = 'text') {
+  allowances(owner: string, now: number, group?: string): Record<BudgetLimit['scope'], number> {
     const limits = this.#limits(owner)
     const { day, month } = utcBounds(now)
     const pending = this.#pendingNanos(owner)
@@ -102,14 +102,20 @@ export class Billing {
         CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos ELSE cost_nanos END
       ), 0) AS amount FROM model_charges WHERE owner_id = ? AND coalesce(group_id, turn_id) = ?`)
       .get(owner, group)?.amount as number : 0
-    const requireAvailable = (scope: BudgetLimit['scope'], available: number) => {
-      if (amount > available) throw new CoreError('budget_limit', {
-        stage, scope, requiredNanos: amount, availableNanos: Math.max(0, available),
+    return {
+      request: limits.requestCents * NANOS_PER_CENT - groupTotal,
+      day: limits.dayCents * NANOS_PER_CENT - pending - this.#spending(owner, day).costNanos,
+      month: limits.monthCents * NANOS_PER_CENT - pending - this.#spending(owner, month).costNanos,
+    }
+  }
+
+  check(owner: string, amount: number, now: number, group?: string, stage: ChargeStage = 'text') {
+    const allowances = this.allowances(owner, now, group)
+    for (const scope of ['request', 'day', 'month'] as const) {
+      if (amount > allowances[scope]) throw new CoreError('budget_limit', {
+        stage, scope, requiredNanos: amount, availableNanos: Math.max(0, allowances[scope]),
       })
     }
-    requireAvailable('request', limits.requestCents * NANOS_PER_CENT - groupTotal)
-    requireAvailable('day', limits.dayCents * NANOS_PER_CENT - pending - this.#spending(owner, day).costNanos)
-    requireAvailable('month', limits.monthCents * NANOS_PER_CENT - pending - this.#spending(owner, month).costNanos)
   }
 
   reserve(owner: string, conversationId: string, turnId: string, reservation: Reservation) {

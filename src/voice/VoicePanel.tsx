@@ -38,7 +38,7 @@ export function VoiceStatus({ locale, voice }: { locale: Locale; voice: Voice })
   </>
 }
 
-export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Voice; close: () => void }) {
+export function VoicePanel({ locale, voice, micLocked, close }: { locale: Locale; voice: Voice; micLocked: boolean; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(() => ({ ...defaultVoice, ...voice.report?.settings }))
   const [saving, setSaving] = useState(false)
@@ -118,10 +118,11 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
       <label><input type="checkbox" checked={draft.noiseSuppression} disabled={calibrating}
         onChange={(event) => set('noiseSuppression', event.target.checked)} />{t.noiseReduction}</label>
       <MicCalibration locale={locale} settings={draft} apply={(mode) => set('sensitivity', mode)} onBusy={setCalibrating}
-        disabled={calibrating || !['idle', 'stopped', 'error'].includes(voice.phase)} />
+        disabled={micLocked || calibrating || !['idle', 'stopped', 'error'].includes(voice.phase)} />
       <label><input type="checkbox" checked={headphones} onChange={(event) => setHeadphones(event.target.checked)} />{t.headphoneInterrupt}</label>
       <p>{t.interruptHint}</p>
       <p>{t.handsFreeHint}</p>
+      <p>{t.standbyUnavailable}</p>
       <p>{t.limit}</p>
       <p>{t.cloud}</p>
       <label><input type="checkbox" checked={draft.audioConsent}

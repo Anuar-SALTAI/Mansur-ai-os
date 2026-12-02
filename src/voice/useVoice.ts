@@ -35,8 +35,10 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const [error, setError] = useState<VoiceError | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [headphoneInterrupt, setHeadphoneInterrupt] = useState(false)
+  const [monitoring, setMonitoring] = useState(false)
   const [monitorFailed, setMonitorFailed] = useState(false)
   const current = useRef<AbortController | null>(null)
+  const synthesis = useRef<{ controller: AbortController; interrupted: boolean; waiting: boolean } | null>(null)
   const recorder = useRef<Awaited<ReturnType<typeof openRecorder>> | null>(null)
   const timer = useRef<number | undefined>(undefined)
   const audio = useRef<Playback | null>(null)
@@ -60,6 +62,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     if (!playing) return
     window.clearTimeout(playing.timeout)
     playing.monitor?.abort()
+    if (playing.monitor) setMonitoring(false)
     playing.settle?.(false)
     playing.element.onended = null
     playing.element.onerror = null
@@ -229,7 +232,16 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   }
 
   function interrupt() {
-    audio.current?.interrupt?.()
+    if (audio.current?.interrupt) {
+      audio.current.interrupt()
+      return true
+    }
+    const pending = synthesis.current
+    if (!pending || !pending.waiting || pending.controller.signal.aborted) return false
+    pending.interrupted = true
+    pending.controller.abort()
+    setPhase('idle')
+    return true
   }
 
   const speak = useCallback(async (target?: Target, automatic = false, waitForEnd = false, cachedOnly = false): Promise<boolean> => {
@@ -240,6 +252,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     disposePlayback()
     const controller = new AbortController()
     current.current = controller
+    const pending = { controller, interrupted: false, waiting: waitForEnd }
+    synthesis.current = pending
     setError(null)
     setBudget(undefined)
     setPhase('preparing')
@@ -266,7 +280,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
           }
         }
       }
-      if (controller.signal.aborted) return false
+      if (controller.signal.aborted) return pending.interrupted
       cache.current = { key, blob, target }
       const url = URL.createObjectURL(blob)
       const element = new Audio(url)
@@ -276,6 +290,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       const ended = waitForEnd ? new Promise<boolean>((resolve) => { settle = resolve }) : null
       const interruptPlayback = () => {
         if (controller.signal.aborted || audio.current?.element !== element) return
+        pending.interrupted = true
         settle?.(true)
         disposePlayback()
         setPhase('idle')
@@ -307,7 +322,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       try {
         await element.play()
       } catch {
-        if (audio.current?.element !== element) return false
+        if (audio.current?.element !== element) return pending.interrupted
         throw new CaptureError('audio_unavailable')
       }
       if (!controller.signal.aborted && audio.current?.element === element) {
@@ -326,6 +341,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
           const gate = new InterruptionGate(settings.sensitivity)
           void openMicMonitor(settings.device, settings, monitor.signal, value => {
             if (!monitor.signal.aborted && gate.sample(value, playbackLevel)) interruptPlayback()
+          }).then(() => {
+            if (!monitor.signal.aborted) setMonitoring(true)
           }).catch(() => {
             if (!monitor.signal.aborted) setMonitorFailed(true)
           })
@@ -339,8 +356,9 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         setBudget(reason instanceof ApiError ? reason.budget : undefined)
         setPhase('error')
       }
-      return false
+      return pending.interrupted
     } finally {
+      if (synthesis.current === pending) synthesis.current = null
       if (context && audio.current?.context !== context && context.state !== 'closed') void context.close().catch(() => {})
       if (current.current === controller) {
         current.current = null
@@ -400,5 +418,5 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const canSpeak = Boolean(client && settings.enabled &&
     ttsReady)
   return { report: client ? report : null, phase, error, budget, latency, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
-    headphoneInterrupt, setHeadphoneInterrupt, monitorFailed, replay, adjust, resetControls, beginModelTiming, modelTiming }
+    headphoneInterrupt, setHeadphoneInterrupt, monitoring, monitorFailed, replay, adjust, resetControls, beginModelTiming, modelTiming }
 }

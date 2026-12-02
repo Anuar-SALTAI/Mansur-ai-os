@@ -16,6 +16,7 @@ export function isReplyProfile(value: unknown): value is ReplyProfile {
 }
 
 export const VOICE_REPLY_MAX_TOKENS = 384
+export const VOICE_REPLY_MIN_TOKENS = 96
 export type BudgetLimit = {
   stage: 'text' | 'stt' | 'tts'
   scope: 'request' | 'day' | 'month'

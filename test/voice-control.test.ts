@@ -96,7 +96,7 @@ test('voice context preserves literal values, limits generation and sends allow-
   memory.setCloudConsentMode(owner.userId, 'always')
   await core.run(owner, input, signal, () => {})
   assert.equal(requests[0].maxOutputTokens, VOICE_REPLY_MAX_TOKENS)
-  assert.match(requests[0].instructions, /MANSUR AI OS 0\.3\.2; text model gpt-6-luna; mode hands-free; STT azure; TTS unavailable/)
+  assert.match(requests[0].instructions, /MANSUR AI OS 0\.3\.3; text model gpt-6-luna; mode hands-free; STT azure; TTS unavailable/)
   assert.match(requests[0].instructions, /Never silently substitute names, numbers, dates, amounts/)
   assert.match(requests[0].instructions, /ask one specific clarification/)
   assert.doesNotMatch(JSON.stringify(requests[0]), /synthetic-private-device|synthetic-unrelated-history/)
