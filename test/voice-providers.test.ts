@@ -20,7 +20,8 @@ test('Azure STT sends one WAV with a pinned region and explicit language', async
     assert.equal(init?.redirect, 'error')
     assert.equal(new Headers(init?.headers).get('Ocp-Apim-Subscription-Key'), 'synthetic-test-key')
     assert.equal(new Headers(init?.headers).get('Content-Type'), 'audio/wav; codecs=audio/pcm; samplerate=16000')
-    assert.equal((init?.body as Uint8Array).length, wav().length)
+    assert.ok(init?.body instanceof Uint8Array)
+    assert.equal(init.body.length, wav().length)
     return Response.json({ RecognitionStatus: 'Success', DisplayText: 'Сәлем!' })
   })
   assert.deepEqual(await provider.transcribe(wav(), 'kk', signal), { text: 'Сәлем!', languages: ['kk'] })
@@ -82,4 +83,38 @@ test('new providers do not inherit previous consent, switch explicitly and use t
   memory.billing.setLimits(principal.userId, { requestCents: 1, dayCents: 100, monthCents: 500 })
   await assert.rejects(manager.speak(principal, randomUUID(), undefined, 'kk', signal), { code: 'budget_limit' })
   assert.equal(speechCalls, 1)
+})
+
+test('no-match keeps the known STT estimate and never produces a sendable session', async (t) => {
+  const memory = new Memory(':memory:')
+  t.after(() => memory.close())
+  const thread = memory.create(principal.userId, 'mock').id
+  const rate = hourlyRate('1')!
+  let requests = 0
+  const manager = new VoiceSessionManager(memory, {
+    azureStt: { nanosPerSecond: rate, provider: { async transcribe() {
+      requests++
+      return { text: '', languages: [] }
+    } } },
+  })
+  manager.update(principal, { ...defaultVoice, enabled: true, stt: 'azure', language: 'kk', azureAudioConsent: true })
+  const operation = randomUUID()
+  await assert.rejects(manager.transcribe(principal, thread, operation, wav(), signal), { code: 'voice_empty' })
+  assert.throws(() => memory.requireVoiceSession(principal.userId, thread, operation), { code: 'voice_session' })
+  assert.equal(manager.report(principal).costs.stt.month, rate)
+  assert.equal(manager.report(principal).costs.stt.reserved, 0)
+  await assert.rejects(manager.transcribe(principal, thread, operation, wav(), signal), { code: 'conflict' })
+  assert.equal(requests, 1)
+})
+
+test('an invalid ceiling blocks speech recognition before dispatch', async (t) => {
+  const memory = new Memory(':memory:')
+  t.after(() => memory.close())
+  const thread = memory.create(principal.userId, 'mock').id
+  const manager = new VoiceSessionManager(memory, {
+    azureStt: { nanosPerSecond: Number.NaN, provider: { async transcribe() { assert.fail('unpriced request') } } },
+  })
+  manager.update(principal, { ...defaultVoice, enabled: true, stt: 'azure', language: 'kk', azureAudioConsent: true })
+  await assert.rejects(manager.transcribe(principal, thread, randomUUID(), wav(), signal), { code: 'price_unknown' })
+  assert.equal(manager.report(principal).costs.stt.reserved, 0)
 })

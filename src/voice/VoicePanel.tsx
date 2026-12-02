@@ -5,7 +5,6 @@ import { errors } from '../i18n'
 import { useStore } from '../store'
 import { voiceLabels } from './labels'
 import type { useVoice, VoiceError } from './useVoice'
-import type { Sensitivity } from './handsFree'
 
 type Voice = ReturnType<typeof useVoice>
 
@@ -41,7 +40,6 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(() => ({ ...defaultVoice, ...voice.report?.settings }))
   const [saving, setSaving] = useState(false)
-  const [sensitivity, setSensitivity] = useState(voice.sensitivity)
   const [headphones, setHeadphones] = useState(voice.headphoneInterrupt)
   const t = voiceLabels[locale]
   const currency = new Intl.NumberFormat(locale === 'kk' ? 'kk-KZ' : 'ru-RU', { maximumFractionDigits: 9 })
@@ -58,7 +56,6 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
       event.preventDefault()
       setSaving(true)
       if (await voice.save(draft)) {
-        voice.setSensitivity(sensitivity)
         voice.setHeadphoneInterrupt(headphones)
         close()
       } else setSaving(false)
@@ -107,7 +104,7 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
           onChange={(event) => set('volume', event.target.valueAsNumber)} />
       </label>
       <label>{t.sensitivity}
-        <select value={sensitivity} onChange={(event) => setSensitivity(event.target.value as Sensitivity)}>
+        <select value={draft.sensitivity} onChange={(event) => set('sensitivity', event.target.value as VoiceSettings['sensitivity'])}>
           <option value="high">{t.sensitivityHigh}</option>
           <option value="normal">{t.sensitivityNormal}</option>
           <option value="low">{t.sensitivityLow}</option>

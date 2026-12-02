@@ -1,6 +1,6 @@
 import type { Locale } from '../../shared/protocol.ts'
 import { MAX_MESSAGE } from '../../shared/protocol.ts'
-import { maleVoices, sttConsent, ttsConsent, type Transcribed, type VoiceReport, type VoiceSettings, type VoiceStage } from '../../shared/voice.ts'
+import { maleVoices, speechSensitivities, sttConsent, ttsConsent, type Transcribed, type VoiceReport, type VoiceSettings, type VoiceStage } from '../../shared/voice.ts'
 import { permits, type Principal } from '../access.ts'
 import type { Reservation, Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
@@ -22,20 +22,22 @@ const preview = {
   ru: 'Здравствуйте. Я Мансур. Сегодня первое декабря. Пробная сумма составляет 1250 рублей.',
 }
 
-function voiceSettings(body: Record<string, unknown>): VoiceSettings {
-  const { enabled, device, language, stt, tts, voice, autoplay, speed, volume, audioConsent, synthesisConsent, azureAudioConsent = false, elevenAudioConsent = false, elevenSynthesisConsent = false } = body
+function voiceSettings(body: Record<string, unknown>, priorSensitivity: VoiceSettings['sensitivity']): VoiceSettings {
+  const { enabled, device, language, stt, tts, voice, autoplay, speed, volume, audioConsent, synthesisConsent,
+    azureAudioConsent = false, elevenAudioConsent = false, elevenSynthesisConsent = false } = body
+  const sensitivity = body.sensitivity === undefined ? priorSensitivity : speechSensitivities.find((value) => value === body.sensitivity)
   if (typeof enabled !== 'boolean' || typeof device !== 'string' || device.length > 256 ||
       (language !== 'auto' && language !== 'kk' && language !== 'ru') ||
       (stt !== 'mock' && stt !== 'openai' && stt !== 'azure' && stt !== 'elevenlabs') ||
       (tts !== 'mock' && tts !== 'azure' && tts !== 'elevenlabs') || (stt === 'azure' && language === 'auto') ||
-      (voice !== 'auto' && !maleVoices.some((name) => name === voice)) || typeof autoplay !== 'boolean' ||
+      (voice !== 'auto' && !maleVoices.some((name) => name === voice)) || typeof autoplay !== 'boolean' || !sensitivity ||
       typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0.75 || speed > 1.5 ||
       typeof volume !== 'number' || !Number.isFinite(volume) || volume < 0 || volume > 1 ||
       typeof audioConsent !== 'boolean' || typeof synthesisConsent !== 'boolean' || typeof azureAudioConsent !== 'boolean' ||
       typeof elevenAudioConsent !== 'boolean' || typeof elevenSynthesisConsent !== 'boolean') {
     throw new CoreError('invalid_request')
   }
-  return { enabled, device, language, stt, tts, voice: voice as VoiceSettings['voice'], autoplay, speed, volume,
+  return { enabled, device, language, stt, tts, voice: voice as VoiceSettings['voice'], autoplay, sensitivity, speed, volume,
     audioConsent, synthesisConsent, azureAudioConsent, elevenAudioConsent, elevenSynthesisConsent }
 }
 
@@ -78,7 +80,7 @@ export class VoiceSessionManager {
   update(principal: Principal, body: Record<string, unknown>) {
     const owner = this.#owner(principal)
     const previous = this.#store.voiceSettings(owner)
-    const settings = voiceSettings(body)
+    const settings = voiceSettings(body, previous.sensitivity)
     this.#store.setVoiceSettings(owner, settings)
     if (this.#active?.owner === owner && (!settings.enabled || (sttConsent(previous) && !sttConsent(settings))
       || (ttsConsent(previous) && !ttsConsent(settings)) || previous.stt !== settings.stt || previous.tts !== settings.tts)) {
@@ -101,7 +103,7 @@ export class VoiceSessionManager {
 
   async #operate<T>(owner: string, conversation: string, id: string, stage: VoiceStage, automatic: string | null,
     reservation: Reservation | undefined, disconnect: AbortSignal,
-    run: (signal: AbortSignal) => Promise<{ result: T; costNanos?: number }>): Promise<T> {
+    run: (signal: AbortSignal) => Promise<({ result: T } | { error: CoreError }) & { costNanos?: number }>): Promise<T> {
     if (this.#active) throw new CoreError('busy')
     if (disconnect.aborted) throw new CoreError('connection_lost')
     this.#store.beginVoiceOperation(owner, conversation, id, stage, Boolean(reservation), automatic, reservation)
@@ -113,11 +115,13 @@ export class VoiceSessionManager {
     let settlement: Settlement | undefined = reservation ? 'unconfirmed' : undefined
     let state: 'ready' | 'done' | 'failed' = 'failed'
     try {
-      const { result, costNanos } = await run(signal)
+      const outcome = await run(signal)
+      const { costNanos } = outcome
       signal.throwIfAborted()
       if (reservation && costNanos !== undefined && costNanos <= reservation.maxNanos) settlement = { costNanos }
+      if ('error' in outcome) throw outcome.error
       state = stage === 'stt' ? 'ready' : 'done'
-      return result
+      return outcome.result
     } catch (error) {
       if (reservation && error instanceof VoiceProviderError && error.rejected) settlement = 'released'
       if (timeout.aborted) throw new CoreError('timeout')
@@ -147,15 +151,14 @@ export class VoiceSessionManager {
       const model = settings.stt === 'azure' ? 'azure-stt-eastus' : settings.stt === 'elevenlabs' ? 'scribe_v3' : 'gpt-transcribe'
       const reservation = rate === undefined ? undefined
         : voiceReservation('stt', id, ceiling * rate, extra ? `estimated-${model}-${rate}` : 'openai-gpt-transcribe-2026-12-01', model)
-      return await this.#operate(owner, conversation, id, 'stt', null, reservation, disconnect, async (signal) => {
+      return await this.#operate<Transcribed>(owner, conversation, id, 'stt', null, reservation, disconnect, async (signal) => {
         const { text, languages, billedSeconds } = await provider.transcribe(audio, settings.language, signal)
         const clean = text.trim()
-        if (!clean) throw new CoreError('voice_empty')
-        if (clean.length > MAX_MESSAGE || clean.includes('\u0000')) throw new CoreError('voice_length')
-        const result: Transcribed = { session: id, text: clean, languages }
         const costNanos = extra ? reservation?.maxNanos : billedSeconds !== undefined && Number.isFinite(billedSeconds) && billedSeconds > 0
           ? Math.ceil(billedSeconds * openaiNanosPerSecond) : undefined
-        return { result, costNanos }
+        if (!clean) return { error: new CoreError('voice_empty'), costNanos }
+        if (clean.length > MAX_MESSAGE || clean.includes('\u0000')) return { error: new CoreError('voice_length'), costNanos }
+        return { result: { session: id, text: clean, languages }, costNanos }
       })
     } finally {
       audio.fill(0)

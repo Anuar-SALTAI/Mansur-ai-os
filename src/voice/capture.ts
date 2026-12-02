@@ -29,21 +29,37 @@ export function soundMeter(context: AudioContext, source: AudioNode, level: (val
   }
 }
 
+async function microphoneStream(device: string, signal: AbortSignal) {
+  signal.throwIfAborted()
+  let cancel!: () => void
+  try {
+    return await new Promise<MediaStream>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      void navigator.mediaDevices.getUserMedia({ audio: {
+        ...(device ? { deviceId: { exact: device } } : {}),
+        channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+      }, video: false }).then((stream) => {
+        if (signal.aborted) stream.getTracks().forEach((track) => track.stop())
+        else resolve(stream)
+      }, reject)
+    })
+  } catch (error) {
+    signal.throwIfAborted()
+    const name = (error as DOMException).name
+    if (name === 'NotAllowedError' || name === 'SecurityError') throw new CaptureError('microphone_denied')
+    throw new CaptureError('microphone_missing')
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
 export async function openRecorder(device: string, signal: AbortSignal, level: (value: number) => void) {
   if (!navigator.mediaDevices?.getUserMedia || !globalThis.MediaRecorder || !globalThis.AudioContext) {
     throw new CaptureError('audio_unavailable')
   }
-  let stream: MediaStream
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: {
-      ...(device ? { deviceId: { exact: device } } : {}),
-      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-    }, video: false })
-  } catch (error) {
-    const name = (error as DOMException).name
-    if (name === 'NotAllowedError' || name === 'SecurityError') throw new CaptureError('microphone_denied')
-    throw new CaptureError('microphone_missing')
-  }
+  signal.throwIfAborted()
+  const stream = await microphoneStream(device, signal)
   const release = () => stream.getTracks().forEach((track) => track.stop())
   let context: AudioContext | undefined
   let stopMeter: (() => void) | undefined
@@ -89,6 +105,10 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
       chunks = []
       resolve(blob)
     }
+    const deviceLost = () => {
+      reject(new CaptureError('microphone_missing'))
+      cancel()
+    }
     recorder.onerror = () => {
       chunks = []
       reject(new CaptureError('audio_unavailable'))
@@ -96,6 +116,8 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
     }
     recorder.start(250)
     signal.addEventListener('abort', cancel, { once: true })
+    const tracks = stream.getAudioTracks()
+    tracks.forEach((track) => track.addEventListener('ended', deviceLost, { once: true }))
     const result = ended.then(async (blob) => {
       if (!blob || signal.aborted) return null
       const data = await audioContext.decodeAudioData(await blob.arrayBuffer())
@@ -116,6 +138,7 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
     }).finally(() => {
       release()
       signal.removeEventListener('abort', cancel)
+      tracks.forEach((track) => track.removeEventListener('ended', deviceLost))
       stopMeter?.()
       void audioContext.close().catch(() => {})
     })
@@ -134,10 +157,7 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
 export async function openMicMonitor(device: string, signal: AbortSignal, onLevel: (value: number) => void) {
   if (!navigator.mediaDevices?.getUserMedia || !globalThis.AudioContext) throw new CaptureError('audio_unavailable')
   signal.throwIfAborted()
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-    ...(device ? { deviceId: { exact: device } } : {}),
-    channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
-  }, video: false })
+  const stream = await microphoneStream(device, signal)
   let context: AudioContext | undefined
   let stopMeter: (() => void) | undefined
   let closed = false
@@ -151,6 +171,8 @@ export async function openMicMonitor(device: string, signal: AbortSignal, onLeve
   }
   try {
     signal.throwIfAborted()
+    // If this browser or device cannot confirm echo cancellation, keep button interruption.
+    if (stream.getAudioTracks()[0]?.getSettings().echoCancellation !== true) throw new CaptureError('audio_unavailable')
     signal.addEventListener('abort', close, { once: true })
     context = new AudioContext()
     await context.resume()

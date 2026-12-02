@@ -61,11 +61,9 @@ export default function App() {
     setVoiceDraft({ session: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined })
     setCloudConsent(false)
   })
-  const { stop: stopVoice } = voice
-  const { stop: stopChat } = chat
   const v = voiceLabels[locale]
   const recording = voice.phase === 'listening'
-  const capturing = ['requesting', 'listening', 'recognizing'].includes(voice.phase)
+  const capturing = ['requesting', 'settling', 'listening', 'recognizing'].includes(voice.phase)
   const soundActive = voice.phase === 'preparing' || voice.phase === 'playing'
 
   function clearVoiceDraft() {
@@ -88,9 +86,9 @@ export default function App() {
     !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && !document.hidden &&
     (!cloud || (canSend && consentMode !== 'per-message')))
 
-  function stopHandsFree() {
-    if (!session.current) return
-    session.current.abort()
+  function stopHandsFree(controller = session.current) {
+    if (!controller || session.current !== controller) return
+    controller.abort()
     session.current = null
     setHandsFree(false)
     voice.stop()
@@ -98,13 +96,17 @@ export default function App() {
   }
 
   async function startHandsFree() {
-    if (!handsFreeAllowed || session.current) return
+    if (!handsFreeAllowed || session.current || document.hidden) return
     const controller = new AbortController()
     session.current = controller
     setHandsFree(true)
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopHandsFree(controller)
+    }, { signal: controller.signal })
+    window.addEventListener('pagehide', () => stopHandsFree(controller), { signal: controller.signal })
     try {
       await runHandsFree<Transcribed, { conversation: string; turn: string }>(controller.signal, {
-        capture: () => document.hidden ? Promise.resolve(null) : voice.start(true),
+        capture: (afterPlayback) => document.hidden ? Promise.resolve(null) : voice.start(true, afterPlayback),
         send: async (result) => {
           const text = result.text.trim().slice(0, MAX_MESSAGE)
           if (!text || controller.signal.aborted || document.hidden) return null
@@ -120,29 +122,15 @@ export default function App() {
       })
     } catch {
       // Unexpected client failures also end the session; never retry a cloud turn.
-      voice.stop()
+      stopHandsFree(controller)
     } finally {
+      controller.abort()
       if (session.current === controller) {
         session.current = null
         setHandsFree(false)
       }
     }
   }
-
-  useEffect(() => {
-    if (!handsFree) return
-    const stopHidden = () => {
-      if (document.hidden && session.current) {
-        session.current.abort()
-        session.current = null
-        setHandsFree(false)
-        stopVoice()
-        void stopChat()
-      }
-    }
-    document.addEventListener('visibilitychange', stopHidden)
-    return () => document.removeEventListener('visibilitychange', stopHidden)
-  }, [handsFree, stopVoice, stopChat])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -156,6 +144,19 @@ export default function App() {
   useEffect(() => {
     if (area.current && follow.current) area.current.scrollTop = area.current.scrollHeight
   }, [id, chat.detail?.turns, active])
+
+  function createDialogue() {
+    if (session.current || chat.busy) return
+    if (cloud) {
+      setSettingsOpen(true)
+      return
+    }
+    setDeleting(false)
+    setCloudConsent(false)
+    voice.reset()
+    clearVoiceDraft()
+    void chat.create(model)
+  }
 
   function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -214,14 +215,7 @@ export default function App() {
         {chat.settings && phase !== 'boot' && phase !== 'offline' && (
           <main className="mansur-workspace">
             <Blade area="history" title={t.history} actions={
-              <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => {
-                setDeleting(false)
-                setCloudConsent(false)
-                voice.reset()
-                clearVoiceDraft()
-                if (cloud) setDraft('')
-                void chat.create(model)
-              }}>{t.newChat}</button>
+              <button className="bl-btn" disabled={chat.busy || handsFree} onClick={createDialogue}>{t.newChat}</button>
             }>
               <nav className="bl-body mansur-history-body" aria-label={t.history}>
                 {chat.history.conversations.length === 0 && <p className="mansur-empty">{t.emptyHistory}</p>}

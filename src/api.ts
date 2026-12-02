@@ -41,7 +41,7 @@ export async function login(password: string) {
 export function conversationApi(token: string) {
   return {
     voice: {
-      report: async () => (await request('/voice/settings', token)).json() as Promise<VoiceReport>,
+      report: async () => (await request('/voice/settings', token, { signal: AbortSignal.timeout(5_000) })).json() as Promise<VoiceReport>,
       save: async (settings: VoiceSettings) => (await request('/voice/settings', token, {
         method: 'PUT', body: JSON.stringify(settings),
       })).json() as Promise<VoiceReport>,
