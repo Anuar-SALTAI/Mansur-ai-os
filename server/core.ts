@@ -1,4 +1,6 @@
-import { cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings,
+import type { VoiceReport } from '../shared/voice.ts'
+import { sttConsent, ttsConsent } from '../shared/voice.ts'
+import { VOICE_REPLY_MAX_TOKENS, cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings,
   type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
 import { permits, type Operation, type Principal } from './access.ts'
 import { validLimits, type Reservation, type Settlement } from './billing.ts'
@@ -10,7 +12,7 @@ import { ProviderError, type ModelRequest } from './providers/model.ts'
 import type { CloudRoute, ModelRouter } from './providers/router.ts'
 import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from './tariffs.ts'
 
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
@@ -44,13 +46,15 @@ export class MansurCore {
   readonly #memory: Memory
   readonly #router: ModelRouter
   readonly #timeoutMs: number | undefined
+  readonly #voiceAvailability?: () => VoiceReport['available']
   #cloud: CloudState
   #active: ActiveTurn | undefined
 
-  constructor(memory: Memory, router: ModelRouter, timeoutMs?: number) {
+  constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available']) {
     this.#memory = memory
     this.#router = router
     this.#timeoutMs = timeoutMs
+    this.#voiceAvailability = voiceAvailability
     this.#cloud = router.options().some((option) => option.provider !== 'mock' && option.available) ? 'unchecked' : 'disabled'
   }
 
@@ -197,13 +201,14 @@ export class MansurCore {
   ) {
     check(principal, 'turn:start')
     const { conversationId, turnId, locale, continuedFrom, voiceSession } = input
+    if (input.handsFree && !voiceSession) throw new CoreError('invalid_request')
     const text = continuedFrom ? continuationText[locale] : input.text
     const conversation = this.#memory.find(principal.userId, conversationId)
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
     if (this.#active) throw new CoreError('busy')
     const route = this.#route(conversation.model)
-    const confirmed = input.cloudConsent === true
+    const confirmed = !input.handsFree && input.cloudConsent === true
     if (route.provider !== 'mock') this.#memory.requireCloudConsent(principal.userId, conversationId, confirmed)
     transportSignal.throwIfAborted()
 
@@ -219,8 +224,17 @@ export class MansurCore {
     this.#active = { userId: principal.userId, conversationId, turnId, controller, finished: finish.promise }
     const deadline = AbortSignal.timeout(this.#timeoutMs ?? (route.provider === 'mock' ? 60_000 : replyTimeout[profile]))
     const signal = AbortSignal.any([controller.signal, transportSignal, deadline])
-    const instructions = [persona.instructions(locale), context.instructions].filter(Boolean).join('\n\n')
-    const request: ModelRequest = { messages: context.messages, locale, instructions, signal, maxOutputTokens: replyProfiles[profile] }
+    const voice = this.#memory.voiceSettings(principal.userId)
+    const available = this.#voiceAvailability?.()
+    const sttAvailable = { mock: true, openai: available?.openai, azure: available?.azureStt, elevenlabs: available?.elevenStt }
+    const ttsAvailable = { mock: true, azure: available?.azure, elevenlabs: available?.elevenTts }
+    const mode = voiceSession ? input.handsFree ? 'hands-free' : 'voice' : 'text'
+    const system = { model: conversation.model, mode,
+      stt: voice.enabled && sttConsent(voice) && sttAvailable[voice.stt] ? voice.stt : 'unavailable',
+      tts: voice.enabled && ttsConsent(voice) && ttsAvailable[voice.tts] ? voice.tts : 'unavailable',
+    } as const
+    const instructions = [persona.instructions(locale, system), context.instructions].filter(Boolean).join('\n\n')
+    const request: ModelRequest = { messages: context.messages, locale, instructions, signal, maxOutputTokens: input.handsFree ? VOICE_REPLY_MAX_TOKENS : replyProfiles[profile] }
     let output = ''
     let lastCheckpoint = Date.now()
     let status: Exclude<TurnStatus, 'running'> = 'completed'

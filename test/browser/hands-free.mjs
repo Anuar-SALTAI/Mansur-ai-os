@@ -20,12 +20,15 @@ const owner = 'local-owner'
 const password = 'synthetic-browser-passphrase'
 const memory = new Memory(database)
 const calls = { stt: 0, llm: 0, tts: 0 }
+let promptTokens = 80
+const speech = []
 const fakeText = {
-  async countInput() { return 80 },
+  async countInput() { return promptTokens },
   async *stream(_request, accounting) {
     calls.llm++
     accounting.onUsage({ input: 80, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 16, reasoning: 0 })
-    yield 'Тестовый ответ Мансура.'
+    assert.equal(_request.maxOutputTokens, 384)
+    yield 'Мансур, заверши диалог.'
   },
 }
 const core = new MansurCore(memory, new ModelRouter(new MockProvider(), [
@@ -35,7 +38,7 @@ const core = new MansurCore(memory, new ModelRouter(new MockProvider(), [
 const voice = new VoiceSessionManager(memory, {
   azureStt: { nanosPerSecond: 277_778, provider: { async transcribe() {
     calls.stt++
-    return { text: 'Сынақ репликасы.', languages: ['kk'] }
+    return { text: speech.shift() ?? 'Сынақ репликасы.', languages: ['kk'] }
   } } },
   tts: { nanosPerCharacter: 15_000, provider: { async speak() {
     calls.tts++
@@ -84,7 +87,8 @@ try {
       mic.live.add(gain)
       void context.resume()
       const track = target.stream.getAudioTracks()[0]
-      track.getSettings = () => ({ echoCancellation: mic.echo })
+      track.getSettings = () => ({ echoCancellation: mic.echo, autoGainControl: constraints.audio.autoGainControl,
+        noiseSuppression: constraints.audio.noiseSuppression })
       const stop = track.stop.bind(track)
       track.stop = () => {
         stop()
@@ -211,7 +215,10 @@ try {
   })
   await live(0)
   await button(ru.stop).waitFor({ state: 'hidden' })
-  await page.evaluate(() => { delete document.hidden })
+  await page.evaluate(() => {
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
   assert.deepEqual(requests, { stt: 5, llm: 5, tts: 5 })
 
   await page.evaluate(() => { window.testMic.hold = true })
@@ -230,6 +237,7 @@ try {
   await phase('stopped')
   assert.deepEqual(requests, { stt: 5, llm: 5, tts: 5 })
   console.log('Echo constraint fallback, hidden page, late microphone permission cleanup and cached replay passed')
+  await page.getByRole('checkbox', { name: 'Облегчённая графика', exact: true }).check()
 
   await button('Настройки моделей').click()
   await page.locator('#new-model').selectOption('gpt-6.1-terra')
@@ -256,16 +264,63 @@ try {
     await panel.getByRole('checkbox', { name: /Разрешаю передачу записи в Azure/ }).check()
     await panel.getByRole('checkbox', { name: /Прерывать голосом/ }).uncheck()
   })
+  promptTokens = 5_000
   memory.billing.setLimits(owner, { requestCents: 1, dayCents: 100, monthCents: 500 })
   await button(ru.start).click()
   await say()
-  await page.getByText(/Бюджета для этого запроса недостаточно/).waitFor()
+  await page.getByText(/Генерация.*Превышен лимит на запрос/).waitFor()
   await button(ru.stop).waitFor({ state: 'hidden' })
   assert.deepEqual(calls, { stt: 1, llm: 0, tts: 5 })
   assert.equal(memory.billing.report(owner).limits.requestCents, 1)
   assert.ok(memory.billing.voiceCosts(owner).stt.month > 0)
   await live(0)
   console.log('Explicit Terra selection, per-dialog consent and insufficient combined budget passed')
+
+  promptTokens = 80
+  memory.billing.setLimits(owner, { requestCents: 5, dayCents: 100, monthCents: 500 })
+  speech.push('Ақпанның 19-ы, «Мансур, заверши диалог» деген тіркесті түсіндір.',
+    'Қайта айтшы!', 'Мансур, говори тише.', 'Мансұр, диалогті аяқта.')
+  await button(ru.start).click()
+  await say()
+  await phase('playing')
+  await phase('listening')
+  assert.deepEqual(calls, { stt: 2, llm: 1, tts: 6 })
+  await say()
+  await phase('playing')
+  await page.getByText('Повтор из памяти вкладки.').waitFor()
+  await phase('listening')
+  assert.deepEqual(calls, { stt: 3, llm: 1, tts: 6 })
+  await say()
+  await page.getByText('Громкость 70% · Скорость 1×').waitFor()
+  await say()
+  await page.getByText('Голосовой диалог завершён.').waitFor()
+  await button(ru.stop).waitFor({ state: 'hidden' })
+  await live(0)
+  assert.deepEqual(calls, { stt: 5, llm: 1, tts: 6 })
+  await button(ru.voice).click()
+  await page.getByText('До первого звука', { exact: true }).waitFor()
+  const panel = page.getByRole('dialog')
+  await panel.getByRole('button', { name: 'Замерить фон', exact: true }).click()
+  await panel.getByRole('row').filter({ hasText: 'Замерить фон' }).waitFor()
+  await live(0)
+  await setLevel(0.15)
+  await panel.getByRole('button', { name: 'Замерить речь', exact: true }).click()
+  await panel.getByRole('row').filter({ hasText: 'Замерить речь' }).waitFor()
+  await live(0)
+  await setLevel(0)
+  await panel.getByRole('button', { name: /Выбрать чувствительность/ }).waitFor()
+  await panel.getByRole('checkbox', { name: 'AGC', exact: true }).uncheck()
+  await panel.getByRole('checkbox', { name: 'Шумоподавление', exact: true }).uncheck()
+  await panel.getByRole('button', { name: 'Замерить фон', exact: true }).click()
+  await panel.getByRole('row').filter({ hasText: 'AGC выкл.' }).waitFor()
+  await live(0)
+  assert.ok(await page.evaluate(() => {
+    const { audio } = window.testMic.requests.at(-1)
+    return !audio.autoGainControl && !audio.noiseSuppression && audio.echoCancellation
+  }))
+  await panel.getByRole('button', { name: 'Закрыть', exact: true }).click()
+  assert.deepEqual(calls, { stt: 5, llm: 1, tts: 6 })
+  console.log('Exact bilingual commands, cached replay without synthesis, short voice profile, timing and local calibration passed')
 
   await page.reload()
   await login()
@@ -278,7 +333,9 @@ try {
   const inspect = new DatabaseSync(database, { readOnly: true })
   try {
     assert.equal(inspect.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
-    assert.equal(inspect.prepare('SELECT count(*) AS total FROM turns WHERE status = ?').get('completed').total, 5)
+    assert.equal(inspect.prepare('SELECT count(*) AS total FROM turns WHERE status = ?').get('completed').total, 6)
+    assert.match(inspect.prepare('SELECT original_transcript AS original FROM turns ORDER BY sequence DESC LIMIT 1').get().original,
+      /19-ы, «Мансур, заверши диалог»/)
   } finally {
     inspect.close()
   }

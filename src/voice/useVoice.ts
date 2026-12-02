@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ErrorCode, Locale } from '../../shared/protocol'
+import type { BudgetLimit, ErrorCode, Locale } from '../../shared/protocol'
 import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings } from '../../shared/voice'
 import { ApiError, type conversationApi } from '../api'
 import { useStore, type VoicePhase } from '../store'
 import { CaptureError, openMicMonitor, openRecorder, soundMeter } from './capture'
+import type { VoiceCommand } from './commands'
 import { InterruptionGate, SpeechGate } from './handsFree'
 
 type VoiceClient = ReturnType<typeof conversationApi>['voice']
@@ -20,7 +21,8 @@ type Playback = {
   interrupt?: () => void
   timeout?: number
 }
-type AudioCache = { key: string; blob: Blob }
+type AudioCache = { key: string; blob: Blob; target?: Target }
+type Latency = { sttMs?: number; llmMs?: number; firstTextMs?: number; ttsMs?: number; firstAudioMs?: number }
 
 const level = (value: number) => useStore.getState().setAudioLevel(value)
 
@@ -28,6 +30,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   newReply: Target | null, accept: (result: Transcribed) => void) {
   const [report, setReport] = useState<VoiceReport | null>(null)
   const [phase, setPhase] = useState<VoicePhase>('idle')
+  const [budget, setBudget] = useState<BudgetLimit>()
+  const [latency, setLatency] = useState<Latency>({})
   const [error, setError] = useState<VoiceError | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [headphoneInterrupt, setHeadphoneInterrupt] = useState(false)
@@ -37,6 +41,9 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const timer = useRef<number | undefined>(undefined)
   const audio = useRef<Playback | null>(null)
   const cache = useRef<AudioCache | null>(null)
+  const pendingStt = useRef<number | undefined>(undefined)
+  const latencyOrigin = useRef<number | null>(null)
+  const levels = useRef<{ volume: number; speed: number } | null>(null)
   const reportRevision = useRef({ value: 0 })
   const autoSeen = useRef<string | null>(null)
   const acceptLatest = useRef(accept)
@@ -106,12 +113,14 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
 
   function fail(reason: unknown, fallback: VoiceError = 'connection_lost') {
     setError(reason instanceof ApiError || reason instanceof CaptureError ? reason.code : fallback)
+    setBudget(reason instanceof ApiError ? reason.budget : undefined)
     setPhase('error')
   }
 
   async function save(next: VoiceSettings) {
     if (!client) return false
     setError(null)
+    setBudget(undefined)
     try {
       const result = await client.save(next)
       reportRevision.current.value++
@@ -136,7 +145,9 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
 
   function reset() {
     dispose()
+    latencyOrigin.current = null
     setError(null)
+    setBudget(undefined)
     setMonitorFailed(false)
     setPhase('idle')
   }
@@ -154,12 +165,13 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   async function start(automatic = false, afterPlayback = false): Promise<Transcribed | null> {
     if (!client || !conversation || !settings.enabled || !sttReady || current.current || audio.current) return null
     setError(null)
+    setBudget(undefined)
     setPhase('requesting')
     const controller = new AbortController()
     current.current = controller
     try {
       let gate: SpeechGate | null = null
-      const capture = await openRecorder(settings.device, controller.signal, (value) => {
+      const capture = await openRecorder(settings.device, settings, controller.signal, (value) => {
         if (controller.signal.aborted) return
         level(value)
         if (!gate) return
@@ -184,7 +196,18 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         recorder.current = null
         if (gate && !gate.heardSpeech) { setPhase('idle'); return null }
         setPhase('recognizing')
-        const result = await client.transcribe(conversation, crypto.randomUUID(), wav, controller.signal)
+        const sentAt = performance.now()
+        latencyOrigin.current = automatic ? sentAt : null
+        pendingStt.current = undefined
+        let result: Transcribed
+        try {
+          result = await client.transcribe(conversation, crypto.randomUUID(), wav, controller.signal)
+        } finally {
+          if (!controller.signal.aborted) {
+            pendingStt.current = performance.now() - sentAt
+            if (!automatic) setLatency({ sttMs: pendingStt.current })
+          }
+        }
         if (controller.signal.aborted) return null
         if (!automatic) acceptLatest.current(result)
         setPhase('idle')
@@ -209,15 +232,18 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     audio.current?.interrupt?.()
   }
 
-  const speak = useCallback(async (target?: Target, automatic = false, waitForEnd = false): Promise<boolean> => {
+  const speak = useCallback(async (target?: Target, automatic = false, waitForEnd = false, cachedOnly = false): Promise<boolean> => {
     if (!client || !settings.enabled || !ttsReady || current.current) return false
+    const key = [target?.conversation, target?.turn, settings.tts, settings.voice, settings.language, target ? '' : locale].join('|')
+    const cached = cache.current?.key === key ? cache.current.blob : null
+    if (cachedOnly && !cached) return false
     disposePlayback()
     const controller = new AbortController()
     current.current = controller
     setError(null)
+    setBudget(undefined)
     setPhase('preparing')
     setMonitorFailed(false)
-    const key = [target?.conversation, target?.turn, settings.tts, settings.voice, settings.language, target ? '' : locale].join('|')
     let context: AudioContext | undefined
     try {
       if (globalThis.AudioContext) {
@@ -228,14 +254,24 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
           context = undefined
         }
       }
-      const blob = cache.current?.key === key ? cache.current.blob
-        : await client.speak(crypto.randomUUID(), locale, controller.signal, target && { ...target, automatic })
+      const sentAt = performance.now()
+      let blob = cached
+      if (!blob) {
+        try {
+          blob = await client.speak(crypto.randomUUID(), locale, controller.signal, target && { ...target, automatic })
+        } finally {
+          if (!controller.signal.aborted) {
+            const ttsMs = performance.now() - sentAt
+            setLatency((previous) => ({ ...previous, ttsMs }))
+          }
+        }
+      }
       if (controller.signal.aborted) return false
-      cache.current = { key, blob }
+      cache.current = { key, blob, target }
       const url = URL.createObjectURL(blob)
       const element = new Audio(url)
-      element.volume = settings.volume
-      element.playbackRate = settings.speed
+      element.volume = levels.current?.volume ?? settings.volume
+      element.playbackRate = levels.current?.speed ?? settings.speed
       let settle: ((played: boolean) => void) | undefined
       const ended = waitForEnd ? new Promise<boolean>((resolve) => { settle = resolve }) : null
       const interruptPlayback = () => {
@@ -278,11 +314,17 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         window.clearTimeout(audio.current.timeout)
         audio.current.timeout = window.setTimeout(failPlayback, 15 * 60_000)
         setPhase('playing')
+        const origin = latencyOrigin.current
+        latencyOrigin.current = null
+        if (origin !== null && !cached) {
+          const firstAudioMs = performance.now() - origin
+          setLatency((previous) => ({ ...previous, firstAudioMs }))
+        }
         if (waitForEnd && headphoneInterrupt) {
           const monitor = new AbortController()
           audio.current.monitor = monitor
           const gate = new InterruptionGate(settings.sensitivity)
-          void openMicMonitor(settings.device, monitor.signal, value => {
+          void openMicMonitor(settings.device, settings, monitor.signal, value => {
             if (!monitor.signal.aborted && gate.sample(value, playbackLevel)) interruptPlayback()
           }).catch(() => {
             if (!monitor.signal.aborted) setMonitorFailed(true)
@@ -294,6 +336,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
       if (current.current === controller) disposePlayback()
       if (!controller.signal.aborted) {
         setError(reason instanceof ApiError ? reason.code : 'playback_blocked')
+        setBudget(reason instanceof ApiError ? reason.budget : undefined)
         setPhase('error')
       }
       return false
@@ -323,10 +366,39 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     autoSeen.current = newReply.turn
   }, [conversation, newReply, ttsReady, settings, speak])
 
+  function replay() {
+    const target = cache.current?.target
+    return target?.conversation === conversation && target ? speak(target, false, true, true) : Promise.resolve(false)
+  }
+
+  function adjust(command: Exclude<VoiceCommand, 'stop' | 'replay'>) {
+    const next = { ...(levels.current ?? { volume: settings.volume, speed: settings.speed }) }
+    if (command === 'louder' || command === 'quieter') {
+      next.volume = Math.max(0, Math.min(1, Math.round(next.volume * 100 + (command === 'louder' ? 10 : -10)) / 100))
+    } else {
+      next.speed = Math.max(0.75, Math.min(1.5, Math.round(next.speed * 100 + (command === 'faster' ? 10 : -10)) / 100))
+    }
+    levels.current = next
+    return next
+  }
+
+  function resetControls() {
+    levels.current = null
+    latencyOrigin.current = null
+  }
+
+  function beginModelTiming() {
+    setLatency({ sttMs: pendingStt.current })
+  }
+
+  function modelTiming(llmMs: number, firstTextMs: number | null) {
+    setLatency((previous) => ({ ...previous, llmMs, firstTextMs: firstTextMs ?? undefined }))
+  }
+
   const canRecord = Boolean(client && conversation && settings.enabled &&
     sttReady)
   const canSpeak = Boolean(client && settings.enabled &&
     ttsReady)
-  return { report: client ? report : null, phase, error, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
-    headphoneInterrupt, setHeadphoneInterrupt, monitorFailed }
+  return { report: client ? report : null, phase, error, budget, latency, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
+    headphoneInterrupt, setHeadphoneInterrupt, monitorFailed, replay, adjust, resetControls, beginModelTiming, modelTiming }
 }

@@ -87,6 +87,7 @@ test('loopback voice API only records on demand, returns an editable draft, and 
   await status(call(`/conversations/${thread}/turns`, 'POST', { ...turn, turnId: randomUUID() }), 409)
   const detail = await (await call(`/conversations/${thread}`)).json() as ConversationDetail
   assert.equal(detail.turns[0].input, text)
+  assert.equal(detail.turns[0].originalTranscript, decoded.text)
   const synthesis = { operation: randomUUID(), conversation: thread, turn: turnId, locale: 'ru', automatic: true }
   const audio = await status(call('/voice/speak', 'POST', synthesis), 200)
   assert.equal(audio.headers.get('content-type'), 'audio/wav')
@@ -289,7 +290,7 @@ test('migration upgrades the v0.2 schema without loss of text, settings or confi
 
   const old = new DatabaseSync(filename)
   old.exec(`DROP INDEX charge_group; ALTER TABLE model_charges DROP COLUMN group_id;
-    ALTER TABLE model_charges DROP COLUMN stage; ALTER TABLE turns DROP COLUMN voice_group;
+    ALTER TABLE model_charges DROP COLUMN stage; ALTER TABLE turns DROP COLUMN voice_group; ALTER TABLE turns DROP COLUMN original_transcript;
     DROP TABLE voice_settings; DROP TABLE voice_operations; PRAGMA user_version = 4;`)
   old.close()
   const migrated = new Memory(filename)

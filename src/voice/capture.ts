@@ -1,4 +1,4 @@
-import { MAX_RECORD_BYTES, MAX_RECORD_SECONDS, pcmWave, SAMPLE_RATE } from '../../shared/voice'
+import { MAX_RECORD_BYTES, MAX_RECORD_SECONDS, pcmWave, SAMPLE_RATE, type VoiceSettings } from '../../shared/voice'
 
 export class CaptureError extends Error {
   readonly code: 'microphone_denied' | 'microphone_missing' | 'audio_unavailable'
@@ -8,15 +8,20 @@ export class CaptureError extends Error {
   }
 }
 
-export function soundMeter(context: AudioContext, source: AudioNode, level: (value: number) => void) {
+export function soundMeter(context: AudioContext, source: AudioNode, level: (value: number, peak: number) => void, fftSize = 256) {
   const analyser = context.createAnalyser()
-  analyser.fftSize = 256
+  analyser.fftSize = fftSize
   source.connect(analyser)
   const samples = new Float32Array(analyser.fftSize)
   const timer = window.setInterval(() => {
     analyser.getFloatTimeDomainData(samples)
-    const rms = Math.sqrt(samples.reduce((total, value) => total + value * value, 0) / samples.length)
-    level(Math.min(1, rms * 4))
+    let squareSum = 0
+    let peak = 0
+    for (const sample of samples) {
+      squareSum += sample * sample
+      peak = Math.max(peak, Math.abs(sample))
+    }
+    level(Math.min(1, Math.sqrt(squareSum / samples.length) * 4), peak)
   }, 75)
   let stopped = false
   return () => {
@@ -25,11 +30,13 @@ export function soundMeter(context: AudioContext, source: AudioNode, level: (val
     window.clearInterval(timer)
     source.disconnect(analyser)
     analyser.disconnect()
-    level(0)
+    level(0, 0)
   }
 }
 
-async function microphoneStream(device: string, signal: AbortSignal) {
+type Processing = Pick<VoiceSettings, 'autoGain' | 'noiseSuppression'>
+
+async function microphoneStream(device: string, settings: Processing, signal: AbortSignal) {
   signal.throwIfAborted()
   let cancel!: () => void
   try {
@@ -38,7 +45,7 @@ async function microphoneStream(device: string, signal: AbortSignal) {
       signal.addEventListener('abort', cancel, { once: true })
       void navigator.mediaDevices.getUserMedia({ audio: {
         ...(device ? { deviceId: { exact: device } } : {}),
-        channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+        channelCount: 1, echoCancellation: true, noiseSuppression: settings.noiseSuppression, autoGainControl: settings.autoGain,
       }, video: false }).then((stream) => {
         if (signal.aborted) stream.getTracks().forEach((track) => track.stop())
         else resolve(stream)
@@ -54,12 +61,12 @@ async function microphoneStream(device: string, signal: AbortSignal) {
   }
 }
 
-export async function openRecorder(device: string, signal: AbortSignal, level: (value: number) => void) {
+export async function openRecorder(device: string, settings: Processing, signal: AbortSignal, level: (value: number) => void) {
   if (!navigator.mediaDevices?.getUserMedia || !globalThis.MediaRecorder || !globalThis.AudioContext) {
     throw new CaptureError('audio_unavailable')
   }
   signal.throwIfAborted()
-  const stream = await microphoneStream(device, signal)
+  const stream = await microphoneStream(device, settings, signal)
   const release = () => stream.getTracks().forEach((track) => track.stop())
   let context: AudioContext | undefined
   let stopMeter: (() => void) | undefined
@@ -154,10 +161,10 @@ export async function openRecorder(device: string, signal: AbortSignal, level: (
 
 // Headphone-only interruption detector: analyze microphone RMS locally.
 // No MediaRecorder, blobs, transcription or network calls during playback.
-export async function openMicMonitor(device: string, signal: AbortSignal, onLevel: (value: number) => void) {
+export async function openMicMonitor(device: string, settings: Processing, signal: AbortSignal, onLevel: (value: number) => void) {
   if (!navigator.mediaDevices?.getUserMedia || !globalThis.AudioContext) throw new CaptureError('audio_unavailable')
   signal.throwIfAborted()
-  const stream = await microphoneStream(device, signal)
+  const stream = await microphoneStream(device, settings, signal)
   let context: AudioContext | undefined
   let stopMeter: (() => void) | undefined
   let closed = false
@@ -172,7 +179,8 @@ export async function openMicMonitor(device: string, signal: AbortSignal, onLeve
   try {
     signal.throwIfAborted()
     // If this browser or device cannot confirm echo cancellation, keep button interruption.
-    if (stream.getAudioTracks()[0]?.getSettings().echoCancellation !== true) throw new CaptureError('audio_unavailable')
+    const echo = stream.getAudioTracks()[0]?.getSettings().echoCancellation
+    if (echo !== true && echo !== 'all') throw new CaptureError('audio_unavailable')
     signal.addEventListener('abort', close, { once: true })
     context = new AudioContext()
     await context.resume()
@@ -183,5 +191,51 @@ export async function openMicMonitor(device: string, signal: AbortSignal, onLeve
   } catch (error) {
     close()
     throw error
+  }
+}
+
+export async function sampleMicrophone(device: string, settings: Processing, signal: AbortSignal) {
+  if (!navigator.mediaDevices?.getUserMedia || !globalThis.AudioContext) throw new CaptureError('audio_unavailable')
+  const stream = await microphoneStream(device, settings, signal)
+  let context: AudioContext | undefined
+  let stopMeter: (() => void) | undefined
+  const levels: number[] = []
+  let peak = 0
+  const close = () => {
+    stream.getTracks().forEach((track) => track.stop())
+    stopMeter?.()
+    if (context && context.state !== 'closed') void context.close().catch(() => {})
+  }
+  try {
+    signal.throwIfAborted()
+    signal.addEventListener('abort', close, { once: true })
+    context = new AudioContext()
+    void context.resume().catch(() => {})
+    const track = stream.getAudioTracks()[0]
+    stopMeter = soundMeter(context, context.createMediaStreamSource(stream), (rms, maximum) => {
+      levels.push(rms)
+      peak = Math.max(peak, maximum)
+    }, 1024)
+    await new Promise<void>((resolve, reject) => {
+      const stop = () => {
+        window.clearTimeout(timer)
+        reject(signal.reason)
+      }
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', stop)
+        resolve()
+      }, 2_000)
+      signal.addEventListener('abort', stop, { once: true })
+    })
+    if (track.readyState !== 'live' || context.state !== 'running' || levels.length < 10) {
+      throw new CaptureError('audio_unavailable')
+    }
+    const { autoGainControl, noiseSuppression, echoCancellation } = track.getSettings()
+    const sorted = levels.sort((a, b) => a - b)
+    const rms = sorted[Math.floor(sorted.length * 0.8)]
+    return { rms, peak, autoGainControl, noiseSuppression, echoCancellation }
+  } finally {
+    signal.removeEventListener('abort', close)
+    close()
   }
 }

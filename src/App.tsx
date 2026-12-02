@@ -11,6 +11,8 @@ import { SettingsPanel } from './ui/SettingsPanel'
 import { voiceLabels } from './voice/labels'
 import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
 import { useVoice } from './voice/useVoice'
+import { budgetMessage } from './voice/budget'
+import { voiceCommand } from './voice/commands'
 import { runHandsFree } from './voice/handsFree'
 import type { Transcribed } from '../shared/voice'
 
@@ -21,7 +23,11 @@ function TurnPair({ turn, locale, onSpeak }: { turn: Turn; locale: Locale; onSpe
   const t = copy[locale]
   return (
     <div className="mansur-turn">
-      <div className="mansur-message mansur-user"><span>{t.user}</span><p>{turn.input}</p></div>
+      <div className="mansur-message mansur-user"><span>{t.user}</span><p>{turn.input}</p>
+        {turn.originalTranscript && turn.originalTranscript !== turn.input && <details>
+          <summary>{voiceLabels[locale].originalTranscript}</summary><p>{turn.originalTranscript}</p>
+        </details>}
+      </div>
       <div className="mansur-message">
         <span>{t.assistant}</span>
         {turn.output && (turn.status === 'running' ? <p>{turn.output}</p> : (
@@ -46,9 +52,11 @@ export default function App() {
   const [deleting, setDeleting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
-  const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale } | null>(null)
+  const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale; originalTranscript: string } | null>(null)
   const [cloudConsent, setCloudConsent] = useState(false)
   const [handsFree, setHandsFree] = useState(false)
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden)
+  const [commandNotice, setCommandNotice] = useState('')
   const session = useRef<AbortController | null>(null)
   const area = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
@@ -58,7 +66,7 @@ export default function App() {
   const id = chat.detail?.conversation.id
   const voice = useVoice(chat.voice, locale, id, chat.newReply, (result) => {
     setDraft(result.text.slice(0, MAX_MESSAGE))
-    setVoiceDraft({ session: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined })
+    setVoiceDraft({ session: result.session, originalTranscript: result.text, language: result.languages.length === 1 ? result.languages[0] : undefined })
     setCloudConsent(false)
   })
   const v = voiceLabels[locale]
@@ -83,7 +91,7 @@ export default function App() {
   const continuation = cloud && canContinue(latest) ? latest : undefined
   // Per-message cloud approval must remain manual. Never auto-check consent.
   const handsFreeAllowed = Boolean(id && voice.canRecord && voice.canSpeak && voice.report?.settings.autoplay &&
-    !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && !document.hidden &&
+    !chat.busy && !capturing && !soundActive && !draft.trim() && !voiceDraft && !deleting && pageVisible &&
     (!cloud || (canSend && consentMode !== 'per-message')))
 
   function stopHandsFree(controller = session.current) {
@@ -92,6 +100,7 @@ export default function App() {
     session.current = null
     setHandsFree(false)
     voice.stop()
+    voice.resetControls()
     void chat.stop()
   }
 
@@ -100,6 +109,7 @@ export default function App() {
     const controller = new AbortController()
     session.current = controller
     setHandsFree(true)
+    setCommandNotice('')
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) stopHandsFree(controller)
     }, { signal: controller.signal })
@@ -107,13 +117,30 @@ export default function App() {
     try {
       await runHandsFree<Transcribed, { conversation: string; turn: string }>(controller.signal, {
         capture: (afterPlayback) => document.hidden ? Promise.resolve(null) : voice.start(true, afterPlayback),
+        command: async (result) => {
+          const command = voiceCommand(result.text)
+          if (!command) return false
+          if (command === 'stop') {
+            setCommandNotice(v.commandStopped)
+            stopHandsFree(controller)
+          } else if (command === 'replay') {
+            const played = await voice.replay()
+            if (!controller.signal.aborted) setCommandNotice(played ? v.commandReplayed : v.commandNoAudio)
+          } else {
+            const { volume, speed } = voice.adjust(command)
+            setCommandNotice(`${v.volume} ${Math.round(volume * 100)}% · ${v.speed} ${speed}×`)
+          }
+          return true
+        },
         send: async (result) => {
           const text = result.text.trim().slice(0, MAX_MESSAGE)
           if (!text || controller.signal.aborted || document.hidden) return null
           let reply: { conversation: string; turn: string } | null = null
           follow.current = true
+          setCommandNotice('')
+          voice.beginModelTiming()
           const ok = await chat.send(text, false, {
-            voiceSession: result.session, language: result.languages.length === 1 ? result.languages[0] : undefined,
+            voiceSession: result.session, originalTranscript: result.text, handsFree: true, onTiming: voice.modelTiming, language: result.languages.length === 1 ? result.languages[0] : undefined,
             onCompleted: (target) => { reply = target },
           })
           return ok ? reply : null
@@ -128,9 +155,16 @@ export default function App() {
       if (session.current === controller) {
         session.current = null
         setHandsFree(false)
+        voice.resetControls()
       }
     }
   }
+
+  useEffect(() => {
+    const update = () => setPageVisible(!document.hidden)
+    document.addEventListener('visibilitychange', update)
+    return () => document.removeEventListener('visibilitychange', update)
+  }, [])
 
   useEffect(() => {
     document.documentElement.lang = locale
@@ -175,7 +209,7 @@ export default function App() {
     setDraft('')
     setCloudConsent(false)
     void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent,
-      { voiceSession: voiceDraft?.session, language: voiceDraft?.language }).then((ok) => {
+      { voiceSession: voiceDraft?.session, language: voiceDraft?.language, originalTranscript: voiceDraft?.originalTranscript }).then((ok) => {
       if (ok) setVoiceDraft(null)
       else setDraft((current) => current || text)
     })
@@ -192,7 +226,7 @@ export default function App() {
     <>
       <Scene />
       <Hud locale={locale} onLocale={(next) => { stopHandsFree(); setLocale(next) }} provider={provider}
-        onVoiceSettings={voice.report && phase !== 'boot' ? () => { stopHandsFree(); setVoiceOpen(true) } : undefined}
+        onVoiceSettings={voice.report && phase !== 'boot' ? () => { stopHandsFree(); voice.reset(); setVoiceOpen(true) } : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
           stopHandsFree()
           void chat.refreshSettings().then((loaded) => { if (loaded) setSettingsOpen(true) })
@@ -205,7 +239,7 @@ export default function App() {
               <label htmlFor="local-password">{t.password}</label>
               <input id="local-password" type="password" autoComplete="off" autoFocus value={password}
                 maxLength={256} required disabled={chat.busy} onChange={(event) => setPassword(event.target.value)} />
-              {chat.error && <p className="mansur-error" role="alert">{errors[locale][chat.error] ?? errors[locale].server_error}</p>}
+              {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
               <button className="mansur-primary" disabled={chat.busy || !password} type="submit">
                 {chat.busy ? t.authenticating : t.login}
               </button>
@@ -270,7 +304,7 @@ export default function App() {
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
-              {chat.error && <p className="mansur-error" role="alert">{errors[locale][chat.error] ?? errors[locale].server_error}</p>}
+              {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
               <form className="mansur-compose" onSubmit={send}>
                 <label htmlFor="message">{t.message}</label>
                 <textarea id="message" rows={2} value={draft} maxLength={MAX_MESSAGE}
@@ -280,6 +314,7 @@ export default function App() {
                   }} />
                 {voice.report?.settings.enabled && <div className="mansur-voice-controls">
                   <VoiceStatus locale={locale} voice={voice} />
+                  {commandNotice && <output className="mansur-voice-notice">{commandNotice}</output>}
                   <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
                     title={handsFree ? v.handsFreeActive : v.handsFreeHint}
                     onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>

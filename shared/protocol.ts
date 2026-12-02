@@ -15,6 +15,14 @@ export function isReplyProfile(value: unknown): value is ReplyProfile {
   return typeof value === 'string' && Object.hasOwn(replyProfiles, value)
 }
 
+export const VOICE_REPLY_MAX_TOKENS = 384
+export type BudgetLimit = {
+  stage: 'text' | 'stt' | 'tts'
+  scope: 'request' | 'day' | 'month'
+  requiredNanos: number
+  availableNanos: number
+}
+
 export const continuationText = { ru: 'Продолжить ответ', kk: 'Жауапты жалғастыру' } as const
 
 export type TurnStatus = 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted'
@@ -73,6 +81,7 @@ export type Turn = {
   status: TurnStatus
   error: TurnError | null
   continuedFrom: string | null
+  originalTranscript?: string | null
 }
 
 export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output'> | undefined): boolean {

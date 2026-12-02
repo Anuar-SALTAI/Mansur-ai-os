@@ -3,6 +3,8 @@ import type { Locale } from '../../shared/protocol'
 import { defaultVoice, maleVoices, type VoiceSettings } from '../../shared/voice'
 import { errors } from '../i18n'
 import { useStore } from '../store'
+import { budgetMessage } from './budget'
+import { MicCalibration } from './MicCalibration'
 import { voiceLabels } from './labels'
 import type { useVoice, VoiceError } from './useVoice'
 
@@ -32,7 +34,7 @@ export function VoiceStatus({ locale, voice }: { locale: Locale; voice: Voice })
       {t[voice.phase]}
     </output>
     {voice.monitorFailed && <p className="mansur-error" role="status">{t.monitorFailed}</p>}
-    {voice.error && <p className="mansur-error" role="alert">{voiceError(locale, voice.error)}</p>}
+    {voice.error && <p className="mansur-error" role="alert">{voice.error === 'budget_limit' ? budgetMessage(locale, voice.budget) : voiceError(locale, voice.error)}</p>}
   </>
 }
 
@@ -40,6 +42,7 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(() => ({ ...defaultVoice, ...voice.report?.settings }))
   const [saving, setSaving] = useState(false)
+  const [calibrating, setCalibrating] = useState(false)
   const [headphones, setHeadphones] = useState(voice.headphoneInterrupt)
   const t = voiceLabels[locale]
   const currency = new Intl.NumberFormat(locale === 'kk' ? 'kk-KZ' : 'ru-RU', { maximumFractionDigits: 9 })
@@ -62,7 +65,7 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
     }}>
       <label><input type="checkbox" checked={draft.enabled} onChange={(event) => set('enabled', event.target.checked)} />{t.enabled}</label>
       <label>{t.mic}
-        <select value={draft.device} onChange={(event) => set('device', event.target.value)}>
+        <select value={draft.device} disabled={calibrating} onChange={(event) => set('device', event.target.value)}>
           <option value="">{t.system}</option>
           {draft.device && !voice.devices.some(({ deviceId }) => deviceId === draft.device) && <option value={draft.device}>{t.mic}</option>}
           {voice.devices.filter(({ deviceId }) => deviceId).map((item, index) =>
@@ -110,6 +113,12 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
           <option value="low">{t.sensitivityLow}</option>
         </select>
       </label>
+      <label><input type="checkbox" checked={draft.autoGain} disabled={calibrating}
+        onChange={(event) => set('autoGain', event.target.checked)} />AGC</label>
+      <label><input type="checkbox" checked={draft.noiseSuppression} disabled={calibrating}
+        onChange={(event) => set('noiseSuppression', event.target.checked)} />{t.noiseReduction}</label>
+      <MicCalibration locale={locale} settings={draft} apply={(mode) => set('sensitivity', mode)} onBusy={setCalibrating}
+        disabled={calibrating || !['idle', 'stopped', 'error'].includes(voice.phase)} />
       <label><input type="checkbox" checked={headphones} onChange={(event) => setHeadphones(event.target.checked)} />{t.headphoneInterrupt}</label>
       <p>{t.interruptHint}</p>
       <p>{t.handsFreeHint}</p>
@@ -125,27 +134,44 @@ export function VoicePanel({ locale, voice, close }: { locale: Locale; voice: Vo
         onChange={(event) => set('elevenAudioConsent', event.target.checked)} />{t.elevenAudioConsent}</label>
       <label><input type="checkbox" checked={draft.elevenSynthesisConsent}
         onChange={(event) => set('elevenSynthesisConsent', event.target.checked)} />{t.elevenSynthesisConsent}</label>
-      <button className="mansur-primary" type="submit" disabled={saving}>{t.save}</button>
+      <button className="mansur-primary" type="submit" disabled={saving || calibrating}>{t.save}</button>
     </form>
     <section className="mansur-voice-form">
       <p>{t.test}</p>
       <div className="mansur-voice-controls">
-        <button className="bl-btn" type="button" disabled={!voice.canSpeak || voice.phase === 'preparing' || voice.phase === 'playing'}
+        <button className="bl-btn" type="button" disabled={calibrating || !voice.canSpeak || voice.phase === 'preparing' || voice.phase === 'playing'}
           onClick={() => void voice.speak()}>{t.preview}</button>
         {(voice.phase === 'preparing' || voice.phase === 'playing') &&
           <button className="bl-btn" type="button" onClick={voice.stop}>{t.stop}</button>}
         <VoiceStatus locale={locale} voice={voice} />
       </div>
-      {voice.report && <table>
-        <caption>{t.costs}</caption>
-        <thead><tr><th>{t.stage}</th><th>{t.day}</th><th>{t.month}</th><th>{t.reserved}</th></tr></thead>
-        <tbody>{(['stt', 'text', 'tts'] as const).map((stage) => {
-          const cost = voice.report!.costs[stage]
-          return <tr key={stage}><th scope="row">{t[stage]}</th>
-            <td>{currency.format(cost.day / 1e9)}</td><td>{currency.format(cost.month / 1e9)}</td><td>{currency.format(cost.reserved / 1e9)}</td>
-          </tr>
-        })}</tbody>
-      </table>}
+      {voice.report && <>
+        <table>
+          <caption>{t.costs} · {t.periodCost}</caption>
+          <thead><tr><th>{t.stage}</th><th>{t.confirmedCost}</th><th>{t.estimatedCost}</th><th>{t.reserved}</th></tr></thead>
+          <tbody>{(['stt', 'text', 'tts'] as const).map((stage) => {
+            const cost = voice.report!.costs[stage]
+            const amount = (nanos: number) => currency.format(nanos / 1e9)
+            return <tr key={stage}><th scope="row">{t[stage]}</th>
+              <td>{amount(cost.confirmedDay)} / {amount(cost.confirmedMonth)}</td>
+              <td>{amount(cost.estimatedDay)} / {amount(cost.estimatedMonth)}</td>
+              <td>{amount(cost.reserved)}</td>
+            </tr>
+          })}</tbody>
+        </table>
+        <p>{t.costHint}</p>
+      </>}
+      {Object.keys(voice.latency).length > 0 && <section className="mansur-voice-latency">
+        <h3>{t.timings}</h3>
+        <dl>
+          {([
+            [t.stt, voice.latency.sttMs], [t.firstText, voice.latency.firstTextMs], [t.modelTime, voice.latency.llmMs],
+            [t.tts, voice.latency.ttsMs], [t.firstSound, voice.latency.firstAudioMs],
+          ] as const).filter(([, time]) => time !== undefined).map(([name, time]) =>
+            <div key={name}><dt>{name}</dt><dd>{Math.round(time ?? 0)} {t.ms}</dd></div>)}
+        </dl>
+        <p>{t.timingHint}</p>
+      </section>}
     </section>
   </dialog>
 }

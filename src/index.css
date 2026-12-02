@@ -2138,3 +2138,11 @@ kbd {
 .mansur-compose textarea { min-height: 40px; }
 .mansur-compose .mansur-voice-controls { gap: 4px 6px; }
 .mansur-compose .mansur-error { flex-basis: 100%; padding: 3px 0; overflow-wrap: anywhere; }
+
+.mansur-voice-notice { flex-basis: 100%; }
+.mansur-mic-calibration { min-width: 0; border: 1px solid #386070; padding: 8px; display: grid; gap: 8px; }
+.mansur-mic-calibration th { font-weight: normal; }
+.mansur-voice-latency h3 { margin: 0; font-size: 14px; }
+.mansur-voice-latency dl { margin: 6px 0; }
+.mansur-voice-latency dl div { display: flex; justify-content: space-between; gap: 8px; }
+.mansur-voice-latency dd { margin: 0; white-space: nowrap; }

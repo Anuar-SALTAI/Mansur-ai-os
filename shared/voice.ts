@@ -21,6 +21,8 @@ export type VoiceSettings = {
   voice: 'auto' | MaleVoice
   autoplay: boolean
   sensitivity: SpeechSensitivity
+  autoGain: boolean
+  noiseSuppression: boolean
   speed: number
   volume: number
   audioConsent: boolean
@@ -31,13 +33,17 @@ export type VoiceSettings = {
 }
 export const defaultVoice: VoiceSettings = {
   enabled: false, device: '', language: 'auto', stt: 'mock', tts: 'mock', voice: 'auto',
-  autoplay: false, sensitivity: 'normal', speed: 1, volume: 0.8, audioConsent: false, synthesisConsent: false,
+  autoplay: false, sensitivity: 'normal', autoGain: true, noiseSuppression: true, speed: 1, volume: 0.8, audioConsent: false, synthesisConsent: false,
   azureAudioConsent: false, elevenAudioConsent: false, elevenSynthesisConsent: false,
 }
 export type VoiceReport = {
   settings: VoiceSettings
   available: { openai: boolean; azure: boolean; azureStt: boolean; elevenStt: boolean; elevenTts: boolean }
-  costs: Record<ChargeStage, { day: number; month: number; reserved: number }>
+  costs: Record<ChargeStage, {
+    day: number; month: number; reserved: number
+    confirmedDay: number; confirmedMonth: number
+    estimatedDay: number; estimatedMonth: number
+  }>
 }
 export function sttConsent(s: VoiceSettings) {
   return s.stt === 'mock' || (s.stt === 'openai' ? s.audioConsent : s.stt === 'azure' ? s.azureAudioConsent : s.elevenAudioConsent)

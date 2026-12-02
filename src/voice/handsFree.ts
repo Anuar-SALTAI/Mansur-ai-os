@@ -76,6 +76,7 @@ function waitForPlaybackTail(signal: AbortSignal, ms: number) {
 }
 export async function runHandsFree<T, R>(signal: AbortSignal, ops: {
   capture: (afterPlayback: boolean) => Promise<T | null>
+  command?: (input: T) => Promise<boolean>
   send: (input: T) => Promise<R | null>
   play: (reply: R) => Promise<boolean>
 }, tailMs = PLAYBACK_TAIL_MS) {
@@ -84,6 +85,8 @@ export async function runHandsFree<T, R>(signal: AbortSignal, ops: {
     if (signal.aborted) return
     const input = await ops.capture(turn > 0)
     if (signal.aborted || input === null) return
+    if (ops.command && await ops.command(input)) continue
+    if (signal.aborted) return
     const reply = await ops.send(input)
     if (signal.aborted || reply === null) return
     const played = await ops.play(reply)

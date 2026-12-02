@@ -1,12 +1,14 @@
-import { API, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
+import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
 import type { Transcribed, VoiceReport, VoiceSettings } from '../shared/voice'
 
 export class ApiError extends Error {
   readonly code: ErrorCode
-  constructor(code: ErrorCode) {
+  readonly budget?: BudgetLimit
+  constructor(code: ErrorCode, budget?: BudgetLimit) {
     super(code)
     this.code = code
+    this.budget = budget
   }
 }
 
@@ -25,8 +27,8 @@ async function request(path: string, token?: string, init?: RequestInit) {
     throw new ApiError('connection_lost')
   }
   if (!response.ok) {
-    const failure = await response.json().catch(() => null) as { error?: ErrorCode } | null
-    throw new ApiError(failure?.error ?? 'server_error')
+    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit } | null
+    throw new ApiError(failure?.error ?? 'server_error', failure?.budget)
   }
   return response
 }
@@ -81,9 +83,9 @@ export function conversationApi(token: string) {
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string, handsFree?: boolean) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession, handsFree }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

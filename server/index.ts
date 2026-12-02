@@ -104,7 +104,6 @@ async function main() {
     const directory = resolve(process.env.MANSUR_DATA_DIR || join(root, '.mansur-data'))
     memory = new Memory(join(directory, 'mansur.sqlite'))
     memory.recoverInterrupted()
-    core = new MansurCore(memory, router)
     const eleven = elevenKey ? new ElevenLabsVoice(elevenKey, 'wbGUrCE6cHpRbU9idaMy') : undefined
     voice = new VoiceSessionManager(memory, {
       stt: openAIKey && enableTranscription === '1' ? new OpenAITranscription(openAIKey) : undefined,
@@ -113,6 +112,7 @@ async function main() {
       elevenStt: eleven && enableElevenStt === '1' && elevenSttRate ? { provider: eleven, nanosPerSecond: elevenSttRate } : undefined,
       elevenTts: eleven && enableElevenTts === '1' && elevenTtsRate ? { provider: eleven, nanosPerCharacter: elevenTtsRate } : undefined,
     })
+    core = new MansurCore(memory, router, undefined, () => voice.availability())
     console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()

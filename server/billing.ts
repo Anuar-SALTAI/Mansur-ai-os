@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { MAX_BUDGET_CENTS, type Limits, type PendingCharge, type Spending, type Usage, type UsageReport } from '../shared/protocol.ts'
+import { MAX_BUDGET_CENTS, type BudgetLimit, type Limits, type PendingCharge, type Spending, type Usage, type UsageReport } from '../shared/protocol.ts'
 import type { ChargeStage, VoiceReport } from '../shared/voice.ts'
 import { CoreError } from './errors.ts'
 import { NANOS_PER_CENT } from './tariffs.ts'
@@ -94,7 +94,7 @@ export class Billing {
     return { costNanos, usage }
   }
 
-  check(owner: string, amount: number, now: number, group?: string) {
+  check(owner: string, amount: number, now: number, group?: string, stage: ChargeStage = 'text') {
     const limits = this.#limits(owner)
     const { day, month } = utcBounds(now)
     const pending = this.#pendingNanos(owner)
@@ -102,17 +102,20 @@ export class Billing {
         CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos ELSE cost_nanos END
       ), 0) AS amount FROM model_charges WHERE owner_id = ? AND coalesce(group_id, turn_id) = ?`)
       .get(owner, group)?.amount as number : 0
-    if (groupTotal + amount > limits.requestCents * NANOS_PER_CENT ||
-        pending + amount + this.#spending(owner, day).costNanos > limits.dayCents * NANOS_PER_CENT ||
-        pending + amount + this.#spending(owner, month).costNanos > limits.monthCents * NANOS_PER_CENT) {
-      throw new CoreError('budget_limit')
+    const requireAvailable = (scope: BudgetLimit['scope'], available: number) => {
+      if (amount > available) throw new CoreError('budget_limit', {
+        stage, scope, requiredNanos: amount, availableNanos: Math.max(0, available),
+      })
     }
+    requireAvailable('request', limits.requestCents * NANOS_PER_CENT - groupTotal)
+    requireAvailable('day', limits.dayCents * NANOS_PER_CENT - pending - this.#spending(owner, day).costNanos)
+    requireAvailable('month', limits.monthCents * NANOS_PER_CENT - pending - this.#spending(owner, month).costNanos)
   }
 
   reserve(owner: string, conversationId: string, turnId: string, reservation: Reservation) {
     if (!this.#db.isTransaction) throw new Error('reserve_requires_transaction')
     const { model, tariffVersion, maxNanos, openedAt, stage = 'text', group } = reservation
-    this.check(owner, maxNanos, openedAt, group)
+    this.check(owner, maxNanos, openedAt, group, stage)
     const id = randomUUID()
     this.#db.prepare(`INSERT INTO model_charges
       (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state, stage, group_id)
@@ -161,13 +164,20 @@ export class Billing {
     const groups = this.#db.prepare(`SELECT stage,
       coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS day,
       coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS month,
+      coalesce(sum(CASE WHEN state = 'reconciled' AND opened_at >= ? THEN cost_nanos END), 0) AS confirmedDay,
+      coalesce(sum(CASE WHEN state = 'reconciled' AND opened_at >= ? THEN cost_nanos END), 0) AS confirmedMonth,
       coalesce(sum(CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos END), 0) AS reserved
-      FROM model_charges WHERE owner_id = ? GROUP BY stage`).all(day, month, owner)
-    const zero = { day: 0, month: 0, reserved: 0 }
+      FROM model_charges WHERE owner_id = ? GROUP BY stage`).all(day, month, day, month, owner)
+    const zero = { day: 0, month: 0, reserved: 0, confirmedDay: 0, confirmedMonth: 0, estimatedDay: 0, estimatedMonth: 0 }
     const costs: VoiceReport['costs'] = { text: zero, stt: zero, tts: zero }
     for (const row of groups) {
       const stage = row.stage as ChargeStage
-      costs[stage] = { day: Number(row.day), month: Number(row.month), reserved: Number(row.reserved) }
+      const day = Number(row.day)
+      const month = Number(row.month)
+      const confirmedDay = Number(row.confirmedDay)
+      const confirmedMonth = Number(row.confirmedMonth)
+      costs[stage] = { day, month, reserved: Number(row.reserved), confirmedDay, confirmedMonth,
+        estimatedDay: day - confirmedDay, estimatedMonth: month - confirmedMonth }
     }
     return costs
   }

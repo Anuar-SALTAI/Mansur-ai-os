@@ -16,6 +16,18 @@ import { ModelRouter, type CloudRoute } from '../server/providers/router.ts'
 import type { ModelProvider } from '../server/providers/model.ts'
 
 const passphrase = 'synthetic local passphrase'
+async function budgetRefusal(result: Response | undefined) {
+  assert.ok(result)
+  assert.equal(result.status, 409)
+  const failure = await result.json() as {
+    error: string; budget: { stage: string; scope: string; requiredNanos: number; availableNanos: number }
+  }
+  assert.equal(failure.error, 'budget_limit')
+  assert.equal(failure.budget.stage, 'text')
+  assert.ok(['request', 'day', 'month'].includes(failure.budget.scope))
+  assert.ok(failure.budget.requiredNanos > failure.budget.availableNanos && failure.budget.availableNanos >= 0)
+}
+
 const message = 'Проверка истории'
 const fake = { async *stream() { yield 'Часть 1. '; yield 'Часть 2.' } } satisfies ModelProvider
 
@@ -446,7 +458,7 @@ test('concurrent connections cannot exceed the budget; the committed reservation
     ])
     assert.deepEqual(replies.map((reply) => reply.status).sort(), [200, 409])
     assert.equal(generations, 1)
-    assert.deepEqual(await replies.find((reply) => reply.status === 409)?.json(), { error: 'budget_limit' })
+    await budgetRefusal(replies.find((reply) => reply.status === 409))
     const report = await (await b.call('/settings', { token: tb })).json() as Settings
     assert.equal(report.billing.pendingNanos, 7_048_000)
     assert.equal(report.billing.remainingNanos, 2_952_000)
@@ -470,7 +482,7 @@ test('insufficient per-request, day or month budget blocks paid generation', asy
   for (const key of ['requestCents', 'dayCents', 'monthCents']) {
     const limits = { requestCents: 9, dayCents: 9, monthCents: 9, [key]: 8 }
     assert.equal((await call('/settings', { method: 'PUT', token, body: limits })).status, 200)
-    assert.deepEqual(await (await send(token, thread.id, randomUUID(), 'Тест', true)).json(), { error: 'budget_limit' })
+    await budgetRefusal(await send(token, thread.id, randomUUID(), 'Тест', true))
   }
 })
 
@@ -624,7 +636,7 @@ test('standing consent is explicit, revocable, and preserves local isolation and
   assert.deepEqual(calls, [['Только облачный ввод'], ['Только облачный ввод']])
   const blockedLimits = { requestCents: 0, dayCents: 100, monthCents: 500 }
   assert.equal((await client.call('/settings', { method: 'PUT', token, body: blockedLimits })).status, 200)
-  assert.deepEqual(await (await client.send(token, first.id, randomUUID())).json(), { error: 'budget_limit' })
+  await budgetRefusal(await client.send(token, first.id, randomUUID()))
   assert.equal(calls.length, 2)
   assert.equal((await consentMode(client, token, 'per-message')).status, 200)
   assert.equal((await client.send(token, newCloud.id, randomUUID())).status, 403)
@@ -779,7 +791,7 @@ test('long partial output retains its cause and tail, with a separately metered 
   assert.equal((await resume(true, randomUUID())).status, 409)
   assert.equal(requests.length, 2)
   assert.equal((await saveProfile('deep')).status, 200)
-  assert.deepEqual(await (await resume(true)).json(), { error: 'budget_limit' })
+  await budgetRefusal(await resume(true))
   assert.equal(requests.length, 2)
   const limits = await client.call('/settings', { method: 'PUT', token, body: { requestCents: 9, dayCents: 100, monthCents: 500 } })
   assert.equal(limits.status, 200)

@@ -48,6 +48,7 @@ const migrations = [
     auto_for TEXT, used_by TEXT, created_at INTEGER NOT NULL,
     PRIMARY KEY (owner_id, id), UNIQUE (owner_id, conversation_id, auto_for)
   );`,
+  'ALTER TABLE turns ADD COLUMN original_transcript TEXT;',
 ]
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed'
 type ConversationRow = Omit<Conversation, 'cloudTextAllowed'> & { cloudTextAllowed: number }
@@ -55,12 +56,14 @@ type ConversationRow = Omit<Conversation, 'cloudTextAllowed'> & { cloudTextAllow
 function savedConversation(row: ConversationRow): Conversation {
   return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom'
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript'
 const historyPage = 50
+const voiceDraftTtl = 30 * 60_000
 
 export class Memory {
   readonly #db: DatabaseSync
   readonly billing: Billing
+  readonly #voiceDrafts = new Map<string, { conversation: string; transcript: string; expires: number }>()
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path)
@@ -103,6 +106,7 @@ export class Memory {
   }
 
   close() {
+    this.#voiceDrafts.clear()
     this.#db.close()
   }
 
@@ -140,13 +144,19 @@ export class Memory {
   }
 
   delete(owner: string, id: string): boolean {
-    return this.#transaction(() => {
+    const deleted = this.#transaction(() => {
       if (!this.find(owner, id)) return false
       if (this.#db.prepare("SELECT 1 FROM turns WHERE conversation_id = ? AND status = 'running'").get(id)) {
         throw new CoreError('busy')
       }
       return this.#db.prepare('DELETE FROM conversations WHERE owner_id = ? AND id = ?').run(owner, id).changes === 1
     })
+    if (deleted) {
+      for (const [key, draft] of this.#voiceDrafts) {
+        if (draft.conversation === id) this.#voiceDrafts.delete(key)
+      }
+    }
+    return deleted
   }
 
   voiceSettings(owner: string): VoiceSettings {
@@ -162,8 +172,10 @@ export class Memory {
   requireVoiceSession(owner: string, conversation: string, session: string) {
     const row = this.#db.prepare(`SELECT 1 FROM voice_operations WHERE owner_id = ? AND conversation_id = ?
       AND id = ? AND stage = 'stt' AND state = 'ready' AND used_by IS NULL AND created_at >= ?`)
-      .get(owner, conversation, session, Date.now() - 30 * 60 * 1000)
+      .get(owner, conversation, session, Date.now() - voiceDraftTtl)
     if (!row) throw new CoreError('voice_session')
+    const draft = this.#voiceDrafts.get(owner + ':' + session)
+    return draft && draft.conversation === conversation && draft.expires >= Date.now() ? draft.transcript : undefined
   }
 
   voiceReply(owner: string, conversation: string, turn: string) {
@@ -194,12 +206,24 @@ export class Memory {
     })
   }
 
-  finishVoiceOperation(owner: string, conversation: string, id: string, state: 'ready' | 'done' | 'failed', settlement?: Settlement) {
-    this.#transaction(() => {
+  finishVoiceOperation(owner: string, conversation: string, id: string, state: 'ready' | 'done' | 'failed', settlement?: Settlement, transcript?: string) {
+    const finished = this.#transaction(() => {
       const result = this.#db.prepare(`UPDATE voice_operations SET state = ? WHERE owner_id = ?
         AND conversation_id = ? AND id = ? AND state = 'running'`).run(state, owner, conversation, id)
       if (settlement && result.changes === 1) this.billing.finish(conversation, id, settlement)
+      return result.changes === 1
     })
+    if (finished && state === 'ready' && transcript !== undefined) {
+      const now = Date.now()
+      for (const [key, draft] of this.#voiceDrafts) {
+        if (draft.expires < now) this.#voiceDrafts.delete(key)
+      }
+      if (this.#voiceDrafts.size >= 32) {
+        const oldest = this.#voiceDrafts.keys().next()
+        if (!oldest.done) this.#voiceDrafts.delete(oldest.value)
+      }
+      this.#voiceDrafts.set(owner + ':' + id, { conversation, transcript, expires: now + voiceDraftTtl })
+    }
   }
 
   replyProfile(owner: string): ReplyProfile {
@@ -272,13 +296,13 @@ export class Memory {
     { reservation, confirmed = false, continuedFrom, voiceSession }: {
       reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string
     } = {}) {
-    return this.#transaction(() => {
+    const charged = this.#transaction(() => {
       if (this.getTurn(conversationId, turnId)) throw new CoreError('conflict')
       // The policy may have changed while the provider counted tokens.
       if (reservation) this.requireCloudConsent(owner, conversationId, confirmed)
       if (continuedFrom) this.requireContinuation(conversationId, continuedFrom)
+      const original = voiceSession ? this.requireVoiceSession(owner, conversationId, voiceSession) : undefined
       if (voiceSession) {
-        this.requireVoiceSession(owner, conversationId, voiceSession)
         this.#db.prepare('UPDATE voice_operations SET used_by = ? WHERE owner_id = ? AND id = ?').run(turnId, owner, voiceSession)
       }
       const chargeId = reservation && this.billing.reserve(owner, conversationId, turnId, {
@@ -288,11 +312,13 @@ export class Memory {
         title = coalesce(title, ?), updated_at = ? WHERE id = ? AND owner_id = ?`)
         .run(Array.from(input.replace(/\s+/g, ' ')).slice(0, 72).join(''), Date.now(), conversationId, owner)
       if (touched.changes !== 1) throw new Error('conversation_scope')
-      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group)
-        VALUES (?, ?, ?, 'running', ?, ?, ?, ?)`)
-        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null)
+      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group, original_transcript)
+        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`)
+        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null, original ?? null)
       return chargeId
     })
+    if (voiceSession) this.#voiceDrafts.delete(owner + ':' + voiceSession)
+    return charged
   }
 
   finish(conversationId: string, turnId: string, output: string, status: Exclude<TurnStatus, 'running'>, error: TurnError | null,

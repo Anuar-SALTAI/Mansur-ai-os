@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
+import { MOCK_MODEL, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
 import { useStore } from './store'
 import { BOOT_DURATION } from './ui/Boot'
@@ -20,6 +20,7 @@ export function useChat(locale: Locale) {
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
   const [detail, setDetail] = useState<ConversationDetail | null>(null)
+  const [budget, setBudget] = useState<BudgetLimit>()
   const [error, setError] = useState<ErrorCode | null>(null)
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState<Turn | null>(null)
@@ -32,12 +33,14 @@ export function useChat(locale: Locale) {
     lock.current = true
     setBusy(true)
     setError(null)
+    setBudget(undefined)
     try {
       await work()
       return true
     } catch (failure) {
       const code = codeOf(failure)
       setError(code)
+      setBudget(failure instanceof ApiError ? failure.budget : undefined)
       if (code === 'unauthorized' || !client.current) {
         client.current = null
         setVoice(undefined)
@@ -121,8 +124,9 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale, onCompleted,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; onCompleted?: (target: { conversation: string; turn: string }) => void } = {}) => run(async () => {
+    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, onTiming, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean;
+    onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
     const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
@@ -131,20 +135,23 @@ export function useChat(locale: Locale) {
     const turnId = crypto.randomUUID()
     const current = { conversationId: id, turnId, abort: new AbortController(), started: false }
     pending.current = current
-    let turn: Turn = { id: turnId, conversationId: id, input: text, output: '', status: 'running', error: null, continuedFrom: continuedFrom ?? null }
+    let turn: Turn = { id: turnId, conversationId: id, input: text, output: '', status: 'running', error: null, continuedFrom: continuedFrom ?? null, originalTranscript }
     setActive(turn)
     setPhase('thinking')
+    const startedAt = performance.now()
+    let firstTextMs: number | null = null
     try {
       await api.stream(id, turnId, text, language, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
         if (event.type === 'started') current.started = true
         if (event.type === 'delta') {
+          firstTextMs ??= performance.now() - startedAt
           setPhase('speaking')
           turn = { ...turn, output: turn.output + event.delta }
         }
         if (event.type === 'finished') turn = { ...turn, status: event.status, error: event.error }
         setActive(turn)
-      }, continuedFrom, voiceSession)
+      }, continuedFrom, voiceSession, handsFree)
       const finalTurn = turn
       if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }
@@ -160,6 +167,7 @@ export function useChat(locale: Locale) {
       }
       if (!current.abort.signal.aborted) throw failure
     } finally {
+      onTiming?.(performance.now() - startedAt, firstTextMs)
       pending.current = null
       setStopping(false)
       setActive(null)
@@ -221,6 +229,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, newReply, history, detail, active, error, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
 }
