@@ -75,3 +75,18 @@ export function pcmWave(samples: Int16Array) {
   for (let index = 0; index < samples.length; index++) view.setInt16(WAV_HEADER_BYTES + index * 2, samples[index], true)
   return wav
 }
+
+// Only bounded browser timings may accompany an authorized voice turn.
+export const voiceTimingKeys = ['sttMs', 'llmMs', 'firstTextMs', 'ttsMs', 'firstAudioMs'] as const
+export type VoiceTiming = Partial<Record<typeof voiceTimingKeys[number], number>>
+
+export function readVoiceTiming(value: unknown): VoiceTiming {
+  const timing: VoiceTiming = {}
+  if (!value || typeof value !== 'object') return timing
+  for (const key of voiceTimingKeys) {
+    if (!Object.hasOwn(value, key)) continue
+    const ms = (value as Record<string, unknown>)[key]
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 && ms <= 300_000) timing[key] = Math.round(ms)
+  }
+  return timing
+}

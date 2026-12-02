@@ -2,6 +2,8 @@ import type { SpeechSensitivity } from '../../shared/voice.ts'
 
 // Local amplitude-based speech gate, not a neural speech classifier.
 // Meter values are scaled RMS (0..1); no audio or network access here.
+export const END_SILENCE_MS = 1600
+
 export const speechThresholds = { high: 0.025, normal: 0.06, low: 0.10 } as const
 
 // A sustained local sound can interrupt playback only in explicitly enabled
@@ -46,7 +48,8 @@ export class SpeechGate {
       this.#armed = this.#quietFrames >= 3
       return 'continue'
     }
-    if (level >= this.#threshold) {
+    const threshold = this.#speech ? this.#threshold * 0.65 : this.#threshold
+    if (level >= threshold) {
       this.#consecutive++
       if (this.#speech || this.#consecutive >= 3) {
         this.#speech = true
@@ -55,7 +58,7 @@ export class SpeechGate {
     } else {
       this.#consecutive = 0
     }
-    if (this.#speech && now - this.#lastSpeech >= 1_200) return 'finish'
+    if (this.#speech && now - this.#lastSpeech >= END_SILENCE_MS) return 'finish'
     return 'continue'
   }
 }
@@ -76,20 +79,26 @@ function waitForPlaybackTail(signal: AbortSignal, ms: number) {
 }
 export async function runHandsFree<T, R>(signal: AbortSignal, ops: {
   capture: (afterPlayback: boolean) => Promise<T | null>
-  command?: (input: T) => Promise<boolean>
+  command?: (input: T) => Promise<boolean | 'played'>
   send: (input: T) => Promise<R | null>
   play: (reply: R) => Promise<boolean>
 }, tailMs = PLAYBACK_TAIL_MS) {
+  let afterPlayback = false
   for (let turn = 0; turn < MAX_HANDS_FREE_TURNS && !signal.aborted; turn++) {
-    if (turn > 0) await waitForPlaybackTail(signal, tailMs)
+    if (afterPlayback) await waitForPlaybackTail(signal, tailMs)
     if (signal.aborted) return
-    const input = await ops.capture(turn > 0)
+    const input = await ops.capture(afterPlayback)
     if (signal.aborted || input === null) return
-    if (ops.command && await ops.command(input)) continue
+    const command = await ops.command?.(input)
+    if (command) {
+      afterPlayback = command === 'played'
+      continue
+    }
     if (signal.aborted) return
     const reply = await ops.send(input)
     if (signal.aborted || reply === null) return
     const played = await ops.play(reply)
     if (signal.aborted || !played) return
+    afterPlayback = true
   }
 }

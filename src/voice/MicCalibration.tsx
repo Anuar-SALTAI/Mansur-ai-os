@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Locale } from '../../shared/protocol'
 import type { SpeechSensitivity, VoiceSettings } from '../../shared/voice'
+import type { AudioQuality } from './audioQuality'
 import { suggestSensitivity } from './calibration'
 import { sampleMicrophone } from './capture'
 import { voiceLabels } from './labels'
@@ -9,9 +10,10 @@ type Sample = Awaited<ReturnType<typeof sampleMicrophone>>
 type Kind = 'noise' | 'speech'
 type Reading = { key: string; kind: Kind; sample: Sample; label: string }
 
-export function MicCalibration({ locale, settings, disabled, apply, onBusy }: {
+export function MicCalibration({ locale, settings, quality, disabled, apply, onBusy }: {
   locale: Locale
   settings: VoiceSettings
+  quality?: AudioQuality
   disabled: boolean
   apply: (mode: SpeechSensitivity) => void
   onBusy: (busy: boolean) => void
@@ -82,6 +84,17 @@ export function MicCalibration({ locale, settings, disabled, apply, onBusy }: {
           <td>{formatFlag(sample.autoGainControl)} / {formatFlag(sample.noiseSuppression)} / {formatFlag(sample.echoCancellation)}</td>
         </tr>)}</tbody>
     </table>}
+    {quality && <div>
+      <p>{t.audioQuality} · {quality.durationMs} {t.ms} · {t.captureEnd[quality.end]}
+        {quality.capped && ` · ${t.limitedAudio}`}</p>
+      <p>{t.edges} · {quality.leadingMs ?? '—'} / {quality.trailingMs ?? '—'} {t.ms}
+        {' · '}{t.peak} {Math.round(quality.peak * 100)}% · {t.clippedShare} {(quality.clipping * 100).toFixed(2)}%</p>
+      <p>AGC {formatFlag(quality.track.autoGainControl)} · {t.noiseReduction} {formatFlag(quality.track.noiseSuppression)}
+        {' · '}AEC {formatFlag(quality.track.echoCancellation)}
+        {quality.track.sampleRate && ` · ${quality.track.sampleRate} Hz`}
+        {quality.track.channelCount && ` · ${t.channels} ${quality.track.channelCount}`}</p>
+      <p>{t.qualityHint}</p>
+    </div>}
     {noise && speech && (suggested
       ? <button className="bl-btn" type="button" disabled={active !== null} onClick={() => apply(suggested)}>
         {t.useSensitivity} {t.sensitivityNames[suggested]}

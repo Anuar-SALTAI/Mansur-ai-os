@@ -22,7 +22,7 @@ function voiceError(locale: Locale, error: VoiceError) {
   }
 }
 
-export function VoiceStatus({ locale, voice }: { locale: Locale; voice: Voice }) {
+export function VoiceStatus({ locale, voice, micLocked, paused }: { locale: Locale; voice: Voice; micLocked?: boolean; paused?: boolean }) {
   const rms = useStore((state) => state.audioLevel)
   const t = voiceLabels[locale]
   return <>
@@ -31,14 +31,18 @@ export function VoiceStatus({ locale, voice }: { locale: Locale; voice: Voice })
         {[0.55, 0.85, 1, 0.7, 0.5].map((gain) =>
           <i key={gain} style={{ transform: `scaleY(${0.16 + rms * gain * 0.84})` }} />)}
       </span>
-      {t[voice.phase]}
+      {(micLocked || voice.monitoring) ? (micLocked ? t.micOffStatus : t.micListening) : t[voice.phase]}
+      {paused && !micLocked && ` · ${t.pausedStatus}`}
     </output>
     {voice.monitorFailed && <p className="mansur-error" role="status">{t.monitorFailed}</p>}
     {voice.error && <p className="mansur-error" role="alert">{voice.error === 'budget_limit' ? budgetMessage(locale, voice.budget) : voiceError(locale, voice.error)}</p>}
   </>
 }
 
-export function VoicePanel({ locale, voice, micLocked, close }: { locale: Locale; voice: Voice; micLocked: boolean; close: () => void }) {
+export function VoicePanel({ locale, voice, micLocked, handsFree, paused, onToggleMic, onTogglePause, onBeforeSave, close }: {
+  locale: Locale; voice: Voice; micLocked: boolean; handsFree: boolean; paused: boolean
+  onToggleMic: () => void; onTogglePause: () => void; onBeforeSave: () => void; close: () => void
+}) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(() => ({ ...defaultVoice, ...voice.report?.settings }))
   const [saving, setSaving] = useState(false)
@@ -55,8 +59,14 @@ export function VoicePanel({ locale, voice, micLocked, close }: { locale: Locale
       <h2 id="voice-settings" className="bl-title">{t.title}</h2>
       <button className="bl-btn" type="button" onClick={close}>{t.close}</button>
     </header>
+    <div className="mansur-voice-controls">
+      <button className="bl-btn" type="button" disabled={calibrating} onClick={onToggleMic}>{micLocked ? t.allowMic : t.disableMic}</button>
+      {handsFree && <button className="bl-btn" type="button" onClick={onTogglePause}>{paused ? t.resumeDialogue : t.pauseDialogue}</button>}
+    </div>
+    {paused && <p>{t.pausedExplain}</p>}
     <form className="mansur-voice-form" onSubmit={async (event) => {
       event.preventDefault()
+      onBeforeSave()
       setSaving(true)
       if (await voice.save(draft)) {
         voice.setHeadphoneInterrupt(headphones)
@@ -117,8 +127,8 @@ export function VoicePanel({ locale, voice, micLocked, close }: { locale: Locale
         onChange={(event) => set('autoGain', event.target.checked)} />AGC</label>
       <label><input type="checkbox" checked={draft.noiseSuppression} disabled={calibrating}
         onChange={(event) => set('noiseSuppression', event.target.checked)} />{t.noiseReduction}</label>
-      <MicCalibration locale={locale} settings={draft} apply={(mode) => set('sensitivity', mode)} onBusy={setCalibrating}
-        disabled={micLocked || calibrating || !['idle', 'stopped', 'error'].includes(voice.phase)} />
+      <MicCalibration locale={locale} settings={draft} quality={voice.quality} apply={(mode) => set('sensitivity', mode)} onBusy={setCalibrating}
+        disabled={handsFree || micLocked || calibrating || !['idle', 'stopped', 'error'].includes(voice.phase)} />
       <label><input type="checkbox" checked={headphones} onChange={(event) => setHeadphones(event.target.checked)} />{t.headphoneInterrupt}</label>
       <p>{t.interruptHint}</p>
       <p>{t.handsFreeHint}</p>
@@ -140,11 +150,11 @@ export function VoicePanel({ locale, voice, micLocked, close }: { locale: Locale
     <section className="mansur-voice-form">
       <p>{t.test}</p>
       <div className="mansur-voice-controls">
-        <button className="bl-btn" type="button" disabled={calibrating || !voice.canSpeak || voice.phase === 'preparing' || voice.phase === 'playing'}
+        <button className="bl-btn" type="button" disabled={handsFree || calibrating || !voice.canSpeak || voice.phase === 'preparing' || voice.phase === 'playing'}
           onClick={() => void voice.speak()}>{t.preview}</button>
-        {(voice.phase === 'preparing' || voice.phase === 'playing') &&
+        {!handsFree && (voice.phase === 'preparing' || voice.phase === 'playing') &&
           <button className="bl-btn" type="button" onClick={voice.stop}>{t.stop}</button>}
-        <VoiceStatus locale={locale} voice={voice} />
+        <VoiceStatus locale={locale} voice={voice} micLocked={micLocked} paused={paused} />
       </div>
       {voice.report && <>
         <table>

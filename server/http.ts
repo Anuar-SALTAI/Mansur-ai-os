@@ -4,7 +4,7 @@ import { createReadStream, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
-import { MAX_RECORD_BYTES } from '../shared/voice.ts'
+import { MAX_RECORD_BYTES, readVoiceTiming } from '../shared/voice.ts'
 import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess } from './access.ts'
 import type { MansurCore } from './core.ts'
@@ -281,8 +281,11 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree } = await body(req)
+      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming } = await body(req)
       if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
+        throw new CoreError('invalid_request')
+      }
+      if (voiceTiming !== undefined && (!voiceSession || !voiceTiming || typeof voiceTiming !== 'object' || Array.isArray(voiceTiming))) {
         throw new CoreError('invalid_request')
       }
       if (handsFree !== undefined && (typeof handsFree !== 'boolean' || (handsFree && !voiceSession))) {
@@ -307,7 +310,7 @@ export function integrationApi(options: {
       if (res.destroyed) disconnect.abort()
       try {
         await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
-          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true },
+          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true, voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming) },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {

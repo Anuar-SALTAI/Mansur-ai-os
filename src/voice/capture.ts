@@ -1,3 +1,4 @@
+import { measureAudio, type AudioQuality, type CaptureEnd } from './audioQuality'
 import { MAX_RECORD_BYTES, MAX_RECORD_SECONDS, pcmWave, SAMPLE_RATE, type VoiceSettings } from '../../shared/voice'
 
 export class CaptureError extends Error {
@@ -74,7 +75,7 @@ export async function openRecorder(device: string, settings: Processing, signal:
     signal.throwIfAborted()
     context = new AudioContext()
     void context.resume().catch(() => {})
-    stopMeter = soundMeter(context, context.createMediaStreamSource(stream), level)
+    stopMeter = soundMeter(context, context.createMediaStreamSource(stream), level, 1024)
     const audioContext = context
     const recorder = new MediaRecorder(stream, { audioBitsPerSecond: 48_000 })
     let chunks: Blob[] = []
@@ -86,13 +87,24 @@ export async function openRecorder(device: string, settings: Processing, signal:
       resolve = onResolve
       reject = onReject
     })
-    const stop = () => {
-      if (recorder.state !== 'inactive') recorder.stop()
-      release()
+    let end: CaptureEnd = 'manual'
+    let flushTimeout: number | undefined
+    const stop = (reason: CaptureEnd = 'manual') => {
+      if (recorder.state === 'inactive') return
+      end = reason
+      recorder.stop()
+      stopMeter?.()
+      flushTimeout = window.setTimeout(() => {
+        release()
+        reject(new CaptureError('audio_unavailable'))
+      }, 1000)
     }
     const cancel = () => {
       chunks = []
-      stop()
+      if (recorder.state !== 'inactive') recorder.stop()
+      release()
+      stopMeter?.()
+      resolve(null)
     }
     recorder.ondataavailable = (event) => {
       if (signal.aborted || clipped) return
@@ -100,7 +112,7 @@ export async function openRecorder(device: string, settings: Processing, signal:
       if (bytes > MAX_RECORD_BYTES) {
         clipped = true
         chunks = []
-        stop()
+        cancel()
         return
       }
       if (event.data.size) chunks.push(event.data)
@@ -119,11 +131,13 @@ export async function openRecorder(device: string, settings: Processing, signal:
     recorder.onerror = () => {
       chunks = []
       reject(new CaptureError('audio_unavailable'))
-      stop()
+      cancel()
     }
     recorder.start(250)
     signal.addEventListener('abort', cancel, { once: true })
     const tracks = stream.getAudioTracks()
+    const { sampleRate, channelCount, autoGainControl, noiseSuppression, echoCancellation } = tracks[0]?.getSettings() ?? {}
+    const track = { sampleRate, channelCount, autoGainControl, noiseSuppression, echoCancellation }
     tracks.forEach((track) => track.addEventListener('ended', deviceLost, { once: true }))
     const result = ended.then(async (blob) => {
       if (!blob || signal.aborted) return null
@@ -141,8 +155,12 @@ export async function openRecorder(device: string, settings: Processing, signal:
         for (let sample = first; sample < end; sample++) sum += source[sample] ?? 0
         output[index] = Math.max(-32768, Math.min(32767, Math.round(sum * 32768 / (end - first))))
       }
-      return pcmWave(output)
+      const quality: AudioQuality = { ...measureAudio(output), track, end, capped: source.length / ratio > length + 1 }
+      const wav = pcmWave(output)
+      output.fill(0)
+      return { wav, quality }
     }).finally(() => {
+      window.clearTimeout(flushTimeout)
       release()
       signal.removeEventListener('abort', cancel)
       tracks.forEach((track) => track.removeEventListener('ended', deviceLost))

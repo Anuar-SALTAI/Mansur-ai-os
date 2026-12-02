@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { BudgetLimit, ErrorCode, Locale } from '../../shared/protocol'
-import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings } from '../../shared/voice'
+import { defaultVoice, sttConsent, ttsConsent, MAX_RECORD_SECONDS, type Transcribed, type VoiceReport, type VoiceSettings, type VoiceTiming } from '../../shared/voice'
 import { ApiError, type conversationApi } from '../api'
 import { useStore, type VoicePhase } from '../store'
+import type { AudioQuality } from './audioQuality'
 import { CaptureError, openMicMonitor, openRecorder, soundMeter } from './capture'
 import type { VoiceCommand } from './commands'
 import { InterruptionGate, SpeechGate } from './handsFree'
@@ -22,7 +23,6 @@ type Playback = {
   timeout?: number
 }
 type AudioCache = { key: string; blob: Blob; target?: Target }
-type Latency = { sttMs?: number; llmMs?: number; firstTextMs?: number; ttsMs?: number; firstAudioMs?: number }
 
 const level = (value: number) => useStore.getState().setAudioLevel(value)
 
@@ -31,7 +31,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const [report, setReport] = useState<VoiceReport | null>(null)
   const [phase, setPhase] = useState<VoicePhase>('idle')
   const [budget, setBudget] = useState<BudgetLimit>()
-  const [latency, setLatency] = useState<Latency>({})
+  const [quality, setQuality] = useState<AudioQuality>()
+  const [latency, setLatency] = useState<VoiceTiming>({})
   const [error, setError] = useState<VoiceError | null>(null)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [headphoneInterrupt, setHeadphoneInterrupt] = useState(false)
@@ -44,6 +45,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   const audio = useRef<Playback | null>(null)
   const cache = useRef<AudioCache | null>(null)
   const pendingStt = useRef<number | undefined>(undefined)
+  const timing = useRef<VoiceTiming>({})
+  const previousTiming = useRef<VoiceTiming | undefined>(undefined)
   const latencyOrigin = useRef<number | null>(null)
   const levels = useRef<{ volume: number; speed: number } | null>(null)
   const reportRevision = useRef({ value: 0 })
@@ -85,6 +88,11 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     level(0)
   }, [disposePlayback])
 
+  const updateTiming = useCallback((next: VoiceTiming) => {
+    timing.current = { ...timing.current, ...next }
+    setLatency(timing.current)
+  }, [])
+
   const refresh = useCallback(async () => {
     if (!client) return
     const revision = ++reportRevision.current.value
@@ -106,6 +114,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     return () => {
       dispose()
       cache.current = null
+      previousTiming.current = undefined
     }
   }, [conversation, dispose])
 
@@ -127,6 +136,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
     try {
       const result = await client.save(next)
       reportRevision.current.value++
+      previousTiming.current = undefined
       setReport(result)
       if (!next.enabled || next.stt !== settings.stt || next.tts !== settings.tts || next.voice !== settings.voice ||
           next.device !== settings.device || next.language !== settings.language ||
@@ -181,21 +191,23 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         const wasArmed = gate.armed
         const action = gate.sample(value, performance.now())
         if (!wasArmed && gate.armed) setPhase('listening')
-        if (action === 'finish' || action === 'idle') recorder.current?.stop()
+        if (action !== 'continue') recorder.current?.stop(action === 'finish' ? 'silence' : 'idle')
       })
       if (controller.signal.aborted) return null
       recorder.current = capture
       if (automatic) gate = new SpeechGate(performance.now(), settings.sensitivity, afterPlayback)
       setPhase(gate && !gate.armed ? 'settling' : 'listening')
       void refreshDevices()
-      timer.current = window.setTimeout(capture.stop, MAX_RECORD_SECONDS * 1000)
-      const wav = await capture.result
-      if (!wav) {
+      timer.current = window.setTimeout(() => capture.stop('limit'), MAX_RECORD_SECONDS * 1000)
+      const captured = await capture.result
+      if (!captured) {
         if (!controller.signal.aborted) throw new ApiError('voice_audio')
         return null
       }
+      const { wav, quality: reading } = captured
       try {
         if (controller.signal.aborted) return null
+        setQuality(reading)
         recorder.current = null
         if (gate && !gate.heardSpeech) { setPhase('idle'); return null }
         setPhase('recognizing')
@@ -276,7 +288,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         } finally {
           if (!controller.signal.aborted) {
             const ttsMs = performance.now() - sentAt
-            setLatency((previous) => ({ ...previous, ttsMs }))
+            updateTiming({ ttsMs })
           }
         }
       }
@@ -333,7 +345,8 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         latencyOrigin.current = null
         if (origin !== null && !cached) {
           const firstAudioMs = performance.now() - origin
-          setLatency((previous) => ({ ...previous, firstAudioMs }))
+          updateTiming({ firstAudioMs })
+          previousTiming.current = timing.current
         }
         if (waitForEnd && headphoneInterrupt) {
           const monitor = new AbortController()
@@ -365,7 +378,7 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
         void refresh().catch(() => {})
       }
     }
-  }, [client, disposePlayback, locale, settings, ttsReady, headphoneInterrupt, refresh])
+  }, [client, disposePlayback, locale, settings, ttsReady, headphoneInterrupt, refresh, updateTiming])
 
   useEffect(() => {
     if (!newReply || autoSeen.current === newReply.turn) return
@@ -406,17 +419,18 @@ export function useVoice(client: VoiceClient | undefined, locale: Locale, conver
   }
 
   function beginModelTiming() {
-    setLatency({ sttMs: pendingStt.current })
+    timing.current = { sttMs: pendingStt.current }
+    setLatency(timing.current)
   }
 
   function modelTiming(llmMs: number, firstTextMs: number | null) {
-    setLatency((previous) => ({ ...previous, llmMs, firstTextMs: firstTextMs ?? undefined }))
+    updateTiming({ llmMs, firstTextMs: firstTextMs ?? undefined })
   }
 
   const canRecord = Boolean(client && conversation && settings.enabled &&
     sttReady)
   const canSpeak = Boolean(client && settings.enabled &&
     ttsReady)
-  return { report: client ? report : null, phase, error, budget, latency, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
-    headphoneInterrupt, setHeadphoneInterrupt, monitoring, monitorFailed, replay, adjust, resetControls, beginModelTiming, modelTiming }
+  return { report: client ? report : null, phase, error, budget, latency, quality, devices, refreshDevices, save, start, stopRecording, stop, reset, speak, interrupt, canRecord, canSpeak,
+    headphoneInterrupt, setHeadphoneInterrupt, monitoring, monitorFailed, replay, adjust, resetControls, beginModelTiming, modelTiming, previousTiming: () => previousTiming.current }
 }

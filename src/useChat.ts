@@ -1,3 +1,4 @@
+import type { VoiceTiming } from '../shared/voice'
 import { useRef, useState } from 'react'
 import { MOCK_MODEL, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
@@ -124,8 +125,8 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, onTiming, onCompleted,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean;
+    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, onTiming, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming;
     onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
@@ -151,7 +152,7 @@ export function useChat(locale: Locale) {
         }
         if (event.type === 'finished') turn = { ...turn, status: event.status, error: event.error }
         setActive(turn)
-      }, continuedFrom, voiceSession, handsFree)
+      }, continuedFrom, voiceSession, handsFree, voiceTiming)
       const finalTurn = turn
       if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }

@@ -22,6 +22,7 @@ const memory = new Memory(database)
 const calls = { stt: 0, llm: 0, tts: 0 }
 let promptTokens = 80
 const speech = []
+const observedWave = []
 const fakeText = {
   async countInput() { return promptTokens },
   async *stream(_request, accounting) {
@@ -36,8 +37,17 @@ const core = new MansurCore(memory, new ModelRouter(new MockProvider(), [
   { id: 'gpt-6.1-terra', provider: 'openai', client: fakeText },
 ]))
 const voice = new VoiceSessionManager(memory, {
-  azureStt: { nanosPerSecond: 277_778, provider: { async transcribe() {
+  azureStt: { nanosPerSecond: 277_778, provider: { async transcribe(wav) {
     calls.stt++
+    const samples = new Int16Array(wav.buffer.slice(wav.byteOffset + 44, wav.byteOffset + wav.length))
+    // Count separated signal bursts without depending on an exact Opus frame time.
+    const windows = []
+    for (let start = 0; start + 320 <= samples.length; start += 320) {
+      let peak = 0
+      for (let index = start; index < start + 320; index++) peak = Math.max(peak, Math.abs(samples[index]))
+      windows.push(peak / 32768)
+    }
+    observedWave.push(windows)
     return { text: speech.shift() ?? 'Сынақ репликасы.', languages: ['kk'] }
   } } },
   tts: { nanosPerCharacter: 15_000, provider: { async speak(text) {
@@ -89,7 +99,7 @@ try {
       void context.resume()
       const track = target.stream.getAudioTracks()[0]
       track.getSettings = () => ({ echoCancellation: mic.echo, autoGainControl: constraints.audio.autoGainControl,
-        noiseSuppression: constraints.audio.noiseSuppression })
+        noiseSuppression: constraints.audio.noiseSuppression, sampleRate: context.sampleRate, channelCount: 1 })
       const stop = track.stop.bind(track)
       track.stop = () => {
         stop()
@@ -143,6 +153,7 @@ try {
   await page.goto(origin)
   await login()
   await page.locator('canvas').waitFor()
+  await page.getByRole('checkbox', { name: 'Облегчённая графика', exact: true }).check()
   await button(ru.newChat).click()
   await voiceSettings(async (panel) => {
     await panel.getByRole('checkbox', { name: ru.enabled }).check()
@@ -154,6 +165,9 @@ try {
   assert.equal(await page.evaluate(() => window.testMic.requests.length), 0)
 
   await button(ru.start).click()
+  for (const name of ['Отключить микрофон', 'Приостановить диалог', 'Возобновить диалог']) {
+    assert.equal(await button(name).count(), 0)
+  }
   await say()
   await phase('playing')
   await live(0)
@@ -238,7 +252,6 @@ try {
   await phase('stopped')
   assert.deepEqual(requests, { stt: 5, llm: 5, tts: 5 })
   console.log('Echo constraint fallback, hidden page, late microphone permission cleanup and cached replay passed')
-  await page.getByRole('checkbox', { name: 'Облегчённая графика', exact: true }).check()
 
   await button('Настройки моделей').click()
   await page.locator('#new-model').selectOption('gpt-6.1-terra')
@@ -280,7 +293,7 @@ try {
   promptTokens = 80
   memory.billing.setLimits(owner, { requestCents: 5, dayCents: 100, monthCents: 500 })
   speech.push('Ақпанның 19-ы, «Мансур, заверши диалог» деген тіркесті түсіндір.',
-    'Қайта айтшы!', 'Мансур, говори тише.', 'Мансұр, диалогті аяқта.')
+    'Қайта айтшы!', 'Мансур, говори тише.', 'Көп аяқта. Диалогті аяқта')
   await button(ru.start).click()
   await say()
   await phase('playing')
@@ -293,14 +306,32 @@ try {
   assert.deepEqual(calls, { stt: 3, llm: 1, tts: 6 })
   await say()
   await page.getByText('Громкость 70% · Скорость 1×').waitFor()
-  await say()
+  await phase('listening')
+  await setLevel(0.42)
+  await page.waitForTimeout(480)
+  await setLevel(0)
+  await page.waitForTimeout(1300)
+  assert.equal(calls.stt, 4, 'STT must wait through the pause inside the phrase')
+  await setLevel(0.06)
+  await page.waitForTimeout(450)
+  await setLevel(0)
   await page.getByText('Голосовой диалог завершён.').waitFor()
+  const envelope = observedWave.at(-1)
+  const first = envelope.findIndex((value) => value > 0.10)
+  const firstEnd = envelope.findIndex((value, index) => index > first + 10 && value < 0.015)
+  const second = envelope.findIndex((value, index) => index > firstEnd + 50 && value > 0.02)
+  const last = envelope.findLastIndex((value) => value > 0.02)
+  assert.ok(first >= 0 && first < 30 && firstEnd > first && second > firstEnd + 50 && last > second + 10
+    && envelope.length - last > 55, JSON.stringify({ first, firstEnd, second, last, length: envelope.length }))
+  console.log(`Batch WAV contains both bursts after the 1.30 s pause; leading ${first * 20} ms, trailing ${(envelope.length - last - 1) * 20} ms; end command needs STT only`)
   await button(ru.stop).waitFor({ state: 'hidden' })
   await live(0)
   assert.deepEqual(calls, { stt: 5, llm: 1, tts: 6 })
   await button(ru.voice).click()
   await page.getByText('До первого звука', { exact: true }).waitFor()
   const panel = page.getByRole('dialog')
+  await panel.getByText(/Последняя запись.*пауза/).waitFor()
+  await panel.getByText(/До и после сигнала/).waitFor()
   await panel.getByRole('button', { name: 'Замерить фон', exact: true }).click()
   await panel.getByRole('row').filter({ hasText: 'Замерить фон' }).waitFor()
   await live(0)
@@ -331,7 +362,11 @@ try {
   await say()
   await page.getByText('Сейчас озвучивание не идёт.').waitFor()
   await say()
-  await page.getByText(/Пауза. Микрофон слушает команды/).waitFor()
+  await page.locator('.mansur-compose .mansur-voice-status').filter({ hasText: 'Пауза' }).waitFor()
+  await button(ru.voice).click()
+  await panel.getByText(/Пауза. Микрофон слушает команды/).waitFor()
+  await panel.getByRole('button', { name: 'Возобновить диалог', exact: true }).waitFor()
+  await panel.getByRole('button', { name: 'Закрыть', exact: true }).click()
   const discarded = page.waitForResponse((response) => response.request().method() === 'POST' &&
     response.url().includes('/voice/transcribe?') && response.ok())
   await say()
@@ -341,7 +376,7 @@ try {
   await say()
   await page.getByText('Диалог возобновлён.').waitFor()
   await say()
-  await page.getByText(/Микрофон отключён. Разрешите его кнопкой/).waitFor()
+  await page.locator('.mansur-compose .mansur-voice-status').filter({ hasText: 'Микрофон отключён' }).waitFor()
   await live(0)
   assert.ok(!(await button(ru.start).isEnabled()))
   assert.deepEqual(calls, { stt: 11, llm: 1, tts: 6 })
@@ -351,8 +386,9 @@ try {
   await login()
   assert.ok(!(await button(ru.start).isEnabled()))
   assert.equal(await page.evaluate(() => window.testMic.requests.length), 0)
-  await button('Разрешить микрофон').click()
+  assert.equal(await button('Разрешить микрофон').count(), 0)
   await button(ru.voice).click()
+  await button('Разрешить микрофон').click()
   assert.equal(await page.getByRole('combobox', { name: 'Чувствительность к речи' }).inputValue(), 'high')
   assert.equal(await page.getByRole('checkbox', { name: /Прерывать голосом/ }).isChecked(), false)
   await button('Закрыть').click()

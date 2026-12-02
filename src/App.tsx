@@ -102,6 +102,13 @@ export default function App() {
     setPaused(value)
   }
 
+  function togglePause() {
+    const next = !pausedRef.current
+    pauseDialogue(next)
+    if (next) voice.interrupt()
+    setCommandNotice(next ? '' : v.commandResumed)
+  }
+
   function lockMic(value: boolean) {
     localStorage.setItem('mansur.micLocked', String(value))
     setMicLocked(value)
@@ -111,7 +118,7 @@ export default function App() {
     }
     if (session.current) stopHandsFree()
     else voice.stop()
-    setCommandNotice(v.micLocked)
+    setCommandNotice('')
   }
 
   function stopHandsFree(controller = session.current) {
@@ -147,8 +154,8 @@ export default function App() {
             return true
           }
           if (command === 'stop') {
-            setCommandNotice(v.commandStopped)
             stopHandsFree(controller)
+            setCommandNotice(v.commandStopped)
           } else if (command === 'mic-off') {
             lockMic(true)
           } else if (command === 'pause' || command === 'resume') {
@@ -160,6 +167,7 @@ export default function App() {
           } else if (command === 'replay') {
             const played = await voice.replay()
             if (!controller.signal.aborted) setCommandNotice(played ? v.commandReplayed : v.commandNoAudio)
+            return played ? 'played' : true
           } else {
             const { volume, speed } = voice.adjust(command)
             setCommandNotice(`${v.volume} ${Math.round(volume * 100)}% · ${v.speed} ${speed}×`)
@@ -174,7 +182,7 @@ export default function App() {
           setCommandNotice('')
           voice.beginModelTiming()
           const ok = await chat.send(text, false, {
-            voiceSession: result.session, originalTranscript: result.text, handsFree: true, onTiming: voice.modelTiming, language: result.languages.length === 1 ? result.languages[0] : undefined,
+            voiceSession: result.session, originalTranscript: result.text, handsFree: true, voiceTiming: voice.previousTiming(), onTiming: voice.modelTiming, language: result.languages.length === 1 ? result.languages[0] : undefined,
             onCompleted: (target) => {
               // The server emits completion after the reply and charge are committed.
               // Start TTS while the UI refreshes history and usage.
@@ -267,7 +275,7 @@ export default function App() {
     <>
       <Scene />
       <Hud locale={locale} onLocale={(next) => { stopHandsFree(); setLocale(next) }} provider={provider}
-        onVoiceSettings={voice.report && phase !== 'boot' ? () => { stopHandsFree(); voice.reset(); setVoiceOpen(true) } : undefined}
+        onVoiceSettings={voice.report && phase !== 'boot' ? () => { if (!session.current) voice.reset(); setVoiceOpen(true) } : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
           stopHandsFree()
           void chat.refreshSettings().then((loaded) => { if (loaded) setSettingsOpen(true) })
@@ -353,28 +361,14 @@ export default function App() {
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
-                {voice.report && !voice.report.settings.enabled && <output className="mansur-mic-mode">
-                  {v.modeOff} · {v.micClosed}
-                </output>}
                 {voice.report?.settings.enabled && <div className="mansur-voice-controls">
-                  <VoiceStatus locale={locale} voice={voice} />
-                  <output className="mansur-mic-mode" aria-live="polite">
-                    {handsFree || capturing ? v.modeActive : v.modeOff} · {voice.monitoring || recording || voice.phase === 'settling' ? v.micListening : v.micClosed}
-                  </output>
-                  {(commandNotice || paused) && <output className="mansur-voice-notice">{commandNotice || v.pausedExplain}</output>}
+                  <VoiceStatus locale={locale} voice={voice} micLocked={micLocked} paused={paused} />
+                  {commandNotice && <output className="mansur-voice-notice">{commandNotice}</output>}
                   <button className="bl-btn" type="button" disabled={!handsFree && !handsFreeAllowed}
                     title={handsFree ? v.handsFreeActive : v.handsFreeHint}
                     onClick={() => handsFree ? stopHandsFree() : void startHandsFree()}>{handsFree ? v.handsFreeStop : v.handsFreeStart}</button>
                   {handsFree && soundActive && <button className="bl-btn" type="button"
                     onClick={voice.interrupt}>{v.interrupt}</button>}
-                  {handsFree && <button className="bl-btn" type="button" onClick={() => {
-                    pauseDialogue(!paused)
-                    if (!paused && soundActive) voice.interrupt()
-                    setCommandNotice(paused ? v.commandResumed : '')
-                  }}>{paused ? v.resumeDialogue : v.pauseDialogue}</button>}
-                  <button className="bl-btn" type="button" onClick={() => lockMic(!micLocked)}>
-                    {micLocked ? v.allowMic : v.disableMic}
-                  </button>
                   {!handsFree && !capturing && <button className="bl-btn" type="button" disabled={!voice.canRecord || micLocked || soundActive || deleting || chat.busy}
                     title={v.limit} onClick={() => void voice.start()}><svg viewBox="0 0 24 24" width="16" height="16" focusable="false"
                       aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
@@ -412,7 +406,9 @@ export default function App() {
         )}
       </Hud>
       {phase === 'boot' && <Boot locale={locale} />}
-      {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} close={() => setVoiceOpen(false)} />}
+      {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} handsFree={handsFree} paused={paused}
+        onToggleMic={() => lockMic(!micLocked)} onTogglePause={togglePause} onBeforeSave={() => stopHandsFree()}
+        close={() => setVoiceOpen(false)} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
         onCreate={async (nextModel, consent) => {

@@ -6,6 +6,7 @@ import { Memory } from '../server/memory.ts'
 import { PublicReply, publicReply } from '../server/public-reply.ts'
 import { ModelRouter } from '../server/providers/router.ts'
 import type { MeteredProvider } from '../server/providers/model.ts'
+import { guardVoiceClaim } from '../server/voice-claims.ts'
 import { voiceReservation } from '../server/voice/tariffs.ts'
 import { voiceCommand } from '../src/voice/commands.ts'
 import { listenForWakeWord } from '../src/voice/experimental/wakeWord.ts'
@@ -16,6 +17,14 @@ const signal = new AbortController().signal
 
 test('natural commands depend on the complete utterance and pause context', () => {
   for (const [phrase, expected] of [
+    ['Көп аяқта. Диалогті аяқта', 'stop'],
+    ['көп аяқта диалогті аяқта', 'stop'],
+    ['Көп аяқта', 'clarify'],
+    ['Кешір. Диалогті аяқта! Мансұр, диалогты аякта.', 'stop'],
+    ['Диалогті аяқта, диалогті аяқта', 'stop'],
+    ['Закрой диалог. Необходимо продолжить.', undefined],
+    ['Закрой диалог. Возобнови разговор.', 'clarify'],
+    ['ой, закончи беседу.', 'stop'],
     ['Мансур, закончи этот разговор, пожалуйста.', 'stop'],
     ['Мансур диалогты аякта', 'stop'],
     ['Перестань читать!', 'stop-speech'],
@@ -40,6 +49,8 @@ test('natural commands depend on the complete utterance and pause context', () =
   assert.equal(voiceCommand('жалғастыр', true), 'resume')
   for (const phrase of ['не выключи микрофон', 'микрофонды өшірме', 'закрой диалог?', 'мансұр, «үзіліс жаса»',
     'скажи, как отключить микрофон', 'поясни команду отключи микрофон', 'выключи микрофон и очнись',
+    'Я процитирую. Диалогті аяқта.', 'Диалогті аяқта. Тек әзіл.', 'Көп аяқта. Диалогті аяқтама.',
+    'не заверши диалог. Заверши диалог', 'Обсудим команду. Диалогті аяқта.', '«Көп аяқта. Диалогті аяқта»',
     'если скажу повтори ответ', 'пауза: 10 секунд']) assert.equal(voiceCommand(phrase), undefined, phrase)
 })
 
@@ -144,4 +155,26 @@ test('experimental wake word requires opt-in and locally installed recognition, 
   assert.equal(await listenForWakeWord(OfflineFixture, 'kk-KZ', signal, true), true)
   assert.equal(starts, 1)
   assert.equal(stops, 1)
+})
+
+
+test('false voice-action promises never enter the public voice reply or TTS text', async (t) => {
+  const memory = new Memory(':memory:')
+  t.after(() => memory.close())
+  const core = new MansurCore(memory, new ModelRouter({
+    async *stream() { yield 'Хорошо, я заве'; yield 'ршил голосовой диалог.' },
+  }))
+  const conversationId = core.create(owner).id
+  memory.setVoiceSettings(owner.userId, { ...defaultVoice, enabled: true })
+  const session = randomUUID()
+  memory.beginVoiceOperation(owner.userId, conversationId, session, 'stt', false, null)
+  memory.finishVoiceOperation(owner.userId, conversationId, session, 'ready', undefined, 'Есть ли способ выключить микрофон?')
+  const turnId = randomUUID()
+  const deltas: string[] = []
+  await core.run(owner, { conversationId, turnId, locale: 'ru', text: 'Есть ли способ выключить микрофон?', voiceSession: session, handsFree: true },
+    signal, (event) => { if (event.type === 'delta') deltas.push(event.delta) })
+  assert.match(deltas.join(''), /^Голосовым сеансом управляет приложение/)
+  assert.equal(memory.voiceReply(owner.userId, conversationId, turnId).output, deltas.join(''))
+  assert.equal(guardVoiceClaim('Жақсы, диалог аяқталды.', 'kk').startsWith('Дауыстық сеансты қолданба басқарады.'), true)
+  assert.equal(guardVoiceClaim('Фраза «Я завершил диалог» состоит из трёх слов.', 'ru'), 'Фраза «Я завершил диалог» состоит из трёх слов.')
 })

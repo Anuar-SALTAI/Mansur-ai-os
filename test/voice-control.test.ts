@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { voiceCommand } from '../src/voice/commands.ts'
 import { suggestSensitivity } from '../src/voice/calibration.ts'
 import { runHandsFree } from '../src/voice/handsFree.ts'
+import { measureAudio } from '../src/voice/audioQuality.ts'
 import { pcmWave, defaultVoice, SAMPLE_RATE } from '../shared/voice.ts'
 import { VOICE_REPLY_MAX_TOKENS } from '../shared/protocol.ts'
 import { MansurCore } from '../server/core.ts'
@@ -34,7 +35,7 @@ test('voice command grammar accepts bilingual standalone commands and rejects me
 
 test('command handling never invokes the model or resubmits after stop', async () => {
   const controller = new AbortController()
-  const captures = ['Қайта айтшы', 'Мансур, заверши диалог.']
+  const captures = ['Қайта айтшы', 'Көп аяқта. Диалогті аяқта']
   const handled: string[] = []
   await runHandsFree(controller.signal, {
     capture: async () => captures.shift() ?? null,
@@ -91,7 +92,8 @@ test('voice context preserves literal values, limits generation and sends allow-
   const result = await manager.transcribe(owner, conversationId, operation, wave(), signal)
   const turnId = randomUUID()
   const submitted = '«Сынақ-19» шартының 14 не 40-бабы, күні 12.05.2026 ма?'
-  const input = { conversationId, turnId, locale: 'kk', voiceSession: result.session, handsFree: true, text: submitted, cloudConsent: true } as const
+  const voiceTiming = { firstAudioMs: 3125.6, ttsMs: -1, sttMs: Infinity, device: 'synthetic-private-device' }
+  const input = { conversationId, turnId, locale: 'kk', voiceSession: result.session, handsFree: true, text: submitted, cloudConsent: true, voiceTiming } as const
   await assert.rejects(core.run(owner, input, signal, () => {}), { code: 'cloud_consent' })
   memory.setCloudConsentMode(owner.userId, 'always')
   await core.run(owner, input, signal, () => {})
@@ -99,6 +101,9 @@ test('voice context preserves literal values, limits generation and sends allow-
   assert.match(requests[0].instructions, /MANSUR AI OS 0\.3\.3; text model gpt-6-luna; mode hands-free; STT azure; TTS unavailable/)
   assert.match(requests[0].instructions, /Never silently substitute names, numbers, dates, amounts/)
   assert.match(requests[0].instructions, /ask one specific clarification/)
+  assert.match(requests[0].instructions, /Configured speech locale: kk-KZ; local sensitivity: normal/)
+  assert.match(requests[0].instructions, /Previous voice reply timing \(client measurements in milliseconds\): firstAudioMs=3126/)
+  assert.doesNotMatch(requests[0].instructions, /ttsMs=|sttMs=/)
   assert.doesNotMatch(JSON.stringify(requests[0]), /synthetic-private-device|synthetic-unrelated-history/)
   assert.equal(requests[0].messages.at(-1)?.content, submitted)
   assert.ok(requests[0].messages.some(({ content }) => content === 'Сынақ-19 туралы бұрынғы сұрақ'))
@@ -133,4 +138,15 @@ test('stage budgets return the limiting scope and ledger separates estimates, re
   memory.billing.setLimits(owner.userId, { requestCents: 5, dayCents: 1, monthCents: 5 })
   assert.throws(() => operation(5_000_000), { code: 'budget_limit',
     budget: { stage: 'tts', scope: 'day', requiredNanos: 5_000_000, availableNanos: 4_000_000 } })
+})
+
+
+test('local PCM diagnostics measure edge margins and clipping without retaining samples', () => {
+  const pcm = new Int16Array(SAMPLE_RATE)
+  pcm.fill(2000, 3200, 12800)
+  pcm[4000] = -32768
+  const quality = measureAudio(pcm)
+  assert.deepEqual(quality, { durationMs: 1000, peak: 1, clipping: 1 / SAMPLE_RATE, leadingMs: 200, trailingMs: 200 })
+  assert.equal(measureAudio(new Int16Array(800)).leadingMs, null)
+  assert.equal(measureAudio(new Int16Array(800)).trailingMs, null)
 })

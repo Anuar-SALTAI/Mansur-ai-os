@@ -8,14 +8,14 @@ test('silent audio never triggers speech and expires', () => {
   assert.equal(gate.sample(0, 12_000), 'idle')
   assert.equal(gate.heardSpeech, false)
 })
-test('brief noise is ignored; three loud frames and 1.2 seconds silence finish', () => {
+test('brief noise is ignored; three loud frames and 1.6 seconds silence finish', () => {
   const gate = new SpeechGate(0)
   gate.sample(0.1, 75); gate.sample(0, 150)
   assert.equal(gate.heardSpeech, false)
   gate.sample(0.1, 225); gate.sample(0.1, 300); gate.sample(0.1, 375)
   assert.equal(gate.heardSpeech, true)
-  assert.equal(gate.sample(0, 1574), 'continue')
-  assert.equal(gate.sample(0, 1575), 'finish')
+  assert.equal(gate.sample(0, 1974), 'continue')
+  assert.equal(gate.sample(0, 1975), 'finish')
 })
 test('next capture waits for playback; empty capture ends without send', async () => {
   const calls: string[] = []
@@ -100,7 +100,7 @@ test('after playback, sustained input cannot start another turn before a quiet i
   for (const time of [450, 525, 600]) gate.sample(0.01, time)
   for (const time of [675, 750, 825]) gate.sample(0.18, time)
   assert.equal(gate.heardSpeech, true)
-  assert.equal(gate.sample(0, 2025), 'finish')
+  assert.equal(gate.sample(0, 2425), 'finish')
   const continuous = new SpeechGate(0, 'normal', true)
   for (let time = 75; time < 12_000; time += 75) continuous.sample(0.35, time)
   assert.equal(continuous.sample(0.35, 12_000), 'idle')
@@ -139,4 +139,29 @@ test('next capture opts into the post-playback speech gate', async () => {
     play: async () => true,
   }, 0)
   assert.deepEqual(captures, [false, true])
+})
+
+
+test('a 1.25 second break and a quiet ending stay within the same utterance', () => {
+  const gate = new SpeechGate(0)
+  for (const time of [75, 150, 225, 300]) gate.sample(0.2, time)
+  assert.equal(gate.sample(0, 1550), 'continue')
+  // Below the normal onset threshold, above the trailing-speech threshold.
+  for (const time of [1600, 1675, 1750, 1825]) assert.equal(gate.sample(0.045, time), 'continue')
+  assert.equal(gate.sample(0, 3424), 'continue')
+  assert.equal(gate.sample(0, 3425), 'finish')
+})
+
+test('only replay requests the playback guard when a local command consumed the turn', async () => {
+  const captures: boolean[] = []
+  await runHandsFree(new AbortController().signal, {
+    capture: async (afterPlayback) => {
+      captures.push(afterPlayback)
+      return captures.length < 3 ? 'command' : null
+    },
+    command: async () => captures.length === 2 ? 'played' : true,
+    send: async () => assert.fail('local commands cannot send a model request'),
+    play: async () => assert.fail('local replay has its own playback'),
+  }, 0)
+  assert.deepEqual(captures, [false, false, true])
 })

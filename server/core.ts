@@ -1,5 +1,5 @@
 import type { VoiceReport } from '../shared/voice.ts'
-import { sttConsent, ttsConsent } from '../shared/voice.ts'
+import { sttConsent, ttsConsent, readVoiceTiming, type VoiceTiming } from '../shared/voice.ts'
 import { VOICE_REPLY_MAX_TOKENS, VOICE_REPLY_MIN_TOKENS, cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings,
   type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
 import { permits, type Operation, type Principal } from './access.ts'
@@ -9,11 +9,12 @@ import { CoreError } from './errors.ts'
 import type { Memory } from './memory.ts'
 import { PublicReply } from './public-reply.ts'
 import { persona } from './persona.ts'
+import { guardVoiceClaim } from './voice-claims.ts'
 import { ProviderError, type ModelRequest } from './providers/model.ts'
 import type { CloudRoute, ModelRouter } from './providers/router.ts'
 import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from './tariffs.ts'
 
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean; voiceTiming?: VoiceTiming }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
@@ -213,7 +214,7 @@ export class MansurCore {
   ) {
     check(principal, 'turn:start')
     const { conversationId, turnId, locale, continuedFrom, voiceSession } = input
-    if (input.handsFree && !voiceSession) throw new CoreError('invalid_request')
+    if ((input.handsFree || input.voiceTiming !== undefined) && !voiceSession) throw new CoreError('invalid_request')
     const text = continuedFrom ? continuationText[locale] : input.text
     const conversation = this.#memory.find(principal.userId, conversationId)
     if (!conversation) throw new CoreError('not_found')
@@ -244,11 +245,14 @@ export class MansurCore {
     const system = { model: conversation.model, mode,
       stt: voice.enabled && sttConsent(voice) && sttAvailable[voice.stt] ? voice.stt : 'unavailable',
       tts: voice.enabled && ttsConsent(voice) && ttsAvailable[voice.tts] ? voice.tts : 'unavailable',
+      voice: voiceSession ? { language: voice.language, sensitivity: voice.sensitivity,
+        autoGain: voice.autoGain, noiseSuppression: voice.noiseSuppression, timing: readVoiceTiming(input.voiceTiming) } : undefined,
     } as const
     const instructions = [persona.instructions(locale, system), context.instructions].filter(Boolean).join('\n\n')
     const request: ModelRequest = { messages: context.messages, locale, instructions, signal, maxOutputTokens: input.handsFree ? VOICE_REPLY_MAX_TOKENS : replyProfiles[profile] }
     let output = ''
     const publicText = new PublicReply()
+    let voiceOutput = ''
     let lastCheckpoint = Date.now()
     let status: Exclude<TurnStatus, 'running'> = 'completed'
     let failure: TurnError | null = null
@@ -283,6 +287,15 @@ export class MansurCore {
             if (chunk.done) break
             continue
           }
+          // Voice already waits for the complete batch reply before synthesis.
+          // Withhold partial claims until they can be evaluated across chunk boundaries.
+          if (input.handsFree) {
+            const space = RESPONSE_LIMIT - voiceOutput.length
+            voiceOutput += safeText.slice(0, space)
+            if (safeText.length > space) throw new ProviderError('response_limit')
+            if (chunk.done) break
+            continue
+          }
           const available = RESPONSE_LIMIT - output.length
           const visible = safeText.slice(0, available)
           for (let offset = 0; offset < visible.length; offset += STREAM_CHUNK) {
@@ -300,9 +313,20 @@ export class MansurCore {
           if (visible.length < safeText.length) throw new ProviderError('response_limit')
           if (chunk.done) break
         }
+        if (input.handsFree) {
+          output = guardVoiceClaim(voiceOutput, locale)
+          if (output.trim()) {
+            for (let offset = 0; offset < output.length; offset += STREAM_CHUNK) {
+              const drained = emit({ type: 'delta', conversationId, turnId, delta: output.slice(offset, offset + STREAM_CHUNK) })
+              if (drained) await withAbort(() => drained, signal)
+              signal.throwIfAborted()
+            }
+          }
+        }
         if (!output.trim()) throw new ProviderError('provider_incomplete')
         if (quote) this.#cloud = 'available'
       } catch (error) {
+        if (input.handsFree && !output) output = guardVoiceClaim(voiceOutput + publicText.finish(), locale).slice(0, RESPONSE_LIMIT)
         if (quote && error instanceof ProviderError && error.rejected) settlement = 'released'
         if (controller.signal.aborted) {
           status = 'cancelled'
