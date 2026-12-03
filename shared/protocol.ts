@@ -1,3 +1,4 @@
+import type { MemoryActivity } from './persistent-memory.ts'
 export const API = '/api/v1'
 export const MAX_MESSAGE = 4_000
 export const MOCK_MODEL = 'mock'
@@ -122,7 +123,7 @@ export type Settings = {
 }
 
 export type TurnEvent = (
-  | { type: 'started'; memoryIsolated?: true }
+  | { type: 'started'; memoryIsolated?: true; memorySpeech?: true }
   | { type: 'delta'; delta: string }
-  | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null }
+  | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null; memoryActivity?: MemoryActivity }
 ) & { conversationId: string; turnId: string }

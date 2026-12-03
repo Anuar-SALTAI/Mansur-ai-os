@@ -21,6 +21,7 @@ const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
 const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cancel$`)
 
 const memoryPath = new RegExp(`^${API}/memory/(${ID})$`)
+const memoryRevisionsPath = new RegExp(`^${API}/memory/(${ID})/revisions$`)
 const dialogueMemoryPath = new RegExp(`^${API}/conversations/(${ID})/memory$`)
 
 const securityHeaders = {
@@ -65,11 +66,11 @@ async function readBytes(req: IncomingMessage, limit: number) {
   }
 }
 
-async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function body(req: IncomingMessage, limit = BODY_LIMIT): Promise<Record<string, unknown>> {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new CoreError('invalid_request')
   }
-  const data = await readBytes(req, BODY_LIMIT)
+  const data = await readBytes(req, limit)
   try {
     const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
@@ -244,6 +245,19 @@ export function integrationApi(options: {
     if (url.pathname === memoryRoot + '/policy' && method === 'PUT') {
       return json(res, 200, core.setMemoryPolicy(principal, await body(req)))
     }
+    if (url.pathname === memoryRoot + '/onboarding' && method === 'POST') {
+      const { text } = await body(req, 74 * 1024)
+      if (typeof text !== 'string') throw new CoreError('invalid_request')
+      return json(res, 201, core.memoryOnboarding(principal, text))
+    }
+    if (url.pathname === memoryRoot + '/proposals' && method === 'POST') {
+      const { ids, accept, confirmed, sensitiveConfirmed } = await body(req)
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > 80 || new Set(ids).size !== ids.length ||
+        !ids.every((id) => typeof id === 'string' && isId.test(id)) || typeof accept !== 'boolean') throw new CoreError('invalid_request')
+      return json(res, 200, core.resolveMemoryProposals(principal, ids, accept, confirmed === true, sensitiveConfirmed === true))
+    }
+    const revisions = memoryRevisionsPath.exec(url.pathname)
+    if (revisions && method === 'GET') return json(res, 200, core.memoryRevisions(principal, revisions[1]))
     if (url.pathname === memoryRoot + '/command' && method === 'POST') {
       const { text, conversation } = await body(req)
       if (typeof text !== 'string' || text.length > MAX_MESSAGE ||

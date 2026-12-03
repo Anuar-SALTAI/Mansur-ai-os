@@ -1,3 +1,4 @@
+import type { MemoryActivity } from '../shared/persistent-memory'
 import type { VoiceTiming } from '../shared/voice'
 import { useRef, useState } from 'react'
 import { MOCK_MODEL, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
@@ -26,6 +27,7 @@ export function useChat(locale: Locale) {
   const [error, setError] = useState<ErrorCode | null>(null)
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState<Turn | null>(null)
+  const [memoryActivity, setMemoryActivity] = useState<MemoryActivity>()
   const [newReply, setNewReply] = useState<{ conversation: string; turn: string } | null>(null)
   const [stopping, setStopping] = useState(false)
   const setPhase = useStore((state) => state.setPhase)
@@ -92,6 +94,7 @@ export function useChat(locale: Locale) {
   })
 
   const open = (id: string) => run(async () => {
+    setMemoryActivity(undefined)
     if (client.current) setDetail(await client.current.detail(id))
   })
 
@@ -99,6 +102,7 @@ export function useChat(locale: Locale) {
     const api = client.current
     if (!api) return
     const conversation = await api.create(model, consent)
+    setMemoryActivity(undefined)
     setDetail({ conversation, turns: [], hasOlder: false })
     setHistory(await api.list())
   })
@@ -107,6 +111,7 @@ export function useChat(locale: Locale) {
     const api = client.current
     if (!api) return
     await api.delete(id)
+    setMemoryActivity(undefined)
     setDetail(null)
     const page = await api.list()
     setHistory(page)
@@ -130,9 +135,10 @@ export function useChat(locale: Locale) {
   const send = (text: string, consent: boolean, {
     continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, onTiming, onCompleted,
   }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming;
-    onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }) => void } = {}) => run(async () => {
+    onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }, canSpeak: boolean) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
+    setMemoryActivity(undefined)
     const conversation = detail?.conversation ?? await api.create(MOCK_MODEL, false)
     if (!detail) setDetail({ conversation, turns: [], hasOlder: false })
     const id = conversation.id
@@ -144,26 +150,32 @@ export function useChat(locale: Locale) {
     setPhase('thinking')
     const startedAt = performance.now()
     let firstTextMs: number | null = null
+    let memorySpeech = false
     try {
       await api.stream(id, turnId, text, language, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
         if (event.type === 'started') {
           current.started = true
           if (event.memoryIsolated) turn = { ...turn, memoryIsolated: true }
+          memorySpeech = Boolean(event.memorySpeech)
         }
         if (event.type === 'delta') {
           firstTextMs ??= performance.now() - startedAt
           setPhase('speaking')
           turn = { ...turn, output: turn.output + event.delta }
         }
-        if (event.type === 'finished') turn = { ...turn, status: event.status, error: event.error }
+        if (event.type === 'finished') {
+          turn = { ...turn, status: event.status, error: event.error }
+          setMemoryActivity(event.memoryActivity)
+        }
         setActive(turn)
       }, continuedFrom, voiceSession, handsFree, voiceTiming)
       const finalTurn = turn
-      if (finalTurn.status === 'completed' && !finalTurn.memoryIsolated) {
+      if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }
-        if (onCompleted) onCompleted(target)
-        else setNewReply(target)
+        const canSpeak = !finalTurn.memoryIsolated || memorySpeech
+        if (onCompleted) onCompleted(target, canSpeak)
+        else if (canSpeak) setNewReply(target)
       }
       setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
     } catch (failure) {
@@ -236,6 +248,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, memory, newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, memory, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
 }

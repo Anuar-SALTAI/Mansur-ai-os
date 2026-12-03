@@ -4,7 +4,7 @@ import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, ty
 import { defaultVoice, sttConsent, ttsConsent, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
 import { publicReply } from './public-reply.ts'
-import { PersistentMemory, persistentMemoryMigration } from './persistent-memory.ts'
+import { intelligentMemoryMigration, PersistentMemory, persistentMemoryMigration } from './persistent-memory.ts'
 import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import { CoreError } from './errors.ts'
 
@@ -53,6 +53,7 @@ const migrations = [
   );`,
   'ALTER TABLE turns ADD COLUMN original_transcript TEXT;',
   persistentMemoryMigration,
+  intelligentMemoryMigration,
 ]
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed, memory_enabled AS memoryEnabled'
 type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> & { cloudTextAllowed: number; memoryEnabled: number }
@@ -189,12 +190,25 @@ export class Memory {
   }
 
   voiceReply(owner: string, conversation: string, turn: string) {
-    const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId FROM turns
+    const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId,
+      turns.memory_isolated AS isolated, turns.memory_refs AS refs FROM turns
       JOIN conversations ON turns.conversation_id = conversations.id
-      WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed' AND turns.memory_isolated = 0`)
-      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null } | undefined
+      WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
+      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null; isolated: number; refs: number } | undefined
     if (!reply) throw new CoreError('not_found')
-    return { ...reply, output: publicReply(reply.output) }
+    if (reply.isolated) {
+      if (!reply.refs) throw new CoreError('not_found')
+      const records = this.persistent.turnReferences(owner, conversation, turn)
+      if (records.length !== reply.refs || !this.canSpeakMemory(owner, records)) throw new CoreError('memory_consent')
+      this.requireMemoryAccess(owner, conversation, records, false)
+    }
+    return { output: publicReply(reply.output), locale: reply.locale, groupId: reply.groupId }
+  }
+
+  canSpeakMemory(owner: string, records: readonly MemoryEntry[]) {
+    return records.length > 0 && (this.voiceSettings(owner).tts === 'mock' ||
+      Boolean(this.persistent.policy(owner).speechAllowed && records.every((record) => record.cloudAllowed)))
+
   }
 
   beginVoiceOperation(owner: string, conversation: string, id: string, stage: VoiceStage,
@@ -306,7 +320,7 @@ export class Memory {
     }
     for (const record of records) {
       const current = this.persistent.get(owner, record.id)
-      if (current?.revision !== record.revision || current.status !== 'confirmed' || (cloud && !current.cloudAllowed)) {
+      if (current?.revision !== record.revision || current.status !== 'confirmed' || (current.expiresAt !== undefined && current.expiresAt <= Date.now()) || (cloud && !current.cloudAllowed)) {
         throw new CoreError('memory_consent')
       }
     }
@@ -330,8 +344,8 @@ export class Memory {
   }
 
   start(owner: string, conversationId: string, turnId: string, input: string, locale: Locale, personaVersion: string,
-    { reservation, confirmed = false, continuedFrom, voiceSession, records = [] }: {
-      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string; records?: readonly MemoryEntry[]
+    { reservation, confirmed = false, continuedFrom, voiceSession, records = [], isolated = false }: {
+      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string; records?: readonly MemoryEntry[]; isolated?: boolean
     } = {}) {
     const charged = this.#transaction(() => {
       if (this.getTurn(conversationId, turnId)) throw new CoreError('conflict')
@@ -350,9 +364,10 @@ export class Memory {
         title = coalesce(title, ?), updated_at = ? WHERE id = ? AND owner_id = ?`)
         .run(Array.from(input.replace(/\s+/g, ' ')).slice(0, 72).join(''), Date.now(), conversationId, owner)
       if (touched.changes !== 1) throw new Error('conversation_scope')
-      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group, original_transcript, memory_isolated)
-        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`)
-        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null, original ?? null, records.length ? 1 : 0)
+      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group, original_transcript, memory_isolated, memory_refs)
+        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`)
+        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null, original ?? null, +(isolated || records.length > 0), voiceSession ? records.length : 0)
+      if (voiceSession && records.length) this.persistent.rememberTurnReferences(conversationId, turnId, records)
       return chargeId
     })
     if (voiceSession) this.#voiceDrafts.delete(owner + ':' + voiceSession)

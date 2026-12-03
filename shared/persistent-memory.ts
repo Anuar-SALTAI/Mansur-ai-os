@@ -8,7 +8,7 @@ export const memoryTitleLimit = 100
 export const memoryTextLimit = 1200
 export const projectFieldLimit = 240
 
-export type MemorySource = { kind: 'manual' } | { kind: 'conversation'; conversationId: string; turnId?: string }
+export type MemorySource = { kind: 'manual' | 'onboarding' } | { kind: 'conversation'; conversationId: string; turnId?: string }
 export type MemoryDraft = {
   category: MemoryCategory
   title: string
@@ -23,14 +23,17 @@ export type MemoryEntry = MemoryDraft & {
   source: MemorySource
   createdAt: number
   updatedAt: number
+  concept?: string
+  expiresAt?: number
 }
-export type MemoryPolicy = { enabled: boolean; cloudAllowed: boolean }
+export type MemoryPolicy = { enabled: boolean; cloudAllowed: boolean; capture?: Exclude<MemoryCaptureMode, 'off'>; speechAllowed?: boolean }
 export type MemoryPage = {
   entries: MemoryEntry[]
   total: number
   counts: Record<MemoryCategory, number>
   policy: MemoryPolicy
   dialogueEnabled?: boolean
+  proposals?: MemoryProposal[]
 }
 export type MemoryCommand =
   | { kind: 'remember'; text?: string }
@@ -61,4 +64,45 @@ export function parseMemoryCommand(input: string): MemoryCommand | undefined {
   const note = (/^(?:запомни|сохрани в памяти|есте сақта)\s*[:,]\s*(.+)$/isu.exec(text)?.[1] ??
     /^(?:запомни|есте сақта)\s+([^?\n]+)$/iu.exec(text)?.[1])?.trim()
   if (note) return { kind: 'remember', text: note }
+}
+
+export const onboardingLimit = 12_000
+export const memoryCaptureModes = ['off', 'review', 'auto'] as const
+export type MemoryCaptureMode = typeof memoryCaptureModes[number]
+export type MemoryProposal = {
+  id: string
+  batchId?: string
+  concept?: string
+  draft: MemoryDraft
+  evidence: string
+  source: MemorySource
+  createdAt: number
+  expiresAt?: number
+  target?: { id: string; revision: number }
+  before?: MemoryDraft
+  sensitive: boolean
+  conflict: boolean
+}
+export type MemoryActivity = { proposed: number; saved: number; batchId?: string }
+export type MemoryRevision = { revision: number; changedAt: number; source: MemorySource; draft: MemoryDraft }
+
+export type MemoryQuestion = { category: MemoryCategory; concept?: string; query?: string; previous?: boolean }
+
+export function memoryQuestion(input: string): MemoryQuestion | undefined {
+  const text = input.trim().normalize('NFC').toLocaleLowerCase('ru').replace(/^(?:мансур|мансұр)[, ]+\s*/u, '')
+  if (/[«»"`]/u.test(text)) return undefined
+  const command = parseMemoryCommand(text)
+  if (command?.kind === 'recall' && command.category) return { category: command.category, previous: command.previous }
+  if (/(?:мой|любимый|предпочитаю|менің|ұнататын|сүйікті)/u.test(text) &&
+    /(?:какой|какая|что|қандай|қайсы)/u.test(text)) {
+    if (/цвет|түсім|түс\b/u.test(text)) return { category: 'preferences', concept: 'preference.color' }
+    if (/напит|сусын|ішем/u.test(text)) return { category: 'preferences', concept: 'preference.drink' }
+    if (/тіл|язык/u.test(text)) return { category: 'preferences', concept: 'preference.language' }
+  }
+  if (/^(?:где я живу|қайда тұрамын|мен қайда тұрамын)(?:[?.!])?$/u.test(text)) return { category: 'profile', concept: 'profile.place' }
+  if (/^(?:как меня зовут|менің атым кім|атым кім)(?:[?.!])?$/u.test(text)) return { category: 'profile', concept: 'profile.name' }
+  if (/(?:проект|жоба)/u.test(text) &&
+    /(?:каком этапе|какой (?:этап|статус)|где мы остановились|на какой стадии|қай (?:кезең|саты)|қандай кезең|қай жерде тоқтадық)/u.test(text)) {
+    return { category: 'projects', query: text }
+  }
 }

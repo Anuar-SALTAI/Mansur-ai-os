@@ -1,4 +1,4 @@
-import { isMemoryCategory, memoryTextLimit, parseMemoryCommand, type MemoryPreview, type MemorySource } from '../shared/persistent-memory.ts'
+import { isMemoryCategory, memoryQuestion, memoryTextLimit, onboardingLimit, parseMemoryCommand, type MemoryActivity, type MemoryPreview, type MemorySource } from '../shared/persistent-memory.ts'
 import type { VoiceReport } from '../shared/voice.ts'
 import { sttConsent, ttsConsent, readVoiceTiming, type VoiceTiming } from '../shared/voice.ts'
 import { VOICE_REPLY_MAX_TOKENS, VOICE_REPLY_MIN_TOKENS, cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings,
@@ -9,7 +9,8 @@ import { buildContext } from './context.ts'
 import { CoreError } from './errors.ts'
 import type { Memory } from './memory.ts'
 import { assertNoMemorySecrets, memoryData, readMemoryDraft } from './persistent-memory.ts'
-import { guardMemoryClaim, localMemoryReply, memoryInstructions, memoryMutationQuery } from './memory-reply.ts'
+import { extractMemory, extractionInstructions, readModelCandidates } from './memory-extraction.ts'
+import { answerMemory, guardMemoryClaim, localMemoryReply, memoryInstructions, memoryMutationQuery } from './memory-reply.ts'
 import { PublicReply } from './public-reply.ts'
 import { persona } from './persona.ts'
 import { guardVoiceClaim } from './voice-claims.ts'
@@ -83,14 +84,40 @@ export class MansurCore {
 
   setMemoryPolicy(principal: Principal, values: Record<string, unknown>) {
     check(principal, 'memory:write')
-    const { enabled, cloudAllowed, confirmed } = values
-    if (typeof enabled !== 'boolean' || typeof cloudAllowed !== 'boolean' || (!enabled && cloudAllowed)) throw new CoreError('invalid_request')
+    const { enabled, cloudAllowed, confirmed, capture, autoConfirmed, speechAllowed, speechConfirmed } = values
+    if (typeof enabled !== 'boolean' || typeof cloudAllowed !== 'boolean' || (!enabled && cloudAllowed) ||
+      (capture !== undefined && capture !== 'review' && capture !== 'auto') ||
+      (speechAllowed !== undefined && typeof speechAllowed !== 'boolean') || (!enabled && speechAllowed)) throw new CoreError('invalid_request')
     const previous = this.#memory.persistent.policy(principal.userId)
     if (cloudAllowed && !previous.cloudAllowed && confirmed !== true) throw new CoreError('memory_consent')
-    const policy = this.#memory.persistent.setPolicy(principal.userId, { enabled, cloudAllowed })
+    if (capture === 'auto' && previous.capture !== 'auto' && (!enabled || autoConfirmed !== true)) throw new CoreError('memory_consent')
+    if (speechAllowed && !previous.speechAllowed && speechConfirmed !== true) throw new CoreError('memory_consent')
+    const policy = this.#memory.persistent.setPolicy(principal.userId, {
+      enabled, cloudAllowed, capture: enabled ? capture ?? previous.capture : 'review',
+      speechAllowed: enabled && Boolean(speechAllowed ?? previous.speechAllowed),
+    })
     if (previous.enabled && !enabled) this.#invalidateMemory(principal.userId)
     else if (previous.cloudAllowed && !cloudAllowed) this.#invalidateMemory(principal.userId, { cloud: true })
     return policy
+  }
+
+  memoryOnboarding(principal: Principal, text: string) {
+    check(principal, 'memory:write')
+    if (!text.trim() || text.length > onboardingLimit) throw new CoreError('invalid_request')
+    if (!this.#memory.persistent.policy(principal.userId).enabled) throw new CoreError('memory_consent')
+    return this.#memory.persistent.capture(principal.userId, extractMemory(text), { kind: 'onboarding' }, true)
+  }
+
+  resolveMemoryProposals(principal: Principal, ids: readonly string[], accept: boolean, confirmed: boolean, sensitive: boolean) {
+    check(principal, 'memory:write')
+    const changed = this.#memory.persistent.resolveProposals(principal.userId, ids, accept, confirmed, sensitive)
+    for (const record of changed) this.#invalidateMemory(principal.userId, { record })
+    return { processed: ids.length, saved: changed.length }
+  }
+
+  memoryRevisions(principal: Principal, id: string) {
+    check(principal, 'memory:read')
+    return this.#memory.persistent.revisions(principal.userId, id)
   }
 
   setDialogueMemory(principal: Principal, id: string, enabled: boolean) {
@@ -326,8 +353,9 @@ export class MansurCore {
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
     if (this.#active) throw new CoreError('busy')
-    if (!continuedFrom && !input.handsFree && parseMemoryCommand(text)) throw new CoreError('memory_command')
-    const route = this.#route(conversation.model)
+    const question = continuedFrom ? undefined : memoryQuestion(text)
+    if (!question && !continuedFrom && !input.handsFree && parseMemoryCommand(text)) throw new CoreError('memory_command')
+    const route = this.#route(question ? MOCK_MODEL : conversation.model)
     const confirmed = !input.handsFree && input.cloudConsent === true
     if (route.provider !== 'mock') this.#memory.requireCloudConsent(principal.userId, conversationId, confirmed)
     transportSignal.throwIfAborted()
@@ -340,10 +368,17 @@ export class MansurCore {
     const context = buildContext(this.#memory.context(conversationId), text, Boolean(continuedFrom))
     const cloud = route.provider !== 'mock'
     const memoryPolicy = this.#memory.persistent.policy(principal.userId)
-    // Keep the suspended hands-free release on its existing generation path.
-    const records = !voiceSession && !continuedFrom && conversation.memoryEnabled && memoryPolicy.enabled && (!cloud || memoryPolicy.cloudAllowed)
-      ? this.#memory.persistent.relevant(principal.userId, text, cloud) : []
+    const memoryEnabled = conversation.memoryEnabled && memoryPolicy.enabled && !continuedFrom
+    const records = !memoryEnabled ? [] : question
+      ? this.#memory.persistent.recall(principal.userId, question)
+      : !cloud || memoryPolicy.cloudAllowed ? this.#memory.persistent.relevant(principal.userId, text, cloud) : []
     if (records.length && cloud) context.messages.splice(-1, 0, { role: 'user', content: 'MANSUR_MEMORY_DATA\n' + memoryData(records) })
+    const localAnswer = question ? answerMemory(question, records, locale, memoryEnabled,
+      question.previous && memoryEnabled ? this.#memory.list(principal.userId).conversations
+        .filter(({ id }) => id !== conversationId).slice(0, 3).map(({ title }) => title) : []) : undefined
+    const capture = memoryEnabled && !question && !parseMemoryCommand(text)
+    const nominate = capture && cloud && /(?:^|[\s,.])(?:я|мой|моя|мне|мен|менің)(?=\s)/iu.test(text)
+    const isolated = Boolean(question || records.length)
     const profile = this.#memory.replyProfile(principal.userId)
     const controller = new AbortController()
     const finish = Promise.withResolvers<void>()
@@ -361,37 +396,41 @@ export class MansurCore {
       voice: voiceSession ? { language: voice.language, sensitivity: voice.sensitivity,
         autoGain: voice.autoGain, noiseSuppression: voice.noiseSuppression, timing: readVoiceTiming(input.voiceTiming) } : undefined,
     } as const
-    const instructions = [persona.instructions(locale, system), !input.handsFree && memoryInstructions, context.instructions].filter(Boolean).join('\n\n')
+    const instructions = [persona.instructions(locale, system), (!input.handsFree || records.length > 0) && memoryInstructions, nominate && extractionInstructions, context.instructions].filter(Boolean).join('\n\n')
     const request: ModelRequest = { messages: context.messages, locale, instructions, signal, maxOutputTokens: input.handsFree ? VOICE_REPLY_MAX_TOKENS : replyProfiles[profile] }
     let output = ''
     const publicText = new PublicReply()
-    const inspectMemoryReply = !input.handsFree && (records.length > 0 || memoryMutationQuery.test(text))
+    const inspectMemoryReply = nominate || records.length > 0 || memoryMutationQuery.test(text)
     const bufferReply = input.handsFree || inspectMemoryReply
-    const guardReply = (reply: string) => input.handsFree ? guardVoiceClaim(reply, locale)
-      : inspectMemoryReply ? guardMemoryClaim(reply, locale) : reply
+    const guardReply = (reply: string) => {
+      const voiced = input.handsFree ? guardVoiceClaim(reply, locale) : reply
+      return inspectMemoryReply ? guardMemoryClaim(voiced, locale) : voiced
+    }
     let pendingOutput = ''
     let lastCheckpoint = Date.now()
     let status: Exclude<TurnStatus, 'running'> = 'completed'
     let failure: TurnError | null = null
     let iterator: AsyncIterator<string> | undefined
     let started = false
+    let memoryActivity: MemoryActivity | undefined
     let usage: Usage | undefined
     let settlement: Settlement | undefined
     try {
       const quote = route.provider === 'mock' ? undefined : await this.#quote(principal.userId, route, request, voiceSession, input.handsFree === true)
       signal.throwIfAborted()
       const chargeId = this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, {
-        reservation: quote?.reservation, confirmed, continuedFrom, voiceSession, records,
+        reservation: quote?.reservation, confirmed, continuedFrom, voiceSession, records, isolated,
       })
       started = true
       if (quote) settlement = 'released'
       try {
-        emit({ type: 'started', conversationId, turnId, ...(records.length && { memoryIsolated: true }) })
+        emit({ type: 'started', conversationId, turnId, ...(isolated && { memoryIsolated: true }),
+          ...(voiceSession && this.#memory.canSpeakMemory(principal.userId, records) && { memorySpeech: true }) })
         signal.throwIfAborted()
         if (quote) settlement = 'unconfirmed'
         const generation = quote ? { ...request, maxOutputTokens: quote.maxOutputTokens } : request
-        const stream = (!cloud && records.length
-          ? (async function* () { yield localMemoryReply(records, locale) })()
+        const stream = (localAnswer || !cloud && records.length
+          ? (async function* () { yield localAnswer ?? localMemoryReply(records, locale) })()
           : route.client.stream(generation, chargeId ? {
             clientRequestId: chargeId,
             onRequestId: (id) => this.#memory.billing.noteRequest(chargeId, id),
@@ -469,11 +508,16 @@ export class MansurCore {
       if (iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       try {
         if (started) this.#memory.finish(conversationId, turnId, output, status, failure, settlement)
+        if (started && status === 'completed' && capture && !transportSignal.aborted) {
+          const extracted = [...extractMemory(text), ...(nominate ? readModelCandidates(publicText.memoryEvidence, text) : [])]
+          if (extracted.length) memoryActivity = this.#memory.persistent.capture(principal.userId, extracted,
+            { kind: 'conversation', conversationId, turnId })
+        }
       } finally {
         this.#active = undefined
         finish.resolve()
       }
     }
-    emit({ type: 'finished', conversationId, turnId, status, error: failure })
+    emit({ type: 'finished', conversationId, turnId, status, error: failure, ...(memoryActivity && (memoryActivity.saved || memoryActivity.proposed) ? { memoryActivity } : {}) })
   }
 }

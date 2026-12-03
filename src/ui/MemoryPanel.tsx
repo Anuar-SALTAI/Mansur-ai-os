@@ -1,15 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   memoryCategories, memoryTextLimit, memoryTitleLimit, projectFieldLimit, projectFields,
-  type MemoryCategory, type MemoryDraft, type MemoryEntry, type MemoryPage, type MemoryPolicy, type MemoryPreview, type ProjectDetails,
+  type MemoryCategory, type MemoryDraft, type MemoryEntry, type MemoryPage, type MemoryPolicy, type MemoryPreview, type MemoryRevision, type ProjectDetails,
 } from '../../shared/persistent-memory'
 import type { ErrorCode, Locale } from '../../shared/protocol'
 import { ApiError, type conversationApi } from '../api'
 import { copy, errors } from '../i18n'
+import { SmartMemoryDrafts } from './SmartMemoryDrafts'
 
 const labels = {
   ru: {
-    close: 'Закрыть', local: 'Использовать долговременную память в диалогах',
+    close: 'Закрыть', local: 'Режим долговременной памяти', off: 'Отключена', reviewMode: 'Предлагать записи на подтверждение',
+    auto: 'Автоматически сохранять обычные сведения', confirmAuto: 'Разрешаю локальное автоматическое сохранение обычных сведений',
+    speech: 'Разрешить облачное озвучивание ответов из памяти',
+    confirmSpeech: 'Разрешаю отправлять ответы с отмеченными записями выбранному провайдеру озвучивания',
+    revisionHistory: 'История изменений', noVersions: 'Предыдущих версий нет.', onboarded: 'Из знакомства',
+
     cloud: 'Разрешить облачной модели использовать отмеченные записи', confirmCloud: 'Я разрешаю передавать отмеченные записи облачной модели, включая запрос оценки токенов',
     dialogue: 'Использовать память в текущем диалоге', savePermissions: 'Сохранить разрешения',
     categories: ['Профиль', 'Предпочтения', 'События и разговоры', 'Проекты', 'Факты', 'Планы и задачи'],
@@ -28,7 +34,12 @@ const labels = {
     filter: 'Искать', searchHint: 'Поиск по тексту среди подтверждённых записей',
   },
   kk: {
-    close: 'Жабу', local: 'Диалогтерде ұзақ мерзімді жадты пайдалану',
+    close: 'Жабу', local: 'Ұзақ мерзімді жад режимі', off: 'Өшірулі', reviewMode: 'Жазбаларды растауға ұсыну',
+    auto: 'Қарапайым мәліметтерді автоматты сақтау', confirmAuto: 'Қарапайым мәліметтерді жергілікті түрде автоматты сақтауға рұқсат беремін',
+    speech: 'Жад деректері бар жауаптарды бұлтта дыбыстауға рұқсат беру',
+    confirmSpeech: 'Белгіленген жазбалары бар жауаптарды таңдалған дыбыстау провайдеріне жіберуге рұқсат беремін',
+    revisionHistory: 'Өзгерістер тарихы', noVersions: 'Алдыңғы нұсқалар жоқ.', onboarded: 'Танысудан',
+
     cloud: 'Белгіленген жазбаларды бұлттық модельге пайдалануға рұқсат беру',
     confirmCloud: 'Белгіленген жазбаларды бұлттық модельге, соның ішінде токен санын бағалау сұрауына жіберуге рұқсат беремін',
     dialogue: 'Ағымдағы диалогте жадты пайдалану', savePermissions: 'Рұқсаттарды сақтау',
@@ -53,11 +64,12 @@ type Client = ReturnType<typeof conversationApi>['memory']
 const blankProject = (): ProjectDetails => ({ goal: '', stage: '', completed: '', decisions: '', next: '', issues: '' })
 const blank = (text = ''): MemoryDraft => ({ category: 'facts', title: '', text, status: 'confirmed', cloudAllowed: false })
 
-export function MemoryPanel({ locale, client, conversation, preview, close, openDialogue }: {
+export function MemoryPanel({ locale, client, conversation, preview, batchId, close, openDialogue }: {
   locale: Locale
   client: Client
   conversation?: string
   preview?: MemoryPreview
+  batchId?: string
   close: () => void
   openDialogue: (id: string) => void
 }) {
@@ -66,6 +78,9 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
   const [page, setPage] = useState<MemoryPage>()
   const [policyDraft, setPolicyDraft] = useState<MemoryPolicy>()
   const [confirmedCloud, setConfirmedCloud] = useState(false)
+  const [confirmedAuto, setConfirmedAuto] = useState(false)
+  const [confirmedSpeech, setConfirmedSpeech] = useState(false)
+  const [revisions, setRevisions] = useState<{ id: string; rows: MemoryRevision[] }>()
   const [category, setCategory] = useState<MemoryCategory | ''>(preview?.category ?? '')
   const [queryInput, setQueryInput] = useState('')
   const [query, setQuery] = useState('')
@@ -121,6 +136,8 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
 
   const policy = policyDraft ?? page?.policy
   const needsCloudConfirmation = Boolean(policy?.cloudAllowed && !page?.policy.cloudAllowed)
+  const needsAutoConfirmation = policy?.capture === 'auto' && page?.policy.capture !== 'auto'
+  const needsSpeechConfirmation = policy?.speechAllowed && !page?.policy.speechAllowed
   const refreshing = () => setRevision((value) => value + 1)
   return <dialog ref={dialog} className="mansur-model-panel mansur-memory-panel" aria-labelledby="memory-title" onClose={close}>
     <header className="bl-head">
@@ -133,23 +150,40 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
       {policy && <form className="mansur-memory-form" onSubmit={(event) => {
         event.preventDefault()
         void action(async () => {
-          const saved = await client.policy(policy, confirmedCloud)
+          const saved = await client.policy(policy, confirmedCloud, confirmedAuto, confirmedSpeech)
           setPage((previous) => previous && { ...previous, policy: saved })
           setPolicyDraft(undefined)
           setConfirmedCloud(false)
+          setConfirmedAuto(false)
+          setConfirmedSpeech(false)
           setNotice(t.permissionsSaved)
         })
       }}>
-        <label><input type="checkbox" checked={policy.enabled} disabled={busy} onChange={(event) => {
-          setPolicyDraft({ enabled: event.target.checked, cloudAllowed: event.target.checked && policy.cloudAllowed })
-          setConfirmedCloud(false)
-        }} />{t.local}</label>
+        <label>{t.local}<select aria-label={t.local} disabled={busy} value={policy.enabled ? policy.capture ?? 'review' : 'off'}
+          onChange={(event) => {
+            const mode = event.target.value
+            const enabled = mode !== 'off'
+            setPolicyDraft({ ...policy, enabled, capture: mode === 'auto' ? 'auto' : 'review',
+              cloudAllowed: enabled && policy.cloudAllowed, speechAllowed: enabled && Boolean(policy.speechAllowed) })
+            setConfirmedAuto(false)
+            if (!enabled) { setConfirmedCloud(false); setConfirmedSpeech(false) }
+          }}>
+          <option value="off">{t.off}</option><option value="review">{t.reviewMode}</option><option value="auto">{t.auto}</option>
+        </select></label>
+        {needsAutoConfirmation && <label><input type="checkbox" checked={confirmedAuto}
+          onChange={(event) => setConfirmedAuto(event.target.checked)} />{t.confirmAuto}</label>}
         <label><input type="checkbox" checked={policy.cloudAllowed} disabled={busy || !policy.enabled} onChange={(event) => {
           setPolicyDraft({ ...policy, cloudAllowed: event.target.checked })
           setConfirmedCloud(false)
         }} />{t.cloud}</label>
         {needsCloudConfirmation && <label><input type="checkbox" checked={confirmedCloud} onChange={(event) => setConfirmedCloud(event.target.checked)} />{t.confirmCloud}</label>}
-        <button className="bl-btn" type="submit" disabled={busy || !policyDraft || (needsCloudConfirmation && !confirmedCloud)}>{t.savePermissions}</button>
+        <label><input type="checkbox" checked={Boolean(policy.speechAllowed)} disabled={busy || !policy.enabled} onChange={(event) => {
+          setPolicyDraft({ ...policy, speechAllowed: event.target.checked })
+          setConfirmedSpeech(false)
+        }} />{t.speech}</label>
+        {needsSpeechConfirmation && <label><input type="checkbox" checked={confirmedSpeech}
+          onChange={(event) => setConfirmedSpeech(event.target.checked)} />{t.confirmSpeech}</label>}
+        <button className="bl-btn" type="submit" disabled={busy || !policyDraft || (needsCloudConfirmation && !confirmedCloud) || (needsAutoConfirmation && !confirmedAuto) || (needsSpeechConfirmation && !confirmedSpeech)}>{t.savePermissions}</button>
         {conversation && page?.dialogueEnabled !== undefined && <label>
           <input type="checkbox" checked={page.dialogueEnabled} disabled={busy} onChange={(event) => {
             const enabled = event.target.checked
@@ -161,6 +195,9 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
           }} />{t.dialogue}
         </label>}
       </form>}
+      {page && <SmartMemoryDrafts locale={locale} client={client} proposals={page.proposals ?? []}
+        busy={busy} enabled={page.policy.enabled} batchId={batchId} action={action} refresh={refreshing} notify={setNotice}
+        categories={Object.fromEntries(memoryCategories.map((category, index) => [category, t.categories[index]]))} fields={t.project} />}
       {preview?.recent && <section>
         <h3>{t.recent}</h3>
         <ul>{preview.recent.map((item) => <li key={item.id}>
@@ -192,7 +229,7 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
         <label>{t.text}<textarea aria-label={t.text} required={!draft.project} maxLength={memoryTextLimit} rows={3}
           value={draft.text} onChange={(event) => change({ text: event.target.value })} /></label>
         {draft.project && projectFields.map((key, index) => <label key={key}>{t.project[index]}
-          <textarea aria-label={t.project[index]} required={key === 'goal'} maxLength={projectFieldLimit} rows={2} value={draft.project?.[key] ?? ''}
+          <textarea aria-label={t.project[index]} maxLength={projectFieldLimit} rows={2} value={draft.project?.[key] ?? ''}
             onChange={(event) => change({ project: { ...(draft.project ?? blankProject()), [key]: event.target.value } })} />
         </label>)}
         {existing && <label><input type="checkbox" checked={draft.status === 'archived'}
@@ -249,9 +286,13 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
           {entry.project && <dl>{projectFields.map((key, index) => entry.project?.[key] && <div key={key}>
             <dt>{t.project[index]}</dt><dd>{entry.project[key]}</dd>
           </div>)}</dl>}
-          <p><small>{entry.source.kind === 'manual' ? t.manual : t.conversation} · {t.created} {date.format(entry.createdAt)}
+          <p><small>{entry.source.kind === 'manual' ? t.manual : entry.source.kind === 'onboarding' ? t.onboarded : t.conversation} · {t.created} {date.format(entry.createdAt)}
             {' · '}{t.updated} {date.format(entry.updatedAt)}</small></p>
           <div className="mansur-voice-controls">
+            <button className="bl-btn" type="button" disabled={busy} onClick={() => {
+              if (revisions?.id === entry.id) setRevisions(undefined)
+              else void action(async () => setRevisions({ id: entry.id, rows: await client.revisions(entry.id) }))
+            }}>{t.revisionHistory}</button>
             <button className="bl-btn" type="button" disabled={busy} onClick={() => begin(entry)}>{t.edit}</button>
             <button className="bl-btn" type="button" disabled={busy} onClick={() => {
               setDraft(null)
@@ -261,6 +302,15 @@ export function MemoryPanel({ locale, client, conversation, preview, close, open
               setError(undefined)
             }}>{t.remove}</button>
           </div>
+          {revisions?.id === entry.id && <div>
+            {!revisions.rows.length && <p>{t.noVersions}</p>}
+            {revisions.rows.map((revision) => <div key={revision.revision}>
+              <p>{date.format(revision.changedAt)} · {revision.draft.title}</p>
+              <p className="mansur-memory-content">{revision.draft.text}</p>
+              {revision.draft.project && <dl>{projectFields.map((key, index) => revision.draft.project?.[key] &&
+                <div key={key}><dt>{t.project[index]}</dt><dd>{revision.draft.project[key]}</dd></div>)}</dl>}
+            </div>)}
+          </div>}
         </article>)}
         <div className="mansur-voice-controls">
           {offset > 0 && <button type="button" className="bl-btn" onClick={() => setOffset(Math.max(0, offset - 20))}>{t.previousPage}</button>}

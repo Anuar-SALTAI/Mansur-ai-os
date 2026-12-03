@@ -1,4 +1,4 @@
-import type { MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemorySource } from '../shared/persistent-memory'
+import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
 import type { Transcribed, VoiceReport, VoiceSettings, VoiceTiming } from '../shared/voice'
@@ -60,9 +60,17 @@ export function conversationApi(token: string) {
       remove: async (entry: Pick<MemoryEntry, 'id' | 'revision'>, confirmed: boolean) => {
         await request(`/memory/${entry.id}`, token, { method: 'DELETE', body: JSON.stringify({ revision: entry.revision, confirmed }) })
       },
-      policy: async (policy: MemoryPolicy, confirmed: boolean) => (await request('/memory/policy', token, {
-        method: 'PUT', body: JSON.stringify({ ...policy, confirmed }),
+      policy: async (policy: MemoryPolicy, confirmed: boolean, autoConfirmed = false, speechConfirmed = false) => (await request('/memory/policy', token, {
+        method: 'PUT', body: JSON.stringify({ ...policy, confirmed, autoConfirmed, speechConfirmed }),
       })).json() as Promise<MemoryPolicy>,
+      onboarding: async (text: string) => (await request('/memory/onboarding', token, {
+        method: 'POST', body: JSON.stringify({ text }),
+      })).json() as Promise<MemoryActivity>,
+      resolve: async (ids: string[], accept: boolean, confirmed: boolean, sensitiveConfirmed: boolean) =>
+        (await request('/memory/proposals', token, {
+          method: 'POST', body: JSON.stringify({ ids, accept, confirmed, sensitiveConfirmed }),
+        })).json() as Promise<{ processed: number; saved: number }>,
+      revisions: async (id: string) => (await request(`/memory/${id}/revisions`, token)).json() as Promise<MemoryRevision[]>,
       dialogue: async (id: string, enabled: boolean) => (await request(`/conversations/${id}/memory`, token, {
         method: 'PUT', body: JSON.stringify({ enabled }),
       })).json() as Promise<{ memoryEnabled: boolean }>,

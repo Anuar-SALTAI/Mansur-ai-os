@@ -1,4 +1,4 @@
-import { parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
+import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
 import { ApiError } from './api'
 import { MemoryPanel } from './ui/MemoryPanel'
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
@@ -54,7 +54,7 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview } | null>(null)
+  const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview; batchId?: string } | null>(null)
   const [memoryError, setMemoryError] = useState<ErrorCode>()
   const [memoryPending, setMemoryPending] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
@@ -189,11 +189,11 @@ export default function App() {
           voice.beginModelTiming()
           const ok = await chat.send(text, false, {
             voiceSession: result.session, originalTranscript: result.text, handsFree: true, voiceTiming: voice.previousTiming(), onTiming: voice.modelTiming, language: result.languages.length === 1 ? result.languages[0] : undefined,
-            onCompleted: (target) => {
+            onCompleted: (target, canSpeak) => {
               // The server emits completion after the reply and charge are committed.
               // Start TTS while the UI refreshes history and usage.
               if (!controller.signal.aborted && !document.hidden) {
-                reply.playing = pausedRef.current ? Promise.resolve(true) : voice.speak(target, true, true)
+                reply.playing = pausedRef.current || !canSpeak ? Promise.resolve(true) : voice.speak(target, true, true)
               }
             },
           })
@@ -277,11 +277,11 @@ export default function App() {
     event.preventDefault()
     const text = draft.trim()
     if (!text || chat.busy || memoryPending || capturing || session.current) return
-    if (parseMemoryCommand(text)) {
+    if (parseMemoryCommand(text) && !memoryQuestion(text)) {
       void previewMemory(text)
       return
     }
-    if (!canSend) return
+    if (!canSend && !memoryQuestion(text)) return
     follow.current = true
     setDraft('')
     setCloudConsent(false)
@@ -383,6 +383,13 @@ export default function App() {
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
               {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
+              {chat.memoryActivity && <div className="mansur-voice-controls" role="status">
+                {chat.memoryActivity.saved > 0 && <span>{locale === 'ru' ? 'Сохранено в память' : 'Жадқа сақталды'} · {chat.memoryActivity.saved}</span>}
+                {chat.memoryActivity.proposed > 0 && <button className="bl-btn" type="button" disabled={handsFree || capturing}
+                  onClick={() => { setMemoryPanel({ batchId: chat.memoryActivity?.batchId }); chat.clearMemoryActivity() }}>
+                  {locale === 'ru' ? 'Проверить предложения памяти' : 'Жад ұсыныстарын тексеру'} · {chat.memoryActivity.proposed}
+                </button>}
+              </div>}
               <form className="mansur-compose" onSubmit={send}>
                 <label htmlFor="message">{t.message}</label>
                 <textarea id="message" rows={2} value={draft} maxLength={MAX_MESSAGE}
@@ -427,7 +434,7 @@ export default function App() {
                 )}
                 {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
-                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft))}>{t.send}</button>}
+                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft) && !memoryQuestion(draft))}>{t.send}</button>}
                 {continuation && !active && <button type="button" className="bl-btn mansur-continue"
                   disabled={handsFree || chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
@@ -439,7 +446,7 @@ export default function App() {
       {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} handsFree={handsFree} paused={paused}
         onToggleMic={() => lockMic(!micLocked)} onTogglePause={togglePause} onBeforeSave={() => stopHandsFree()}
         close={() => setVoiceOpen(false)} />}
-      {memoryPanel && chat.memory && <MemoryPanel locale={locale} client={chat.memory} conversation={id} preview={memoryPanel.preview}
+      {memoryPanel && chat.memory && <MemoryPanel locale={locale} client={chat.memory} conversation={id} preview={memoryPanel.preview} batchId={memoryPanel.batchId}
         close={() => setMemoryPanel(null)} openDialogue={(target) => {
           voice.reset()
           setVoiceDraft(null)
