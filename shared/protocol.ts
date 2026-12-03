@@ -63,6 +63,11 @@ export type ErrorCode = TurnError
   | 'voice_length'
   | 'voice_empty'
   | 'voice_session'
+  | 'memory_secret'
+  | 'memory_conflict'
+  | 'memory_limit'
+  | 'memory_command'
+  | 'memory_consent'
 
 export type Conversation = {
   id: string
@@ -70,6 +75,7 @@ export type Conversation = {
   updatedAt: number
   model: string
   cloudTextAllowed: boolean
+  memoryEnabled: boolean
 }
 
 export type ConversationPage = { conversations: Conversation[]; hasOlder: boolean }
@@ -83,10 +89,11 @@ export type Turn = {
   error: TurnError | null
   continuedFrom: string | null
   originalTranscript?: string | null
+  memoryIsolated?: boolean
 }
 
-export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output'> | undefined): boolean {
-  return Boolean(turn && (turn.status === 'failed' || turn.status === 'cancelled' || turn.status === 'interrupted')
+export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output' | 'memoryIsolated'> | undefined): boolean {
+  return Boolean(turn && !turn.memoryIsolated && (turn.status === 'failed' || turn.status === 'cancelled' || turn.status === 'interrupted')
     && turn.error !== 'provider_filtered' && turn.output.trim())
 }
 
@@ -115,7 +122,7 @@ export type Settings = {
 }
 
 export type TurnEvent = (
-  | { type: 'started' }
+  | { type: 'started'; memoryIsolated?: true }
   | { type: 'delta'; delta: string }
   | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null }
 ) & { conversationId: string; turnId: string }

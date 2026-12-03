@@ -1,5 +1,8 @@
+import { parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
+import { ApiError } from './api'
+import { MemoryPanel } from './ui/MemoryPanel'
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
-import { canContinue, continuationText, MAX_MESSAGE, MOCK_MODEL, type Locale, type Turn } from '../shared/protocol'
+import { canContinue, continuationText, MAX_MESSAGE, MOCK_MODEL, type ErrorCode, type Locale, type Turn } from '../shared/protocol'
 import { copy, errors, statusText } from './i18n'
 import { Scene } from './scene/Scene'
 import { useStore } from './store'
@@ -51,6 +54,9 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview } | null>(null)
+  const [memoryError, setMemoryError] = useState<ErrorCode>()
+  const [memoryPending, setMemoryPending] = useState(false)
   const [voiceOpen, setVoiceOpen] = useState(false)
   const [voiceDraft, setVoiceDraft] = useState<{ session: string; language?: Locale; originalTranscript: string } | null>(null)
   const [cloudConsent, setCloudConsent] = useState(false)
@@ -250,10 +256,32 @@ export default function App() {
     setPassword('')
   }
 
+  async function previewMemory(text: string) {
+    if (!chat.memory || memoryPending) return
+    setMemoryPending(true)
+    setMemoryError(undefined)
+    try {
+      const preview = await chat.memory.preview(text, id)
+      setMemoryPanel({ preview })
+      setDraft((current) => current.trim() === text ? '' : current)
+      setVoiceDraft(null)
+      setCloudConsent(false)
+    } catch (reason) {
+      setMemoryError(reason instanceof ApiError ? reason.code : 'connection_lost')
+    } finally {
+      setMemoryPending(false)
+    }
+  }
+
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || chat.busy || !canSend || capturing || session.current) return
+    if (!text || chat.busy || memoryPending || capturing || session.current) return
+    if (parseMemoryCommand(text)) {
+      void previewMemory(text)
+      return
+    }
+    if (!canSend) return
     follow.current = true
     setDraft('')
     setCloudConsent(false)
@@ -288,6 +316,7 @@ export default function App() {
               <label htmlFor="local-password">{t.password}</label>
               <input id="local-password" type="password" autoComplete="off" autoFocus value={password}
                 maxLength={256} required disabled={chat.busy} onChange={(event) => setPassword(event.target.value)} />
+              {memoryError && <p className="mansur-error" role="alert">{errors[locale][memoryError]}</p>}
               {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
               <button className="mansur-primary" disabled={chat.busy || !password} type="submit">
                 {chat.busy ? t.authenticating : t.login}
@@ -349,7 +378,7 @@ export default function App() {
                   onClick={() => { follow.current = false; void chat.olderTurns() }}>{t.more}</button>}
                 {(!chat.detail?.turns.length && !active) && <p className="mansur-empty">{t.emptyDialog}</p>}
                 {chat.detail?.turns.map((turn) => <TurnPair key={turn.id} turn={turn} locale={locale}
-                  onSpeak={!handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
+                  onSpeak={!turn.memoryIsolated && !handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
@@ -357,7 +386,8 @@ export default function App() {
               <form className="mansur-compose" onSubmit={send}>
                 <label htmlFor="message">{t.message}</label>
                 <textarea id="message" rows={2} value={draft} maxLength={MAX_MESSAGE}
-                  disabled={deleting || capturing || handsFree} onChange={(event) => {
+                  disabled={deleting || capturing || handsFree || memoryPending} onChange={(event) => {
+                    setMemoryError(undefined)
                     setDraft(event.target.value)
                     setCloudConsent(false)
                   }} />
@@ -397,7 +427,7 @@ export default function App() {
                 )}
                 {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
-                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || !draft.trim() || !canSend}>{t.send}</button>}
+                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft))}>{t.send}</button>}
                 {continuation && !active && <button type="button" className="bl-btn mansur-continue"
                   disabled={handsFree || chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
@@ -409,8 +439,18 @@ export default function App() {
       {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} handsFree={handsFree} paused={paused}
         onToggleMic={() => lockMic(!micLocked)} onTogglePause={togglePause} onBeforeSave={() => stopHandsFree()}
         close={() => setVoiceOpen(false)} />}
+      {memoryPanel && chat.memory && <MemoryPanel locale={locale} client={chat.memory} conversation={id} preview={memoryPanel.preview}
+        close={() => setMemoryPanel(null)} openDialogue={(target) => {
+          voice.reset()
+          setVoiceDraft(null)
+          setDraft('')
+          setCloudConsent(false)
+          setMemoryPanel(null)
+          void chat.open(target)
+        }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
+        onMemory={chat.memory ? () => { setSettingsOpen(false); setMemoryPanel({}) } : undefined}
         onCreate={async (nextModel, consent) => {
           const created = await chat.create(nextModel, consent)
           if (created) {

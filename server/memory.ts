@@ -4,6 +4,8 @@ import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, ty
 import { defaultVoice, sttConsent, ttsConsent, type VoiceSettings, type VoiceStage } from '../shared/voice.ts'
 import { Billing, billingMigration, type Reservation, type Settlement } from './billing.ts'
 import { publicReply } from './public-reply.ts'
+import { PersistentMemory, persistentMemoryMigration } from './persistent-memory.ts'
+import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import { CoreError } from './errors.ts'
 
 const migrations = [
@@ -50,25 +52,32 @@ const migrations = [
     PRIMARY KEY (owner_id, id), UNIQUE (owner_id, conversation_id, auto_for)
   );`,
   'ALTER TABLE turns ADD COLUMN original_transcript TEXT;',
+  persistentMemoryMigration,
 ]
-const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed'
-type ConversationRow = Omit<Conversation, 'cloudTextAllowed'> & { cloudTextAllowed: number }
+const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed, memory_enabled AS memoryEnabled'
+type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> & { cloudTextAllowed: number; memoryEnabled: number }
 
 function savedConversation(row: ConversationRow): Conversation {
-  return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1 }
+  return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1, memoryEnabled: row.memoryEnabled === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript'
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated'
+type TurnRow = Omit<Turn, 'memoryIsolated'> & { isolated: number }
+function savedTurn({ isolated, ...turn }: TurnRow): Turn {
+  return isolated ? { ...turn, memoryIsolated: true } : turn
+}
 const historyPage = 50
 const voiceDraftTtl = 30 * 60_000
 
 export class Memory {
   readonly #db: DatabaseSync
   readonly billing: Billing
+  readonly persistent: PersistentMemory
   readonly #voiceDrafts = new Map<string, { conversation: string; transcript: string; expires: number }>()
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
+    this.persistent = new PersistentMemory(this.#db)
     try {
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;')
       this.#transaction(() => {
@@ -112,7 +121,7 @@ export class Memory {
   }
 
   create(owner: string, model: string = MOCK_MODEL): Conversation {
-    const conversation = { id: randomUUID(), title: null, updatedAt: Date.now(), model, cloudTextAllowed: false }
+    const conversation = { id: randomUUID(), title: null, updatedAt: Date.now(), model, cloudTextAllowed: false, memoryEnabled: true }
     this.#db.prepare('INSERT INTO conversations (id, owner_id, updated_at, model) VALUES (?, ?, ?, ?)')
       .run(conversation.id, owner, conversation.updatedAt, model)
     return conversation
@@ -140,8 +149,8 @@ export class Memory {
       WHERE conversation_id = ? AND (? IS NULL OR sequence < (
         SELECT sequence FROM turns WHERE conversation_id = ? AND id = ?
       )) ORDER BY sequence DESC LIMIT ?`)
-      .all(id, before ?? null, id, before ?? null, historyPage + 1) as Turn[]
-    return { conversation, turns: turns.slice(0, historyPage).reverse().map((turn) => ({ ...turn, output: publicReply(turn.output) })), hasOlder: turns.length > historyPage }
+      .all(id, before ?? null, id, before ?? null, historyPage + 1) as TurnRow[]
+    return { conversation, turns: turns.slice(0, historyPage).reverse().map((turn) => savedTurn({ ...turn, output: publicReply(turn.output) })), hasOlder: turns.length > historyPage }
   }
 
   delete(owner: string, id: string): boolean {
@@ -182,7 +191,7 @@ export class Memory {
   voiceReply(owner: string, conversation: string, turn: string) {
     const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId FROM turns
       JOIN conversations ON turns.conversation_id = conversations.id
-      WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
+      WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed' AND turns.memory_isolated = 0`)
       .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null } | undefined
     if (!reply) throw new CoreError('not_found')
     return { ...reply, output: publicReply(reply.output) }
@@ -277,15 +286,42 @@ export class Memory {
     if (!allowed) throw new CoreError('cloud_consent')
   }
 
+  setDialogueMemory(owner: string, id: string, enabled: boolean) {
+    if (!this.#db.prepare('UPDATE conversations SET memory_enabled = ? WHERE owner_id = ? AND id = ?')
+      .run(+enabled, owner, id).changes) throw new CoreError('not_found')
+    return { memoryEnabled: enabled }
+  }
+
+  memorySource(owner: string, conversation: string, turnId?: string) {
+    return this.#db.prepare(`SELECT t.id, t.input FROM turns t JOIN conversations c ON c.id = t.conversation_id
+      WHERE c.owner_id = ? AND c.id = ? AND (? IS NULL OR t.id = ?) AND t.status = 'completed'
+      AND t.memory_isolated = 0 ORDER BY t.sequence DESC LIMIT 1`)
+      .get(owner, conversation, turnId ?? null, turnId ?? null) as { id: string; input: string } | undefined
+  }
+
+  requireMemoryAccess(owner: string, conversation: string, records: readonly MemoryEntry[], cloud: boolean) {
+    const policy = this.persistent.policy(owner)
+    if (!policy.enabled || !this.find(owner, conversation)?.memoryEnabled || (cloud && !policy.cloudAllowed)) {
+      throw new CoreError('memory_consent')
+    }
+    for (const record of records) {
+      const current = this.persistent.get(owner, record.id)
+      if (current?.revision !== record.revision || current.status !== 'confirmed' || (cloud && !current.cloudAllowed)) {
+        throw new CoreError('memory_consent')
+      }
+    }
+  }
+
   getTurn(conversationId: string, turnId: string): Turn | undefined {
-    return this.#db.prepare(`SELECT ${turnFields} FROM turns WHERE conversation_id = ? AND id = ?`)
-      .get(conversationId, turnId) as Turn | undefined
+    const row = this.#db.prepare(`SELECT ${turnFields} FROM turns WHERE conversation_id = ? AND id = ?`)
+      .get(conversationId, turnId) as TurnRow | undefined
+    return row && savedTurn(row)
   }
 
   requireContinuation(conversationId: string, turnId: string) {
     const latest = this.#db.prepare(`SELECT ${turnFields} FROM turns
-      WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 1`).get(conversationId) as Turn | undefined
-    if (latest?.id !== turnId || !canContinue(latest)) throw new CoreError('continuation_unavailable')
+      WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 1`).get(conversationId) as TurnRow | undefined
+    if (latest?.id !== turnId || !canContinue(savedTurn(latest))) throw new CoreError('continuation_unavailable')
   }
 
   checkpoint(conversationId: string, turnId: string, output: string) {
@@ -294,13 +330,14 @@ export class Memory {
   }
 
   start(owner: string, conversationId: string, turnId: string, input: string, locale: Locale, personaVersion: string,
-    { reservation, confirmed = false, continuedFrom, voiceSession }: {
-      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string
+    { reservation, confirmed = false, continuedFrom, voiceSession, records = [] }: {
+      reservation?: Reservation; confirmed?: boolean; continuedFrom?: string; voiceSession?: string; records?: readonly MemoryEntry[]
     } = {}) {
     const charged = this.#transaction(() => {
       if (this.getTurn(conversationId, turnId)) throw new CoreError('conflict')
       // The policy may have changed while the provider counted tokens.
       if (reservation) this.requireCloudConsent(owner, conversationId, confirmed)
+      if (records.length) this.requireMemoryAccess(owner, conversationId, records, Boolean(reservation))
       if (continuedFrom) this.requireContinuation(conversationId, continuedFrom)
       const original = voiceSession ? this.requireVoiceSession(owner, conversationId, voiceSession) : undefined
       if (voiceSession) {
@@ -313,9 +350,9 @@ export class Memory {
         title = coalesce(title, ?), updated_at = ? WHERE id = ? AND owner_id = ?`)
         .run(Array.from(input.replace(/\s+/g, ' ')).slice(0, 72).join(''), Date.now(), conversationId, owner)
       if (touched.changes !== 1) throw new Error('conversation_scope')
-      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group, original_transcript)
-        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`)
-        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null, original ?? null)
+      this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version, continued_from, voice_group, original_transcript, memory_isolated)
+        VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`)
+        .run(turnId, conversationId, input, locale, personaVersion, continuedFrom ?? null, voiceSession ?? null, original ?? null, records.length ? 1 : 0)
       return chargeId
     })
     if (voiceSession) this.#voiceDrafts.delete(owner + ':' + voiceSession)
@@ -333,7 +370,7 @@ export class Memory {
 
   context(conversationId: string) {
     const turns = this.#db.prepare(`SELECT input, output, status, error FROM turns WHERE conversation_id = ?
-      AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY sequence DESC LIMIT 12`)
+      AND memory_isolated = 0 AND status IN ('completed', 'failed', 'cancelled', 'interrupted') ORDER BY sequence DESC LIMIT 12`)
       .all(conversationId) as Pick<Turn, 'input' | 'output' | 'status' | 'error'>[]
     return turns.map((turn) => ({ ...turn, output: publicReply(turn.output) }))
   }

@@ -17,6 +17,7 @@ export function useChat(locale: Locale) {
   const client = useRef<Client | null>(null)
   const lock = useRef(false)
   const pending = useRef<Pending | null>(null)
+  const [memory, setMemory] = useState<Client['memory']>()
   const [voice, setVoice] = useState<Client['voice']>()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
@@ -45,6 +46,7 @@ export function useChat(locale: Locale) {
       if (code === 'unauthorized' || !client.current) {
         client.current = null
         setVoice(undefined)
+        setMemory(undefined)
         setSettings(null)
         setHistory(emptyHistory)
         setDetail(null)
@@ -79,6 +81,7 @@ export function useChat(locale: Locale) {
     const thread = selected ? await api.detail(selected.id) : null
     client.current = api
     setVoice(api.voice)
+    setMemory(api.memory)
     setPhase('boot')
     setSettings(configuration)
     setHistory(page)
@@ -144,7 +147,10 @@ export function useChat(locale: Locale) {
     try {
       await api.stream(id, turnId, text, language, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
-        if (event.type === 'started') current.started = true
+        if (event.type === 'started') {
+          current.started = true
+          if (event.memoryIsolated) turn = { ...turn, memoryIsolated: true }
+        }
         if (event.type === 'delta') {
           firstTextMs ??= performance.now() - startedAt
           setPhase('speaking')
@@ -154,7 +160,7 @@ export function useChat(locale: Locale) {
         setActive(turn)
       }, continuedFrom, voiceSession, handsFree, voiceTiming)
       const finalTurn = turn
-      if (finalTurn.status === 'completed') {
+      if (finalTurn.status === 'completed' && !finalTurn.memoryIsolated) {
         const target = { conversation: id, turn: turnId }
         if (onCompleted) onCompleted(target)
         else setNewReply(target)
@@ -230,6 +236,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, memory, newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
 }

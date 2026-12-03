@@ -289,7 +289,10 @@ test('migration upgrades the v0.2 schema without loss of text, settings or confi
   baseline.close()
 
   const old = new DatabaseSync(filename)
-  old.exec(`DROP INDEX charge_group; ALTER TABLE model_charges DROP COLUMN group_id;
+  old.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
+    DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
+    ALTER TABLE conversations DROP COLUMN memory_enabled; ALTER TABLE turns DROP COLUMN memory_isolated;
+    DROP INDEX charge_group; ALTER TABLE model_charges DROP COLUMN group_id;
     ALTER TABLE model_charges DROP COLUMN stage; ALTER TABLE turns DROP COLUMN voice_group; ALTER TABLE turns DROP COLUMN original_transcript;
     DROP TABLE voice_settings; DROP TABLE voice_operations; PRAGMA user_version = 4;`)
   old.close()

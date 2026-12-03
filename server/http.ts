@@ -20,6 +20,9 @@ const consentPath = new RegExp(`^${API}/conversations/(${ID})/cloud-consent$`)
 const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
 const cancelPath = new RegExp(`^${API}/conversations/(${ID})/turns/(${ID})/cancel$`)
 
+const memoryPath = new RegExp(`^${API}/memory/(${ID})$`)
+const dialogueMemoryPath = new RegExp(`^${API}/conversations/(${ID})/memory$`)
+
 const securityHeaders = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -36,6 +39,7 @@ const statusByError: Record<ErrorCode, number> = {
   provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
   provider_connection: 502, provider_filtered: 502, provider_message_limit: 502, output_token_limit: 502,
   continuation_unavailable: 409, connection_lost: 503, provider_quota: 502, provider_model: 502,
+  memory_secret: 400, memory_conflict: 409, memory_limit: 409, memory_command: 409, memory_consent: 403,
   voice_disabled: 403, voice_consent: 403, voice_audio: 400, voice_length: 400, voice_empty: 400, voice_session: 409,
   budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
 }
@@ -221,6 +225,46 @@ export function integrationApi(options: {
       }
     }
     const core = options.core()
+    const memoryRoot = API + '/memory'
+    if (url.pathname === memoryRoot) {
+      if (method === 'GET') {
+        const conversation = url.searchParams.get('conversation') ?? undefined
+        if (conversation !== undefined && !isId.test(conversation)) throw new CoreError('invalid_request')
+        const offset = url.searchParams.get('offset') ?? '0'
+        if (!/^\d{1,4}$/u.test(offset)) throw new CoreError('invalid_request')
+        return json(res, 200, core.memoryPage(principal, { text: url.searchParams.get('q') ?? '',
+          category: url.searchParams.get('category') ?? undefined, offset: Number(offset), conversation }))
+      }
+      if (method === 'POST') return json(res, 201, core.saveMemory(principal, await body(req)))
+    }
+    if (url.pathname === memoryRoot + '/export' && method === 'GET') {
+      res.setHeader('Content-Disposition', 'attachment; filename="mansur-memory.json"')
+      return json(res, 200, core.exportMemory(principal))
+    }
+    if (url.pathname === memoryRoot + '/policy' && method === 'PUT') {
+      return json(res, 200, core.setMemoryPolicy(principal, await body(req)))
+    }
+    if (url.pathname === memoryRoot + '/command' && method === 'POST') {
+      const { text, conversation } = await body(req)
+      if (typeof text !== 'string' || text.length > MAX_MESSAGE ||
+        (conversation !== undefined && (typeof conversation !== 'string' || !isId.test(conversation)))) {
+        throw new CoreError('invalid_request')
+      }
+      return json(res, 200, core.memoryPreview(principal, text, conversation))
+    }
+    const memoryEntry = memoryPath.exec(url.pathname)
+    if (memoryEntry && method === 'PUT') return json(res, 200, core.saveMemory(principal, await body(req), memoryEntry[1]))
+    if (memoryEntry && method === 'DELETE') {
+      core.deleteMemory(principal, memoryEntry[1], await body(req))
+      res.writeHead(204).end()
+      return
+    }
+    const dialogueMemory = dialogueMemoryPath.exec(url.pathname)
+    if (dialogueMemory && method === 'PUT') {
+      const { enabled } = await body(req)
+      if (typeof enabled !== 'boolean') throw new CoreError('invalid_request')
+      return json(res, 200, core.setDialogueMemory(principal, dialogueMemory[1], enabled))
+    }
     if (method === 'GET' && url.pathname === API + '/provider') {
       json(res, 200, core.providerStatus(principal))
       return

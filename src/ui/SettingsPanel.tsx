@@ -10,13 +10,14 @@ function units(value: string, decimals: number) {
 }
 
 export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
-  onDialogueConsent, onReplyProfile, onLimits, onReconcile }: {
+  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory }: {
   locale: Locale
   model: string
   settings: Settings
   busy: boolean
   error: ErrorCode | null
   onClose: () => void
+  onMemory?: () => void
   onCreate: (model: string, consent: boolean) => Promise<void>
   dialogueConsent: boolean
   onConsentMode: (mode: CloudConsentMode, confirmed: boolean) => Promise<boolean>
@@ -87,6 +88,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
         <button type="button" className="bl-btn" onClick={() => dialog.current?.close()}>{t.closeSettings}</button>
       </header>
       <div className="mansur-model-content">
+        {onMemory && <button className="bl-btn" type="button" onClick={onMemory}>{t.memorySettings}</button>}
         <dl className="mansur-model-grid">
           <dt>{t.currentProvider}</dt><dd>{model === MOCK_MODEL ? 'MockProvider' : 'OpenAI'}</dd>
           <dt>{t.currentModel}</dt><dd>{model}</dd>
