@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { request } from 'node:http'
 import { test, type TestContext } from 'node:test'
@@ -14,6 +13,7 @@ import { MockProvider } from '../server/providers/mock.ts'
 import { OpenAIProvider } from '../server/providers/openai.ts'
 import { ModelRouter, type CloudRoute } from '../server/providers/router.ts'
 import type { ModelProvider } from '../server/providers/model.ts'
+import { closeTestServer, TestMemory, tempDirectory } from './fixtures/resources.ts'
 
 const passphrase = 'synthetic local passphrase'
 async function budgetRefusal(result: Response | undefined) {
@@ -35,27 +35,39 @@ async function fixture(t: TestContext, {
   path = ':memory:', provider = fake, timeout = 2000, cloud = [],
 }: { path?: string; provider?: ModelProvider; timeout?: number; cloud?: CloudRoute[] } = {}) {
   const memory = new Memory(path)
-  memory.recoverInterrupted()
-  const audit: string[] = []
-  const core = new MansurCore(memory, new ModelRouter(provider, cloud), timeout)
-  const server = integrationApi({ core: () => core, password: passphrase, audit: (event) => audit.push(event) })
-  server.listen(0, HOST)
-  await once(server, 'listening')
-  const address = server.address()
-  assert.ok(address && typeof address !== 'string')
-  assert.equal(address.address, HOST)
-  const origin = `http://${HOST}:${address.port}`
-  let open = true
-  const close = async () => {
-    if (!open) return
-    open = false
-    const closed = once(server, 'close')
-    server.close()
-    server.closeAllConnections()
-    await closed
-    memory.close()
-  }
+  let core: MansurCore | undefined
+  let server: ReturnType<typeof integrationApi> | undefined
+  let closing: Promise<void> | undefined
+  const close = () => closing ??= (async () => {
+    try {
+      if (server) await closeTestServer(server)
+    } finally {
+      try {
+        await core?.stop()
+      } finally {
+        memory.close()
+      }
+    }
+  })()
   t.after(close)
+
+  const audit: string[] = []
+  let address
+  try {
+    memory.recoverInterrupted()
+    const instance = new MansurCore(memory, new ModelRouter(provider, cloud), timeout)
+    core = instance
+    server = integrationApi({ core: () => instance, password: passphrase, audit: (event) => audit.push(event) })
+    server.listen(0, HOST)
+    await once(server, 'listening')
+    address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    assert.equal(address.address, HOST)
+  } catch (error) {
+    await close()
+    throw error
+  }
+  const origin = `http://${HOST}:${address.port}`
 
   async function call(pathname: string, options: { method?: string; body?: unknown; token?: string; from?: string } = {}) {
     const headers = new Headers()
@@ -83,7 +95,7 @@ async function fixture(t: TestContext, {
   const send = (token: string, id: string, turnId: string, text = message, cloudConsent = false) =>
     call(`/conversations/${id}/turns`, { method: 'POST', token, body: { turnId, text, locale: 'ru', cloudConsent } })
 
-  return { call, signIn, create, send, close, address, audit }
+  return { call, signIn, create, send, close, address, audit, [Symbol.asyncDispose]: close }
 }
 
 function events(text: string): TurnEvent[] {
@@ -200,15 +212,14 @@ test('cancellation discards late output and releases the next dialogue', async (
 })
 
 test('history survives restart and deletion removes the conversation and its turns', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mansur-test-'))
-  const path = join(dir, 'memory.sqlite')
-  t.after(() => rmSync(dir, { force: true, recursive: true }))
-  const first = await fixture(t, { path })
+  using dir = tempDirectory('mansur-test-')
+  const path = join(dir.path, 'memory.sqlite')
+  await using first = await fixture(t, { path })
   const token = await first.signIn()
   const id = await first.create(token)
   assert.match(await (await first.send(token, id, randomUUID())).text(), /Часть 2/)
   await first.close()
-  const second = await fixture(t, { path })
+  await using second = await fixture(t, { path })
   const newToken = await second.signIn()
   assert.equal((await second.call('/conversations', { token })).status, 401)
   const list = await (await second.call('/conversations', { token: newToken })).json() as ConversationPage
@@ -219,9 +230,8 @@ test('history survives restart and deletion removes the conversation and its tur
   assert.equal((await second.call(`/conversations/${id}`, { method: 'DELETE', token: newToken })).status, 204)
   assert.equal((await second.call(`/conversations/${id}`, { token: newToken })).status, 404)
   await second.close()
-  const memory = new Memory(path)
+  using memory = new TestMemory(path)
   assert.equal(memory.getTurn(id, history.turns[0].id), undefined)
-  memory.close()
 })
 
 test('restart marks active turns interrupted and releases their slot', () => {
@@ -425,8 +435,8 @@ test('unpriced routes and disabled OpenAI block calls; authenticated limits can 
 })
 
 test('concurrent connections cannot exceed the budget; the committed reservation precedes generation', async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'mansur-finance-'))
-  const path = join(directory, 'history.sqlite')
+  using directory = tempDirectory('mansur-finance-')
+  const path = join(directory.path, 'history.sqlite')
   const countsReady = Promise.withResolvers<void>()
   const complete = Promise.withResolvers<void>()
   let counts = 0
@@ -441,9 +451,8 @@ test('concurrent connections cannot exceed the budget; the committed reservation
     await complete.promise
     return completion(luna)
   })
-  const a = await fixture(t, { path, cloud })
-  const b = await fixture(t, { path, cloud })
-  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  await using a = await fixture(t, { path, cloud })
+  await using b = await fixture(t, { path, cloud })
   const ta = await a.signIn()
   const tb = await b.signIn()
   const limits = { requestCents: 1, dayCents: 1, monthCents: 1 }
@@ -465,6 +474,7 @@ test('concurrent connections cannot exceed the budget; the committed reservation
     complete.resolve()
     await replies.find((reply) => reply.status === 200)?.text()
   } finally {
+    countsReady.resolve()
     complete.resolve()
   }
 })
@@ -648,43 +658,33 @@ test('standing consent is explicit, revocable, and preserves local isolation and
 })
 
 test('saved dialogue and standing consent survive restart without broadening either scope', async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'mansur-consent-'))
-  const path = join(directory, 'history.sqlite')
+  using directory = tempDirectory('mansur-consent-')
+  const path = join(directory.path, 'history.sqlite')
   const cloud = localOpenAI(async (url) => String(url).endsWith('/input_tokens') ? tokenCount() : completion(luna))
-  const firstServer = await fixture(t, { path, cloud })
-  try {
-    const firstToken = await firstServer.signIn()
-    const first = await cloudConversation(firstServer, firstToken)
-    const second = await cloudConversation(firstServer, firstToken)
-    assert.equal((await consentMode(firstServer, firstToken, 'per-conversation')).status, 200)
-    assert.equal((await dialogueConsent(firstServer, firstToken, first.id, true)).status, 200)
-    await firstServer.close()
+  await using firstServer = await fixture(t, { path, cloud })
+  const firstToken = await firstServer.signIn()
+  const first = await cloudConversation(firstServer, firstToken)
+  const second = await cloudConversation(firstServer, firstToken)
+  assert.equal((await consentMode(firstServer, firstToken, 'per-conversation')).status, 200)
+  assert.equal((await dialogueConsent(firstServer, firstToken, first.id, true)).status, 200)
+  await firstServer.close()
 
-    const secondServer = await fixture(t, { path, cloud })
-    try {
-      const token = await secondServer.signIn()
-      const configuration = await (await secondServer.call('/settings', { token })).json() as Settings
-      assert.equal(configuration.cloudConsentMode, 'per-conversation')
-      assert.match(await (await secondServer.send(token, first.id, randomUUID())).text(), /"status":"completed"/)
-      assert.equal((await secondServer.send(token, second.id, randomUUID())).status, 403)
-      assert.equal((await consentMode(secondServer, token, 'always', true)).status, 200)
-    } finally {
-      await secondServer.close()
-    }
-    const thirdServer = await fixture(t, { path, cloud })
-    try {
-      const token = await thirdServer.signIn()
-      const configuration = await (await thirdServer.call('/settings', { token })).json() as Settings
-      assert.equal(configuration.cloudConsentMode, 'always')
-      assert.equal(configuration.billing.month.costNanos, 28450)
-      assert.match(await (await thirdServer.send(token, second.id, randomUUID())).text(), /"status":"completed"/)
-    } finally {
-      await thirdServer.close()
-    }
-  } finally {
-    await firstServer.close()
-    rmSync(directory, { recursive: true, force: true })
+  {
+    await using secondServer = await fixture(t, { path, cloud })
+    const token = await secondServer.signIn()
+    const configuration = await (await secondServer.call('/settings', { token })).json() as Settings
+    assert.equal(configuration.cloudConsentMode, 'per-conversation')
+    assert.match(await (await secondServer.send(token, first.id, randomUUID())).text(), /"status":"completed"/)
+    assert.equal((await secondServer.send(token, second.id, randomUUID())).status, 403)
+    assert.equal((await consentMode(secondServer, token, 'always', true)).status, 200)
   }
+
+  await using thirdServer = await fixture(t, { path, cloud })
+  const token = await thirdServer.signIn()
+  const configuration = await (await thirdServer.call('/settings', { token })).json() as Settings
+  assert.equal(configuration.cloudConsentMode, 'always')
+  assert.equal(configuration.billing.month.costNanos, 28450)
+  assert.match(await (await thirdServer.send(token, second.id, randomUUID())).text(), /"status":"completed"/)
 })
 
 test('revocation during token counting prevents generation and leaves no reservation', async (t) => {

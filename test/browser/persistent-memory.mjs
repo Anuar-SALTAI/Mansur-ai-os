@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MansurCore } from '../../server/core.ts'
 import { HOST, integrationApi, staticFiles } from '../../server/http.ts'
-import { Memory } from '../../server/memory.ts'
 import { ModelRouter } from '../../server/providers/router.ts'
 import { MockProvider } from '../../server/providers/mock.ts'
+import { closeTestServer, TestMemory, tempDirectory } from '../fixtures/resources.ts'
 
 const { chromium } = await import(process.env.MANSUR_TEST_PLAYWRIGHT ?? 'playwright')
-const directory = await mkdtemp(join(tmpdir(), 'mansur-memory-browser-'))
-const storage = new Memory(join(directory, 'memory.sqlite'))
+using directory = tempDirectory('mansur-memory-browser-')
+using storage = new TestMemory(join(directory.path, 'memory.sqlite'))
 const core = new MansurCore(storage, new ModelRouter(new MockProvider()))
 const passphrase = 'synthetic-memory-browser-fixture'
 const http = integrationApi({ core: () => core, files: staticFiles(fileURLToPath(new URL('../../dist', import.meta.url))), password: passphrase })
@@ -136,12 +135,13 @@ try {
   assert.deepEqual(external, [])
   console.log('1366×768 Chromium: bilingual local commands, project recall across conversations, permissions, edit, JSON export and confirmed deletion')
 } finally {
-  await browser?.close()
-  const closed = once(http, 'close')
-  http.close()
-  http.closeAllConnections()
-  await closed
-  await core.stop()
-  storage.close()
-  await rm(directory, { recursive: true, force: true })
+  try {
+    await browser?.close()
+  } finally {
+    try {
+      await closeTestServer(http)
+    } finally {
+      await core.stop()
+    }
+  }
 }

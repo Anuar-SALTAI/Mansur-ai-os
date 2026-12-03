@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
@@ -12,8 +11,9 @@ import { guardMemoryClaim } from '../server/memory-reply.ts'
 import { Memory } from '../server/memory.ts'
 import type { MeteredProvider, ModelRequest } from '../server/providers/model.ts'
 import { ModelRouter } from '../server/providers/router.ts'
-import { parseMemoryCommand } from '../shared/persistent-memory.ts'
+import { parseMemoryCommand, type MemoryEntry } from '../shared/persistent-memory.ts'
 import { defaultVoice } from '../shared/voice.ts'
+import { TestMemory, tempDirectory } from './fixtures/resources.ts'
 
 const owner = { userId: 'local-owner', deviceId: 'loopback', channel: 'local-web' } as const
 const userId = owner.userId
@@ -68,22 +68,24 @@ test('bilingual memory commands only create local previews, resolve provenance a
   assert.throws(() => core.memoryPreview(owner, 'Мен туралы не білесің?', conversation.id), { code: 'memory_consent' })
 })
 
-test('SQLite restart, bilingual FTS, project state, conflict resolution and physical index deletion', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mansur-persistent-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const file = join(dir, 'memory.sqlite')
-  const first = new Memory(file)
-  const made = makeCore(first).saveMemory(owner, {
-    ...valid, title: 'Сарыарқа', category: 'projects', text: 'Сәйкестендіру',
-    project: { goal: 'Ақпаратты реттеу', stage: 'Тестілеу', completed: 'Сұлба', decisions: 'SQLite таңдалды',
-      next: 'Тексеру нәтижесін жазу', issues: 'Тек жергілікті' },
-  })
-  makeCore(first).saveMemory(owner, valid)
-  makeCore(first).setMemoryPolicy(owner, { enabled: true, cloudAllowed: true, confirmed: true })
-  const foreign = first.persistent.save(guest.userId, { ...valid, title: 'Сарыарқа жасырын', text: 'OWNER_BOUNDARY' }, { kind: 'manual' })
-  first.close()
-  const storage = new Memory(file)
-  t.after(() => storage.close())
+test('SQLite restart, bilingual FTS, project state, conflict resolution and physical index deletion', async () => {
+  using dir = tempDirectory('mansur-persistent-')
+  const file = join(dir.path, 'memory.sqlite')
+  let made: MemoryEntry
+  let foreign: MemoryEntry
+  {
+    using first = new TestMemory(file)
+    const firstCore = makeCore(first)
+    made = firstCore.saveMemory(owner, {
+      ...valid, title: 'Сарыарқа', category: 'projects', text: 'Сәйкестендіру',
+      project: { goal: 'Ақпаратты реттеу', stage: 'Тестілеу', completed: 'Сұлба', decisions: 'SQLite таңдалды',
+        next: 'Тексеру нәтижесін жазу', issues: 'Тек жергілікті' },
+    })
+    firstCore.saveMemory(owner, valid)
+    firstCore.setMemoryPolicy(owner, { enabled: true, cloudAllowed: true, confirmed: true })
+    foreign = first.persistent.save(guest.userId, { ...valid, title: 'Сарыарқа жасырын', text: 'OWNER_BOUNDARY' }, { kind: 'manual' })
+  }
+  using storage = new TestMemory(file)
   const core = makeCore(storage)
   assert.equal(page(core).policy.cloudAllowed, true)
   assert.equal(page(core, 'САРЫАР').entries[0].id, made.id)
@@ -109,11 +111,11 @@ test('SQLite restart, bilingual FTS, project state, conflict resolution and phys
   assert.throws(() => core.deleteMemory(owner, next.id, { revision: next.revision, confirmed: false }), { code: 'memory_consent' })
   core.deleteMemory(owner, next.id, { revision: next.revision, confirmed: true })
   core.deleteMemory(owner, archived.id, { revision: archived.revision, confirmed: true })
-  const sql = new DatabaseSync(file)
-  try {
+  {
+    using sql = new DatabaseSync(file)
     assert.equal(sql.prepare("SELECT count(*) AS n FROM memory_fts WHERE memory_fts MATCH 'өзгерген'").get()?.n, 0)
     sql.exec("INSERT INTO memory_fts(memory_fts, rank) VALUES ('integrity-check', 1)")
-  } finally { sql.close() }
+  }
   const after = await turn(core, newThread, 'Сарыарқа жобасы')
   assert.equal(storage.getTurn(newThread, after)?.output, mockReply)
   assert.doesNotMatch(JSON.stringify(storage.context(newThread)), /Тексеру нәтижесін/)
@@ -233,49 +235,50 @@ test('HTTP memory management rejects unauthorized and cross-origin requests and 
   assert.equal((await exported.json() as { entries: unknown[] }).entries.length, 1)
 })
 
-test('migration on a schema-6 copy preserves dialogue, original transcript, voice settings, spend, and consent', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'mansur-memory-migration-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const baseline = join(dir, 'backup.sqlite')
-  const candidate = join(dir, 'candidate.sqlite')
-  const initial = new Memory(baseline)
-  const thread = initial.create(userId, 'gpt-6-luna').id
-  initial.setCloudConsentMode(userId, 'always')
-  initial.setReplyProfile(userId, 'detailed')
-  initial.setVoiceSettings(userId, { ...defaultVoice, language: 'kk', enabled: true, sensitivity: 'high' })
-  const appointment = randomUUID()
-  const operation = randomUUID()
-  initial.beginVoiceOperation(userId, thread, operation, 'stt', false, null)
-  initial.finishVoiceOperation(userId, thread, operation, 'ready', undefined, 'Түпнұсқа')
-  initial.start(userId, thread, appointment, 'Сохранённый диалог', 'ru', 'fixture', { voiceSession: operation,
-    reservation: { model: 'gpt-6-luna', tariffVersion: 'fixture', openedAt: Date.now(), maxNanos: 25000 } })
-  initial.finish(thread, appointment, 'Жауап', 'completed', null, { costNanos: 15000,
-    usage: { input: 20, output: 5, reasoning: 0, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0 } })
-  initial.close()
-  const old = new DatabaseSync(baseline)
-  old.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
-    DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
-    ALTER TABLE conversations DROP COLUMN memory_enabled; ALTER TABLE turns DROP COLUMN memory_isolated;
-    PRAGMA user_version = 6;`)
-  old.close()
+test('migration on a schema-6 copy preserves dialogue, original transcript, voice settings, spend, and consent', () => {
+  using dir = tempDirectory('mansur-memory-migration-')
+  const baseline = join(dir.path, 'backup.sqlite')
+  const candidate = join(dir.path, 'candidate.sqlite')
+  let thread: string
+  {
+    using initial = new TestMemory(baseline)
+    thread = initial.create(userId, 'gpt-6-luna').id
+    initial.setCloudConsentMode(userId, 'always')
+    initial.setReplyProfile(userId, 'detailed')
+    initial.setVoiceSettings(userId, { ...defaultVoice, language: 'kk', enabled: true, sensitivity: 'high' })
+    const appointment = randomUUID()
+    const operation = randomUUID()
+    initial.beginVoiceOperation(userId, thread, operation, 'stt', false, null)
+    initial.finishVoiceOperation(userId, thread, operation, 'ready', undefined, 'Түпнұсқа')
+    initial.start(userId, thread, appointment, 'Сохранённый диалог', 'ru', 'fixture', { voiceSession: operation,
+      reservation: { model: 'gpt-6-luna', tariffVersion: 'fixture', openedAt: Date.now(), maxNanos: 25000 } })
+    initial.finish(thread, appointment, 'Жауап', 'completed', null, { costNanos: 15000,
+      usage: { input: 20, output: 5, reasoning: 0, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0 } })
+  }
+  {
+    using old = new DatabaseSync(baseline)
+    old.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
+      DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
+      ALTER TABLE conversations DROP COLUMN memory_enabled; ALTER TABLE turns DROP COLUMN memory_isolated;
+      PRAGMA user_version = 6;`)
+  }
   copyFileSync(baseline, candidate)
-  const migrated = new Memory(candidate)
-  const core = makeCore(migrated)
-  assert.equal(core.detail(owner, thread).turns[0].output, 'Жауап')
-  assert.equal(core.detail(owner, thread).turns[0].originalTranscript, 'Түпнұсқа')
-  assert.equal(migrated.cloudConsentMode(userId), 'always')
-  assert.equal(migrated.replyProfile(userId), 'detailed')
-  assert.equal(migrated.voiceSettings(userId).sensitivity, 'high')
-  assert.equal(migrated.billing.report(userId).month.costNanos, 15000)
-  assert.deepEqual(page(core).policy, { enabled: true, cloudAllowed: false })
-  migrated.close()
-  const archived = new DatabaseSync(baseline, { readOnly: true })
-  const upgraded = new DatabaseSync(candidate, { readOnly: true })
-  try {
-    assert.equal(archived.prepare('PRAGMA user_version').get()?.user_version, 6)
-    assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, 7)
-    assert.equal(upgraded.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
-  } finally { archived.close(); upgraded.close() }
+  {
+    using migrated = new TestMemory(candidate)
+    const core = makeCore(migrated)
+    assert.equal(core.detail(owner, thread).turns[0].output, 'Жауап')
+    assert.equal(core.detail(owner, thread).turns[0].originalTranscript, 'Түпнұсқа')
+    assert.equal(migrated.cloudConsentMode(userId), 'always')
+    assert.equal(migrated.replyProfile(userId), 'detailed')
+    assert.equal(migrated.voiceSettings(userId).sensitivity, 'high')
+    assert.equal(migrated.billing.report(userId).month.costNanos, 15000)
+    assert.deepEqual(page(core).policy, { enabled: true, cloudAllowed: false })
+  }
+  using archived = new DatabaseSync(baseline, { readOnly: true })
+  using upgraded = new DatabaseSync(candidate, { readOnly: true })
+  assert.equal(archived.prepare('PRAGMA user_version').get()?.user_version, 6)
+  assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, 7)
+  assert.equal(upgraded.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
 })
 
 test('deleting a record cancels an active cloud request and keeps its unknown financial reserve', async (t) => {

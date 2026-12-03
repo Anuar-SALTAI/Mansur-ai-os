@@ -1,24 +1,22 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { MansurCore } from '../../server/core.ts'
 import { HOST, integrationApi, staticFiles } from '../../server/http.ts'
-import { Memory } from '../../server/memory.ts'
 import { ModelRouter } from '../../server/providers/router.ts'
 import { MockProvider } from '../../server/providers/mock.ts'
 import { VoiceSessionManager } from '../../server/voice/session.ts'
 import { pcmWave, SAMPLE_RATE } from '../../shared/voice.ts'
+import { closeTestServer, TestMemory, tempDirectory } from '../fixtures/resources.ts'
 
 const { chromium } = await import(process.env.MANSUR_TEST_PLAYWRIGHT ?? 'playwright')
-const directory = await mkdtemp(join(tmpdir(), 'mansur-browser-'))
-const database = join(directory, 'browser.sqlite')
+using directory = tempDirectory('mansur-browser-')
+const database = join(directory.path, 'browser.sqlite')
 const owner = 'local-owner'
 const password = 'synthetic-browser-passphrase'
-const memory = new Memory(database)
+using memory = new TestMemory(database)
 const calls = { stt: 0, llm: 0, tts: 0 }
 let promptTokens = 80
 const speech = []
@@ -407,12 +405,13 @@ try {
   assert.deepEqual(pageErrors, [])
   console.log('SQLite integrity, persisted settings, both locales, and 1366×768 browser layout passed')
 } finally {
-  await browser?.close()
-  const closed = once(http, 'close')
-  http.close()
-  http.closeAllConnections()
-  await closed
-  await Promise.all([core.stop(), voice.stop()])
-  memory.close()
-  await rm(directory, { recursive: true, force: true })
+  try {
+    await browser?.close()
+  } finally {
+    try {
+      await closeTestServer(http)
+    } finally {
+      try { await core.stop() } finally { await voice.stop() }
+    }
+  }
 }

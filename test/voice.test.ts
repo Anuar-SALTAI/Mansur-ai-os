@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
@@ -21,6 +19,7 @@ import { azureRate, openaiNanosPerSecond, voiceReservation } from '../server/voi
 import { duration } from '../server/voice/audio.ts'
 import { spokenText } from '../server/voice/text.ts'
 
+import { TestMemory, tempDirectory } from './fixtures/resources.ts'
 const owner: Principal = { userId: 'local-owner', deviceId: 'loopback', channel: 'local-web' }
 const sourceText = 'Микрофон сынағы. Проверка микрофона.'
 const wave = (seconds = 1) => Buffer.from(pcmWave(new Int16Array(seconds * SAMPLE_RATE).fill(120)))
@@ -232,118 +231,107 @@ test('STT, text and TTS share an atomic per-request budget and contribute separa
   await assert.rejects(manager.transcribe(owner, thread, randomUUID(), wave(), never), { code: 'budget_limit' })
 })
 
-test('provider network uncertainty survives restart, known auth rejection releases reserve', async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'mansur-voice-'))
-  t.after(() => rmSync(directory, { force: true, recursive: true }))
-  const filename = join(directory, 'test.sqlite')
-  const memory = new Memory(filename)
-  const thread = memory.create(owner.userId, 'mock').id
-  const manager = new VoiceSessionManager(memory, {
-    stt: { async transcribe(_wav, language) {
-      if (language === 'ru') throw new VoiceProviderError('provider_auth', true)
-      throw new VoiceProviderError('provider_connection')
-    } },
-  })
+test('provider network uncertainty survives restart, known auth rejection releases reserve', async () => {
+  using directory = tempDirectory('mansur-voice-')
+  const filename = join(directory.path, 'test.sqlite')
   const settings = { ...defaultVoice, enabled: true, stt: 'openai', audioConsent: true } as const
-  manager.update(owner, { ...settings, language: 'ru' })
-  await assert.rejects(manager.transcribe(owner, thread, randomUUID(), wave(), never), { code: 'provider_auth' })
-  assert.equal(manager.report(owner).costs.stt.reserved, 0)
-  manager.update(owner, settings)
-  await assert.rejects(manager.transcribe(owner, thread, randomUUID(), wave(), never), { code: 'provider_connection' })
-  const id = randomUUID()
-  memory.beginVoiceOperation(owner.userId, thread, id, 'stt', true, null,
-    voiceReservation('stt', id, 2 * openaiNanosPerSecond, 'synthetic-crash'))
-  memory.close()
-
-  const reopened = new Memory(filename)
-  try {
-    reopened.recoverInterrupted()
-    assert.deepEqual(reopened.voiceSettings(owner.userId), settings)
-    assert.equal(reopened.billing.voiceCosts(owner.userId).stt.reserved, 3 * openaiNanosPerSecond)
-    const pending = reopened.billing.report(owner.userId).pending
-    assert.equal(pending.length, 2)
-    reopened.billing.reconcile(owner.userId, pending[0].id, openaiNanosPerSecond)
-    assert.equal(reopened.billing.voiceCosts(owner.userId).stt.day, openaiNanosPerSecond)
-    assert.equal(reopened.billing.voiceCosts(owner.userId).stt.reserved, 2 * openaiNanosPerSecond)
-  } finally {
-    reopened.close()
+  {
+    using memory = new TestMemory(filename)
+    const thread = memory.create(owner.userId, 'mock').id
+    const manager = new VoiceSessionManager(memory, {
+      stt: { async transcribe(_wav, language) {
+        if (language === 'ru') throw new VoiceProviderError('provider_auth', true)
+        throw new VoiceProviderError('provider_connection')
+      } },
+    })
+    manager.update(owner, { ...settings, language: 'ru' })
+    await assert.rejects(manager.transcribe(owner, thread, randomUUID(), wave(), never), { code: 'provider_auth' })
+    assert.equal(manager.report(owner).costs.stt.reserved, 0)
+    manager.update(owner, settings)
+    await assert.rejects(manager.transcribe(owner, thread, randomUUID(), wave(), never), { code: 'provider_connection' })
+    const id = randomUUID()
+    memory.beginVoiceOperation(owner.userId, thread, id, 'stt', true, null,
+      voiceReservation('stt', id, 2 * openaiNanosPerSecond, 'synthetic-crash'))
   }
+
+  using reopened = new TestMemory(filename)
+  reopened.recoverInterrupted()
+  assert.deepEqual(reopened.voiceSettings(owner.userId), settings)
+  assert.equal(reopened.billing.voiceCosts(owner.userId).stt.reserved, 3 * openaiNanosPerSecond)
+  const pending = reopened.billing.report(owner.userId).pending
+  assert.equal(pending.length, 2)
+  reopened.billing.reconcile(owner.userId, pending[0].id, openaiNanosPerSecond)
+  assert.equal(reopened.billing.voiceCosts(owner.userId).stt.day, openaiNanosPerSecond)
+  assert.equal(reopened.billing.voiceCosts(owner.userId).stt.reserved, 2 * openaiNanosPerSecond)
 })
 
-test('migration upgrades the v0.2 schema without loss of text, settings or confirmed charges', (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'mansur-voice-migrate-'))
-  t.after(() => rmSync(directory, { force: true, recursive: true }))
-  const filename = join(directory, 'test.sqlite')
-  const baseline = new Memory(filename)
-  const thread = baseline.create(owner.userId, 'gpt-6-luna').id
-  const turn = randomUUID()
-  baseline.setCloudConsentMode(owner.userId, 'always')
-  baseline.setReplyProfile(owner.userId, 'detailed')
-  baseline.billing.setLimits(owner.userId, { requestCents: 7, dayCents: 120, monthCents: 600 })
-  baseline.start(owner.userId, thread, turn, 'Ескі мәтін.', 'kk', 'v0.2', {
-    reservation: { model: 'gpt-6-luna', tariffVersion: 'synthetic-v02', maxNanos: 2_000_000, openedAt: Date.now() },
-  })
-  baseline.finish(thread, turn, 'Жауап сақталды.', 'completed', null, {
-    costNanos: 100_000, usage: { input: 20, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 10, reasoning: 2 },
-  })
-  baseline.close()
-
-  const old = new DatabaseSync(filename)
-  old.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
-    DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
-    ALTER TABLE conversations DROP COLUMN memory_enabled; ALTER TABLE turns DROP COLUMN memory_isolated;
-    DROP INDEX charge_group; ALTER TABLE model_charges DROP COLUMN group_id;
-    ALTER TABLE model_charges DROP COLUMN stage; ALTER TABLE turns DROP COLUMN voice_group; ALTER TABLE turns DROP COLUMN original_transcript;
-    DROP TABLE voice_settings; DROP TABLE voice_operations; PRAGMA user_version = 4;`)
-  old.close()
-  const migrated = new Memory(filename)
-  try {
-    assert.equal(migrated.detail(owner.userId, thread)?.turns[0].output, 'Жауап сақталды.')
-    assert.equal(migrated.cloudConsentMode(owner.userId), 'always')
-    assert.equal(migrated.replyProfile(owner.userId), 'detailed')
-    assert.equal(migrated.billing.report(owner.userId).limits.monthCents, 600)
-    assert.equal(migrated.billing.report(owner.userId).month.usage.reasoning, 2)
-    assert.equal(migrated.billing.voiceCosts(owner.userId).text.day, 100_000)
-    assert.deepEqual(migrated.voiceSettings(owner.userId), defaultVoice)
-  } finally {
-    migrated.close()
+test('migration upgrades the v0.2 schema without loss of text, settings or confirmed charges', () => {
+  using directory = tempDirectory('mansur-voice-migrate-')
+  const filename = join(directory.path, 'test.sqlite')
+  let thread: string
+  {
+    using baseline = new TestMemory(filename)
+    thread = baseline.create(owner.userId, 'gpt-6-luna').id
+    const turn = randomUUID()
+    baseline.setCloudConsentMode(owner.userId, 'always')
+    baseline.setReplyProfile(owner.userId, 'detailed')
+    baseline.billing.setLimits(owner.userId, { requestCents: 7, dayCents: 120, monthCents: 600 })
+    baseline.start(owner.userId, thread, turn, 'Ескі мәтін.', 'kk', 'v0.2', {
+      reservation: { model: 'gpt-6-luna', tariffVersion: 'synthetic-v02', maxNanos: 2_000_000, openedAt: Date.now() },
+    })
+    baseline.finish(thread, turn, 'Жауап сақталды.', 'completed', null, {
+      costNanos: 100_000, usage: { input: 20, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 10, reasoning: 2 },
+    })
   }
+
+  {
+    using old = new DatabaseSync(filename)
+    old.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
+      DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
+      ALTER TABLE conversations DROP COLUMN memory_enabled; ALTER TABLE turns DROP COLUMN memory_isolated;
+      DROP INDEX charge_group; ALTER TABLE model_charges DROP COLUMN group_id;
+      ALTER TABLE model_charges DROP COLUMN stage; ALTER TABLE turns DROP COLUMN voice_group; ALTER TABLE turns DROP COLUMN original_transcript;
+      DROP TABLE voice_settings; DROP TABLE voice_operations; PRAGMA user_version = 4;`)
+  }
+  using migrated = new TestMemory(filename)
+  assert.equal(migrated.detail(owner.userId, thread)?.turns[0].output, 'Жауап сақталды.')
+  assert.equal(migrated.cloudConsentMode(owner.userId), 'always')
+  assert.equal(migrated.replyProfile(owner.userId), 'detailed')
+  assert.equal(migrated.billing.report(owner.userId).limits.monthCents, 600)
+  assert.equal(migrated.billing.report(owner.userId).month.usage.reasoning, 2)
+  assert.equal(migrated.billing.voiceCosts(owner.userId).text.day, 100_000)
+  assert.deepEqual(migrated.voiceSettings(owner.userId), defaultVoice)
 })
 
-test('voice sensitivity defaults on old settings and persists without broadening provider permission', (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'mansur-voice-settings-'))
-  t.after(() => rmSync(directory, { force: true, recursive: true }))
-  const filename = join(directory, 'test.sqlite')
+test('voice sensitivity defaults on old settings and persists without broadening provider permission', () => {
+  using directory = tempDirectory('mansur-voice-settings-')
+  const filename = join(directory.path, 'test.sqlite')
   new Memory(filename).close()
-  const old = new DatabaseSync(filename)
-  const { sensitivity: _sensitivity, ...saved } = defaultVoice
-  old.prepare('INSERT INTO voice_settings VALUES (?, ?)').run(owner.userId, JSON.stringify({
-    ...saved, enabled: true, autoplay: true, device: 'synthetic-device', language: 'kk', stt: 'azure', azureAudioConsent: true,
-  }))
-  old.close()
+  {
+    using old = new DatabaseSync(filename)
+    const { sensitivity: _sensitivity, ...saved } = defaultVoice
+    old.prepare('INSERT INTO voice_settings VALUES (?, ?)').run(owner.userId, JSON.stringify({
+      ...saved, enabled: true, autoplay: true, device: 'synthetic-device', language: 'kk', stt: 'azure', azureAudioConsent: true,
+    }))
+  }
 
-  const first = new Memory(filename)
-  try {
+  {
+    using first = new TestMemory(filename)
     const manager = new VoiceSessionManager(first)
     const before = manager.report(owner).settings
     assert.equal(before.sensitivity, 'normal')
     assert.throws(() => manager.update(owner, { ...before, sensitivity: 'maximum' }), { code: 'invalid_request' })
     manager.update(owner, { ...before, sensitivity: 'low', headphoneInterrupt: true })
-  } finally {
-    first.close()
   }
-  const reopened = new Memory(filename)
-  try {
-    const current = reopened.voiceSettings(owner.userId)
-    assert.equal(current.sensitivity, 'low')
-    assert.equal(current.device, 'synthetic-device')
-    assert.equal(current.autoplay, true)
-    assert.equal(current.azureAudioConsent, true)
-    assert.equal(current.audioConsent, false)
-    assert.equal(current.elevenAudioConsent, false)
-    assert.equal(current.synthesisConsent, false)
-    assert.equal('headphoneInterrupt' in current, false)
-  } finally {
-    reopened.close()
-  }
+
+  using reopened = new TestMemory(filename)
+  const current = reopened.voiceSettings(owner.userId)
+  assert.equal(current.sensitivity, 'low')
+  assert.equal(current.device, 'synthetic-device')
+  assert.equal(current.autoplay, true)
+  assert.equal(current.azureAudioConsent, true)
+  assert.equal(current.audioConsent, false)
+  assert.equal(current.elevenAudioConsent, false)
+  assert.equal(current.synthesisConsent, false)
+  assert.equal('headphoneInterrupt' in current, false)
 })
