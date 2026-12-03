@@ -8,6 +8,7 @@ import { readServiceKeys } from './credentials.ts'
 import { ModelRouter } from './providers/router.ts'
 import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
+import { InternetTools } from './internet/tools.ts'
 
 import { AzureSpeech, OpenAITranscription } from './voice/providers.ts'
 import { VoiceSessionManager } from './voice/session.ts'
@@ -22,6 +23,7 @@ const enableSynthesis = process.env.MANSUR_ENABLE_AZURE_TTS ?? '0'
 const enableAzureStt = process.env.MANSUR_ENABLE_AZURE_STT ?? '0'
 const enableElevenStt = process.env.MANSUR_ENABLE_ELEVEN_STT ?? '0'
 const enableElevenTts = process.env.MANSUR_ENABLE_ELEVEN_TTS ?? '0'
+const enableBrave = process.env.MANSUR_ENABLE_BRAVE_SEARCH ?? '0'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = 8787
 
@@ -37,7 +39,7 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts].some((setting) => setting !== '0' && setting !== '1')) {
+  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts, enableBrave].some((setting) => setting !== '0' && setting !== '1')) {
     console.error('Provider switches accept only 0 or 1.')
     process.exitCode = 1
     return
@@ -45,6 +47,9 @@ async function main() {
   const useOpenAI = enableCloud === '1' || enableTranscription === '1'
   const useAzure = enableSynthesis === '1' || enableAzureStt === '1'
   const useEleven = enableElevenStt === '1' || enableElevenTts === '1'
+  const useBrave = enableBrave === '1'
+  const braveCeiling = process.env.MANSUR_BRAVE_MAX_USD_PER_1000 ?? ''
+  const braveRate = /^\d{1,4}(?:\.\d{1,3})?$/u.test(braveCeiling) ? Math.round(Number(braveCeiling) * 1_000_000) : 0
   const rate = enableSynthesis === '1' ? azureRate(process.env.MANSUR_AZURE_MAX_USD_PER_MILLION) : undefined
   if (enableSynthesis === '1' && !rate) {
     console.error('Azure East US synthesis requires an approved USD rate ceiling.')
@@ -62,12 +67,14 @@ async function main() {
   let openAIKey: string | undefined
   let azureKey: string | undefined
   let elevenKey: string | undefined
-  if (useOpenAI || useAzure || useEleven) {
+  let braveKey: string | undefined
+  if (useOpenAI || useAzure || useEleven || useBrave) {
     try {
-      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven))
+      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven) + Number(useBrave))
       openAIKey = useOpenAI ? keys.shift() : undefined
       azureKey = useAzure ? keys.shift() : undefined
       elevenKey = useEleven ? keys.shift() : undefined
+      braveKey = useBrave ? keys.shift() : undefined
     } catch {
       console.error('Supply enabled provider credentials on stdin from the trusted host secret store.')
       process.exitCode = 1
@@ -112,7 +119,8 @@ async function main() {
       elevenStt: eleven && enableElevenStt === '1' && elevenSttRate ? { provider: eleven, nanosPerSecond: elevenSttRate } : undefined,
       elevenTts: eleven && enableElevenTts === '1' && elevenTtsRate ? { provider: eleven, nanosPerCharacter: elevenTtsRate } : undefined,
     })
-    core = new MansurCore(memory, router, undefined, () => voice.availability())
+    core = new MansurCore(memory, router, undefined, () => voice.availability(),
+      new InternetTools(undefined, braveKey ? { token: braveKey, rateNanos: braveRate } : undefined))
     console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()

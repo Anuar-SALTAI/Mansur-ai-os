@@ -6,6 +6,8 @@ import { Billing, billingMigration, type Reservation, type Settlement } from './
 import { publicReply } from './public-reply.ts'
 import { intelligentMemoryMigration, PersistentMemory, persistentMemoryMigration } from './persistent-memory.ts'
 import type { MemoryEntry } from '../shared/persistent-memory.ts'
+import type { InternetMode, InternetProvider, ResearchSource } from '../shared/internet.ts'
+import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
 
 const migrations = [
@@ -54,6 +56,17 @@ const migrations = [
   'ALTER TABLE turns ADD COLUMN original_transcript TEXT;',
   persistentMemoryMigration,
   intelligentMemoryMigration,
+  `ALTER TABLE turns ADD COLUMN research_sources TEXT;
+  CREATE TABLE internet_policy (
+    owner_id TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK (mode IN ('off', 'confirm', 'auto')),
+    provider TEXT NOT NULL CHECK (provider IN ('wikimedia', 'brave'))
+  );
+  CREATE TABLE internet_events (
+    sequence INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+    tool TEXT NOT NULL, outcome TEXT NOT NULL, happened_at INTEGER NOT NULL,
+    FOREIGN KEY (conversation_id, turn_id) REFERENCES turns(conversation_id, id) ON DELETE CASCADE
+  );
+  CREATE INDEX internet_event_owner ON internet_events(owner_id, sequence DESC);`,
 ]
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed, memory_enabled AS memoryEnabled'
 type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> & { cloudTextAllowed: number; memoryEnabled: number }
@@ -61,10 +74,10 @@ type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> 
 function savedConversation(row: ConversationRow): Conversation {
   return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1, memoryEnabled: row.memoryEnabled === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated'
-type TurnRow = Omit<Turn, 'memoryIsolated'> & { isolated: number }
-function savedTurn({ isolated, ...turn }: TurnRow): Turn {
-  return isolated ? { ...turn, memoryIsolated: true } : turn
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated, research_sources AS sources'
+type TurnRow = Omit<Turn, 'memoryIsolated' | 'researchSources'> & { isolated: number; sources: string | null }
+function savedTurn({ isolated, sources, ...turn }: TurnRow): Turn {
+  return { ...turn, ...(isolated && { memoryIsolated: true }), ...(sources && { researchSources: JSON.parse(sources) as ResearchSource[] }) }
 }
 const historyPage = 50
 const voiceDraftTtl = 30 * 60_000
@@ -332,6 +345,30 @@ export class Memory {
     return row && savedTurn(row)
   }
 
+  internetPolicy(owner: string): { mode: InternetMode; provider: InternetProvider } {
+    return this.#db.prepare('SELECT mode, provider FROM internet_policy WHERE owner_id = ?').get(owner) as
+      { mode: InternetMode; provider: InternetProvider } | undefined ?? { mode: 'off', provider: 'wikimedia' }
+  }
+
+  setInternetPolicy(owner: string, mode: InternetMode, provider: InternetProvider) {
+    this.#db.prepare(`INSERT INTO internet_policy VALUES (?, ?, ?) ON CONFLICT(owner_id) DO UPDATE SET
+      mode = excluded.mode, provider = excluded.provider`).run(owner, mode, provider)
+  }
+
+  recordTool(owner: string, conversation: string, turn: string, tool: ToolName, outcome: ToolOutcome) {
+    this.#db.prepare('INSERT INTO internet_events (owner_id, conversation_id, turn_id, tool, outcome, happened_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(owner, conversation, turn, tool, outcome, Date.now())
+    this.#db.prepare(`DELETE FROM internet_events WHERE owner_id = ? AND sequence < coalesce(
+      (SELECT sequence FROM internet_events WHERE owner_id = ? ORDER BY sequence DESC LIMIT 1 OFFSET 999), 0)`).run(owner, owner)
+  }
+
+  reserveResearchCharge(owner: string, conversationId: string, turnId: string, operation: string, reservation: Reservation) {
+    return this.#transaction(() => {
+      if (!this.find(owner, conversationId) || this.getTurn(conversationId, turnId)?.status !== 'running') throw new CoreError('conflict')
+      return this.billing.reserve(owner, conversationId, operation, { ...reservation, group: turnId })
+    })
+  }
+
   requireContinuation(conversationId: string, turnId: string) {
     const latest = this.#db.prepare(`SELECT ${turnFields} FROM turns
       WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 1`).get(conversationId) as TurnRow | undefined
@@ -375,10 +412,11 @@ export class Memory {
   }
 
   finish(conversationId: string, turnId: string, output: string, status: Exclude<TurnStatus, 'running'>, error: TurnError | null,
-    settlement?: Settlement) {
+    settlement?: Settlement, researchSources?: readonly ResearchSource[]) {
     this.#transaction(() => {
-      const result = this.#db.prepare(`UPDATE turns SET output = ?, status = ?, error = ?
-        WHERE conversation_id = ? AND id = ? AND status = 'running'`).run(output, status, error, conversationId, turnId)
+      const result = this.#db.prepare(`UPDATE turns SET output = ?, status = ?, error = ?, research_sources = ?
+        WHERE conversation_id = ? AND id = ? AND status = 'running'`).run(output, status, error,
+        researchSources?.length ? JSON.stringify(researchSources) : null, conversationId, turnId)
       if (settlement && result.changes === 1) this.billing.finish(conversationId, turnId, settlement)
     })
   }

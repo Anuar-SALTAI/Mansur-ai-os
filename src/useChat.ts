@@ -1,4 +1,5 @@
 import type { MemoryActivity } from '../shared/persistent-memory'
+import type { InternetMode, InternetProvider, ResearchInput, ResearchProgress } from '../shared/internet'
 import type { VoiceTiming } from '../shared/voice'
 import { useRef, useState } from 'react'
 import { MOCK_MODEL, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
@@ -27,6 +28,7 @@ export function useChat(locale: Locale) {
   const [error, setError] = useState<ErrorCode | null>(null)
   const [busy, setBusy] = useState(false)
   const [active, setActive] = useState<Turn | null>(null)
+  const [researchStage, setResearchStage] = useState<ResearchProgress>()
   const [memoryActivity, setMemoryActivity] = useState<MemoryActivity>()
   const [newReply, setNewReply] = useState<{ conversation: string; turn: string } | null>(null)
   const [stopping, setStopping] = useState(false)
@@ -133,8 +135,8 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, memoryReview, onTiming, onCompleted,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean;
+    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, memoryReview, research, onTiming, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput;
     onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }, canSpeak: boolean) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
@@ -151,6 +153,7 @@ export function useChat(locale: Locale) {
     const startedAt = performance.now()
     let firstTextMs: number | null = null
     let memorySpeech = false
+    let researched = false
     try {
       await api.stream(id, turnId, text, language, consent, current.abort.signal, (event) => {
         if (pending.current !== current) return
@@ -164,12 +167,18 @@ export function useChat(locale: Locale) {
           setPhase('speaking')
           turn = { ...turn, output: turn.output + event.delta }
         }
+        if (event.type === 'research') {
+          researched = true
+          setResearchStage(event.stage)
+        }
         if (event.type === 'finished') {
-          turn = { ...turn, status: event.status, error: event.error }
+          turn = { ...turn, status: event.status, error: event.error, researchSources: event.researchSources }
+          setBudget(event.budget)
+          if (event.budget) setError('budget_limit')
           setMemoryActivity(event.memoryActivity)
         }
         setActive(turn)
-      }, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview)
+      }, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research)
       const finalTurn = turn
       if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }
@@ -190,8 +199,9 @@ export function useChat(locale: Locale) {
       pending.current = null
       setStopping(false)
       setActive(null)
+      setResearchStage(undefined)
       setPhase('dormant')
-      if (conversation.model !== MOCK_MODEL) {
+      if (conversation.model !== MOCK_MODEL || researched || research) {
         await syncSettings(api, conversation).catch(() => {})
       }
     }
@@ -240,6 +250,14 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.replyProfile(profile))
   })
 
+  const saveInternet = async (mode: InternetMode, provider: InternetProvider, confirmed: boolean) => {
+    const save = async () => {
+      if (client.current) setSettings(await client.current.internet(mode, provider, confirmed))
+    }
+    if (!lock.current || mode !== 'off') return run(save)
+    try { await save(); return true } catch (failure) { setError(codeOf(failure)); return false }
+  }
+
   const saveLimits = (limits: Limits) => run(async () => {
     if (client.current) setSettings(await client.current.limits(limits))
   })
@@ -249,5 +267,5 @@ export function useChat(locale: Locale) {
   })
 
   return { settings, voice, memory, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
-    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile }
+    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

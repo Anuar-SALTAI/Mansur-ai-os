@@ -9,6 +9,7 @@ export const memoryTextLimit = 1200
 export const projectFieldLimit = 240
 
 export type MemorySource = { kind: 'manual' | 'onboarding' } | { kind: 'conversation'; conversationId: string; turnId?: string }
+  | { kind: 'research'; conversationId: string; turnId: string; url: string; retrievedAt: number; publishedAt?: string }
 export type MemoryDraft = {
   category: MemoryCategory
   title: string
@@ -44,6 +45,7 @@ export type MemoryPreview = {
   command: MemoryCommand['kind']
   category?: MemoryCategory
   text?: string
+  title?: string
   source?: MemorySource
   recent?: { id: string; title: string | null; updatedAt: number }[]
 }

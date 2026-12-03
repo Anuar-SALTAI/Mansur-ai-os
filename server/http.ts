@@ -4,6 +4,7 @@ import { createReadStream, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
+import { readResearchInput } from '../shared/internet.ts'
 import { MAX_RECORD_BYTES, readVoiceTiming } from '../shared/voice.ts'
 import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess } from './access.ts'
@@ -43,6 +44,7 @@ const statusByError: Record<ErrorCode, number> = {
   memory_secret: 400, memory_conflict: 409, memory_limit: 409, memory_command: 409, memory_consent: 403,
   voice_disabled: 403, voice_consent: 403, voice_audio: 400, voice_length: 400, voice_empty: 400, voice_session: 409,
   budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
+  internet_off: 403, internet_consent: 403, internet_target: 400, internet_query: 400, internet_unavailable: 502,
 }
 
 function json(res: ServerResponse, status: number, payload: unknown) {
@@ -226,6 +228,9 @@ export function integrationApi(options: {
       }
     }
     const core = options.core()
+    if (url.pathname === API + '/settings/internet' && method === 'PUT') {
+      return json(res, 200, core.setInternetPolicy(principal, await body(req)))
+    }
     const memoryRoot = API + '/memory'
     if (url.pathname === memoryRoot) {
       if (method === 'GET') {
@@ -339,7 +344,9 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview } = await body(req)
+      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research: rawResearch } = await body(req)
+      const research = readResearchInput(rawResearch)
+      if (rawResearch !== undefined && !research) throw new CoreError('invalid_request')
       if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
         throw new CoreError('invalid_request')
       }
@@ -372,7 +379,7 @@ export function integrationApi(options: {
       try {
         await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
           locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true,
-          voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming), memoryReview: memoryReview === true },
+          voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming), memoryReview: memoryReview === true, research },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {

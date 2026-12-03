@@ -4,6 +4,7 @@ import { MAX_BUDGET_CENTS, type BudgetLimit, type Limits, type PendingCharge, ty
 import type { ChargeStage, VoiceReport } from '../shared/voice.ts'
 import { CoreError } from './errors.ts'
 import { NANOS_PER_CENT } from './tariffs.ts'
+import { braveChargeModel } from './internet/tariffs.ts'
 
 export const billingMigration = `
   CREATE TABLE usage_limits (
@@ -109,7 +110,7 @@ export class Billing {
     }
   }
 
-  check(owner: string, amount: number, now: number, group?: string, stage: ChargeStage = 'text') {
+  check(owner: string, amount: number, now: number, group?: string, stage: BudgetLimit['stage'] = 'text') {
     const allowances = this.allowances(owner, now, group)
     for (const scope of ['request', 'day', 'month'] as const) {
       if (amount > allowances[scope]) throw new CoreError('budget_limit', {
@@ -121,7 +122,7 @@ export class Billing {
   reserve(owner: string, conversationId: string, turnId: string, reservation: Reservation) {
     if (!this.#db.isTransaction) throw new Error('reserve_requires_transaction')
     const { model, tariffVersion, maxNanos, openedAt, stage = 'text', group } = reservation
-    this.check(owner, maxNanos, openedAt, group, stage)
+    this.check(owner, maxNanos, openedAt, group, model === braveChargeModel ? 'search' : stage)
     const id = randomUUID()
     this.#db.prepare(`INSERT INTO model_charges
       (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state, stage, group_id)
@@ -173,7 +174,7 @@ export class Billing {
       coalesce(sum(CASE WHEN state = 'reconciled' AND opened_at >= ? THEN cost_nanos END), 0) AS confirmedDay,
       coalesce(sum(CASE WHEN state = 'reconciled' AND opened_at >= ? THEN cost_nanos END), 0) AS confirmedMonth,
       coalesce(sum(CASE WHEN state IN ('reserved', 'unconfirmed') THEN reserved_nanos END), 0) AS reserved
-      FROM model_charges WHERE owner_id = ? GROUP BY stage`).all(day, month, day, month, owner)
+      FROM model_charges WHERE owner_id = ? AND model <> ? GROUP BY stage`).all(day, month, day, month, owner, braveChargeModel)
     const zero = { day: 0, month: 0, reserved: 0, confirmedDay: 0, confirmedMonth: 0, estimatedDay: 0, estimatedMonth: 0 }
     const costs: VoiceReport['costs'] = { text: zero, stt: zero, tts: zero }
     for (const row of groups) {
@@ -186,6 +187,15 @@ export class Billing {
         estimatedDay: day - confirmedDay, estimatedMonth: month - confirmedMonth }
     }
     return costs
+  }
+
+  searchCosts(owner: string, now = Date.now()) {
+    const { day, month } = utcBounds(now)
+    return this.#db.prepare(`SELECT
+      coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS day,
+      coalesce(sum(CASE WHEN opened_at >= ? THEN cost_nanos END), 0) AS month,
+      coalesce(sum(CASE WHEN state IN ('reserved','unconfirmed') THEN reserved_nanos END), 0) AS reserved
+      FROM model_charges WHERE owner_id = ? AND model = ?`).get(day, month, owner, braveChargeModel) as { day: number; month: number; reserved: number }
   }
 
   report(owner: string, now = Date.now()): UsageReport {

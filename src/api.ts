@@ -1,3 +1,4 @@
+import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
@@ -92,6 +93,9 @@ export function conversationApi(token: string) {
         })).blob(),
     },
     settings: async () => (await request('/settings', token)).json() as Promise<Settings>,
+    internet: async (mode: InternetMode, provider: InternetProvider, confirmed: boolean) => (await request('/settings/internet', token, {
+      method: 'PUT', body: JSON.stringify({ mode, provider, confirmed }),
+    })).json() as Promise<Settings>,
     replyProfile: async (profile: ReplyProfile) => (await request('/settings/reply-profile', token, {
       method: 'PUT', body: JSON.stringify({ profile }),
     })).json() as Promise<Settings>,
@@ -117,9 +121,9 @@ export function conversationApi(token: string) {
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string, handsFree?: boolean, voiceTiming?: VoiceTiming, memoryReview?: boolean) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string, handsFree?: boolean, voiceTiming?: VoiceTiming, memoryReview?: boolean, research?: ResearchInput) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

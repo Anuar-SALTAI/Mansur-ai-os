@@ -1,4 +1,5 @@
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
+import type { ResearchInput, ResearchSource } from '../shared/internet'
 import { ApiError } from './api'
 import { MemoryPanel } from './ui/MemoryPanel'
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
@@ -11,6 +12,8 @@ import { Blade } from './ui/Blades'
 import { Boot } from './ui/Boot'
 import { Hud } from './ui/Hud'
 import { SettingsPanel } from './ui/SettingsPanel'
+import { ResearchComposer, ResearchSources } from './ui/InternetPanel'
+import { internetCopy } from './internet-copy'
 import { voiceLabels } from './voice/labels'
 import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
 import { useVoice } from './voice/useVoice'
@@ -22,7 +25,7 @@ import type { Transcribed } from '../shared/voice'
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
-function TurnPair({ turn, locale, onSpeak }: { turn: Turn; locale: Locale; onSpeak?: () => void }) {
+function TurnPair({ turn, locale, onSpeak, onRemember }: { turn: Turn; locale: Locale; onSpeak?: () => void; onRemember?: (source: ResearchSource) => void }) {
   const t = copy[locale]
   return (
     <div className="mansur-turn">
@@ -36,6 +39,7 @@ function TurnPair({ turn, locale, onSpeak }: { turn: Turn; locale: Locale; onSpe
         {turn.output && (turn.status === 'running' ? <p>{turn.output}</p> : (
           <Suspense fallback={<p>{turn.output}</p>}><ReplyMarkdown text={turn.output} /></Suspense>
         ))}
+        {Boolean(turn.researchSources?.length) && <ResearchSources locale={locale} sources={turn.researchSources ?? []} remember={onRemember} />}
         {turn.status === 'completed' && turn.output && onSpeak && <button className="bl-btn mansur-read-answer"
           type="button" onClick={onSpeak}>{voiceLabels[locale].speak}</button>}
         {turn.status !== 'completed' && (
@@ -304,6 +308,20 @@ export default function App() {
     void chat.send(continuationText[locale], cloud && consentMode === 'per-message' && cloudConsent, { continuedFrom: continuation.id })
   }
 
+  function sendResearch(research: ResearchInput) {
+    if (!canSend || chat.busy || voiceDraft || handsFree || capturing || session.current) return
+    const text = draft.trim() || research.target
+    follow.current = true
+    setDraft('')
+    setCloudConsent(false)
+    setMemoryStoryConversation(undefined)
+    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent, { research }).then((ok) => {
+      if (!ok) setDraft((current) => current || text)
+    })
+  }
+
+  const internetMode = chat.settings?.internet?.mode ?? 'off'
+
   return (
     <>
       <Scene />
@@ -311,6 +329,7 @@ export default function App() {
         onVoiceSettings={voice.report && phase !== 'boot' ? () => { if (!session.current) voice.reset(); setVoiceOpen(true) } : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
           stopHandsFree()
+          if (chat.researchStage) { setSettingsOpen(true); return }
           void chat.refreshSettings().then((loaded) => { if (loaded) setSettingsOpen(true) })
         } : undefined}>
         {phase === 'offline' && (
@@ -383,10 +402,15 @@ export default function App() {
                   onClick={() => { follow.current = false; void chat.olderTurns() }}>{t.more}</button>}
                 {(!chat.detail?.turns.length && !active) && <p className="mansur-empty">{t.emptyDialog}</p>}
                 {chat.detail?.turns.map((turn) => <TurnPair key={turn.id} turn={turn} locale={locale}
+                  onRemember={chat.memory && !chat.busy && !handsFree ? (source) => setMemoryPanel({ preview: {
+                    command: 'remember', title: source.title.slice(0, 100), source: { kind: 'research', url: source.url,
+                      retrievedAt: source.retrievedAt, conversationId: turn.conversationId, turnId: turn.id },
+                  } }) : undefined}
                   onSpeak={!turn.memoryIsolated && !handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
+              {chat.researchStage && <small className="mansur-turn-state" role="status">{internetCopy[locale][chat.researchStage]}</small>}
               {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
               {chat.memoryActivity && <div className="mansur-voice-controls" role="status">
                 {chat.memoryActivity.saved > 0 && <span>{locale === 'ru' ? 'Сохранено в память' : 'Жадқа сақталды'} · {chat.memoryActivity.saved}</span>}
@@ -437,6 +461,8 @@ export default function App() {
                     disabled={chat.busy || chat.settings.cloud === 'disabled'}
                     onClick={() => void chat.setConversationConsent(id, true)}>{t.allowDialogueConsent}</button>
                 )}
+                {internetMode !== 'off' && !handsFree && <ResearchComposer key={id ?? 'new'} locale={locale} mode={internetMode}
+                  disabled={!canSend || chat.busy || Boolean(voiceDraft) || capturing || deleting} send={sendResearch} />}
                 {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
                   : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft) && !memoryQuestion(draft))}>{t.send}</button>}
@@ -468,6 +494,7 @@ export default function App() {
           void chat.open(target)
         }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
+        onInternet={chat.saveInternet}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
         onMemory={chat.memory ? () => { setSettingsOpen(false); setMemoryPanel({}) } : undefined}
         onCreate={async (nextModel, consent) => {

@@ -1,4 +1,5 @@
 import type { MemoryActivity } from './persistent-memory.ts'
+import type { InternetSettings, ResearchProgress, ResearchSource } from './internet.ts'
 export const API = '/api/v1'
 export const MAX_MESSAGE = 4_000
 export const MOCK_MODEL = 'mock'
@@ -19,7 +20,7 @@ export function isReplyProfile(value: unknown): value is ReplyProfile {
 export const VOICE_REPLY_MAX_TOKENS = 384
 export const VOICE_REPLY_MIN_TOKENS = 96
 export type BudgetLimit = {
-  stage: 'text' | 'stt' | 'tts'
+  stage: 'text' | 'stt' | 'tts' | 'search'
   scope: 'request' | 'day' | 'month'
   requiredNanos: number
   availableNanos: number
@@ -41,6 +42,11 @@ export type TurnError =
   | 'output_token_limit'
   | 'timeout'
   | 'response_limit'
+  | 'internet_target'
+  | 'internet_unavailable'
+  | 'internet_consent'
+  | 'price_unknown'
+  | 'budget_limit'
   | 'server_error'
 export type ErrorCode = TurnError
   | 'unauthorized'
@@ -52,11 +58,11 @@ export type ErrorCode = TurnError
   | 'conflict'
   | 'login_limited'
   | 'connection_lost'
-  | 'budget_limit'
   | 'cloud_disabled'
   | 'cloud_consent'
   | 'model_not_allowed'
-  | 'price_unknown'
+  | 'internet_off'
+  | 'internet_query'
   | 'continuation_unavailable'
   | 'voice_disabled'
   | 'voice_consent'
@@ -91,6 +97,7 @@ export type Turn = {
   continuedFrom: string | null
   originalTranscript?: string | null
   memoryIsolated?: boolean
+  researchSources?: ResearchSource[]
 }
 
 export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output' | 'memoryIsolated'> | undefined): boolean {
@@ -120,10 +127,12 @@ export type UsageReport = {
 }
 export type Settings = {
   models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; replyProfile: ReplyProfile; billing: UsageReport
+  internet?: InternetSettings
 }
 
 export type TurnEvent = (
   | { type: 'started'; memoryIsolated?: true; memorySpeech?: true }
+  | { type: 'research'; stage: ResearchProgress }
   | { type: 'delta'; delta: string }
-  | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null; memoryActivity?: MemoryActivity }
+  | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null; memoryActivity?: MemoryActivity; researchSources?: ResearchSource[]; budget?: BudgetLimit }
 ) & { conversationId: string; turnId: string }

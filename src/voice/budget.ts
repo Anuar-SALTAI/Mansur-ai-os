@@ -10,8 +10,8 @@ export function budgetMessage(locale: Locale, limit?: BudgetLimit) {
   const required = currency.format(requiredNanos / 1e9)
   const available = currency.format(availableNanos / 1e9)
   const operation = (locale === 'kk'
-    ? { stt: 'Сөзді тану', text: 'Жауап құрастыру', tts: 'Дыбыстау' }
-    : { stt: 'Распознавание', text: 'Генерация', tts: 'Озвучивание' })[stage]
+    ? { stt: 'Сөзді тану', text: 'Жауап құрастыру', tts: 'Дыбыстау', search: 'Интернеттен іздеу' }
+    : { stt: 'Распознавание', text: 'Генерация', tts: 'Озвучивание', search: 'Поиск в интернете' })[stage]
   const period = (locale === 'kk'
     ? { request: 'сұрау шегі', day: 'күндік шек', month: 'айлық шек' }
     : { request: 'лимит на запрос', day: 'дневной лимит', month: 'месячный лимит' })[scope]

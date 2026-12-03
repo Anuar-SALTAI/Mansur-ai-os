@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { researchLink } from '../../shared/internet'
 import {
   memoryCategories, memoryTextLimit, memoryTitleLimit, projectFieldLimit, projectFields,
   type MemoryCategory, type MemoryDraft, type MemoryEntry, type MemoryPage, type MemoryPolicy, type MemoryPreview, type MemoryRevision, type ProjectDetails,
@@ -91,7 +92,8 @@ export function MemoryPanel({ locale, client, conversation, preview, batchId, cl
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ErrorCode>()
   const [notice, setNotice] = useState('')
-  const [draft, setDraft] = useState<MemoryDraft | null>(() => preview?.command === 'remember' ? blank(preview.text) : null)
+  const [draft, setDraft] = useState<MemoryDraft | null>(() => preview?.command === 'remember'
+    ? { ...blank(preview.text), title: preview.title ?? '' } : null)
   const [existing, setExisting] = useState<MemoryEntry>()
   const [source, setSource] = useState(preview?.source)
   const [removal, setRemoval] = useState<MemoryEntry>()
@@ -288,7 +290,10 @@ export function MemoryPanel({ locale, client, conversation, preview, batchId, cl
           {entry.project && <dl>{projectFields.map((key, index) => entry.project?.[key] && <div key={key}>
             <dt>{t.project[index]}</dt><dd>{entry.project[key]}</dd>
           </div>)}</dl>}
-          <p><small>{entry.source.kind === 'manual' ? t.manual : entry.source.kind === 'onboarding' ? t.onboarded : t.conversation} · {t.created} {date.format(entry.createdAt)}
+          {entry.source.kind === 'research' && <p><small><a href={researchLink(entry.source.url)?.href} target="_blank" rel="noopener noreferrer">
+            {locale === 'kk' ? 'Дереккөз' : 'Источник'}</a> · {date.format(entry.source.retrievedAt)}</small></p>}
+          <p><small>{entry.source.kind === 'manual' ? t.manual : entry.source.kind === 'onboarding' ? t.onboarded : entry.source.kind === 'research'
+            ? (locale === 'kk' ? 'Зерттеу' : 'Исследование') : t.conversation} · {t.created} {date.format(entry.createdAt)}
             {' · '}{t.updated} {date.format(entry.updatedAt)}</small></p>
           <div className="mansur-voice-controls">
             <button className="bl-btn" type="button" disabled={busy} onClick={() => {

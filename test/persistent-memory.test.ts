@@ -257,7 +257,8 @@ test('migration on a schema-6 copy preserves dialogue, original transcript, voic
   }
   {
     using old = new DatabaseSync(baseline)
-    old.exec(`DROP TABLE memory_turn_refs; DROP TABLE memory_proposals; DROP TABLE memory_revisions;
+    old.exec(`DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
+      DROP TABLE memory_turn_refs; DROP TABLE memory_proposals; DROP TABLE memory_revisions;
       ALTER TABLE turns DROP COLUMN memory_refs;
       DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
       DROP TABLE memory_fts; DROP TABLE memory_entries; DROP TABLE memory_policy;
@@ -279,7 +280,7 @@ test('migration on a schema-6 copy preserves dialogue, original transcript, voic
   using archived = new DatabaseSync(baseline, { readOnly: true })
   using upgraded = new DatabaseSync(candidate, { readOnly: true })
   assert.equal(archived.prepare('PRAGMA user_version').get()?.user_version, 6)
-  assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, 8)
+  assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, 9)
   assert.equal(upgraded.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
 })
 

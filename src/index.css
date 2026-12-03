@@ -2158,3 +2158,54 @@ kbd {
 .mansur-memory-content { white-space: pre-wrap; }
 .mansur-memory-panel li time { margin-inline-start: 0.5rem; }
 .mansur-memory-form textarea { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #376770; color: inherit; background: #0e2530; resize: vertical; }
+
+.mansur-internet-settings > summary,
+.mansur-compose details > summary {
+  cursor: pointer;
+}
+
+.mansur-research-fields {
+  display: grid;
+  gap: .45rem;
+  padding: .4rem 0;
+}
+
+.mansur-research-fields label:not(.mansur-consent) {
+  display: grid;
+  gap: .22rem;
+}
+
+.mansur-research-fields input:not([type=checkbox]),
+.mansur-research-fields select {
+  width: 100%;
+  min-width: 0;
+  color: inherit;
+  background: #0d1929;
+  border: 1px solid #355473;
+  padding: .4rem;
+}
+
+.mansur-research-sources h3 {
+  font-size: .83rem;
+  margin: .65rem 0 .25rem;
+}
+
+.mansur-research-sources ol {
+  padding-inline-start: 1.25rem;
+  margin: 0;
+}
+
+.mansur-research-sources li {
+  margin-block: .4rem;
+}
+
+.mansur-research-sources small {
+  display: block;
+  margin-block: .15rem;
+}
+
+.mansur-research-sources a,
+.mansur-memory-results a {
+  color: #92dbff;
+  overflow-wrap: anywhere;
+}

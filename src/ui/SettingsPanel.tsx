@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { cloudConsentModes, isReplyProfile, MOCK_MODEL, replyProfiles, type CloudConsentMode, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings } from '../../shared/protocol'
 import { copy, errors } from '../i18n'
+import { InternetSettingsPanel } from './InternetPanel'
+import type { InternetMode, InternetProvider } from '../../shared/internet'
 
 function units(value: string, decimals: number) {
   const match = /^(\d+)(?:[.,](\d+))?$/.exec(value.trim())
@@ -10,7 +12,7 @@ function units(value: string, decimals: number) {
 }
 
 export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
-  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory }: {
+  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory, onInternet }: {
   locale: Locale
   model: string
   settings: Settings
@@ -18,6 +20,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   error: ErrorCode | null
   onClose: () => void
   onMemory?: () => void
+  onInternet: (mode: InternetMode, provider: InternetProvider, confirmed: boolean) => Promise<boolean>
   onCreate: (model: string, consent: boolean) => Promise<void>
   dialogueConsent: boolean
   onConsentMode: (mode: CloudConsentMode, confirmed: boolean) => Promise<boolean>
@@ -89,6 +92,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
       </header>
       <div className="mansur-model-content">
         {onMemory && <button className="bl-btn" type="button" onClick={onMemory}>{t.memorySettings}</button>}
+        {settings.internet && <InternetSettingsPanel locale={locale} value={settings.internet} busy={busy} save={onInternet} />}
         <dl className="mansur-model-grid">
           <dt>{t.currentProvider}</dt><dd>{model === MOCK_MODEL ? 'MockProvider' : 'OpenAI'}</dd>
           <dt>{t.currentModel}</dt><dd>{model}</dd>
