@@ -26,8 +26,10 @@ const transport = new PublicWebTransport(async () => [{ address: '93.184.215.14'
     }, { once: true }))
   }
   const json = url.pathname.endsWith('/search/page')
-  const content = json ? JSON.stringify({ pages: [{ key: 'Fixture', title: 'Fixture' }] })
-    : '<title>Проверенный источник</title><main>Это тестовый абзац из публичного источника. <script>alert(document.cookie)</script></main>'
+  const content = json ? JSON.stringify({ pages: [{ key: 'Fixture', title: 'Қазақстан географиясы' }] })
+    : url.hostname === 'stat.gov.kz'
+      ? '<title>Официальная демографическая статистика</title><main><h2>Қаңтар–қазан, 2025 және 2026</h2><table><tr><td>Туу</td><td>32 000</td><td>28 000</td></tr><tr><td>Өлім</td><td>10 000</td><td>11 000</td></tr><tr><td>Табиғи өсім</td><td>22 000</td><td>17 000</td></tr></table></main>'
+      : '<title>Проверенный источник</title><main>Қазақстан географиясы. Это тестовый абзац из публичного источника. <script>alert(document.cookie)</script></main>'
   return { status: 200, headers: { 'content-type': json ? 'application/json' : 'text/html' },
     body: (async function* () { yield Buffer.from(content) })(), close() {} }
 })
@@ -104,9 +106,20 @@ try {
   await page.locator('.mansur-transcript .mansur-turn-state').last().waitFor()
   assert.equal(cancelled, true)
   assert.equal(requests.length, 3)
+
+  const demography = 'Қазақстанның 2026 жылғы демографиялық жағдайын талдап, 2025 жылмен салыстыр. Халықтың табиғи өсімі, туу және өлім көрсеткіштері бойынша қорытынды жаса. Ресми дереккөздерге сүйен'
+  await page.locator('#message').fill(demography)
+  await button('Ответить с источниками').waitFor()
+  assert.equal(requests.length, 3)
+  assert.equal(await compose.locator('details').first().getAttribute('open'), null)
+  await button('Ответить с источниками').click()
+  const analysisSources = page.getByRole('region', { name: 'Источники' }).last()
+  await analysisSources.getByRole('link', { name: 'Официальная демографическая статистика' }).waitFor()
+  assert.match(await analysisSources.getByRole('link').first().getAttribute('href'), /^https:\/\/stat\.gov\.kz\//)
+  assert.ok(requests.slice(3).every((url) => new URL(url).hostname === 'stat.gov.kz'))
   assert.deepEqual(errors, [])
   assert.deepEqual(external, [])
-  console.log('Chromium 1366×768: settings, Kazakh search, consent, safe source links, saved provenance and cancellation passed.')
+  console.log('Chromium 1366×768: settings, Kazakh search, direct chat approval, safe source links, saved provenance and cancellation passed.')
 } finally {
   await browser?.close()
   await closeTestServer(server)

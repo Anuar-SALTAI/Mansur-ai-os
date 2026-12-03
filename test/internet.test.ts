@@ -5,7 +5,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { readResearchInput, type ResearchInput } from '../shared/internet.ts'
+import { publicResearchPlan } from '../shared/research-plan.ts'
 import type { TurnEvent } from '../shared/protocol.ts'
+import { defaultVoice } from '../shared/voice.ts'
+import { systemClock } from '../server/clock.ts'
 import { MansurCore } from '../server/core.ts'
 import { HOST, integrationApi } from '../server/http.ts'
 import { PublicWebTransport, isPublicAddress } from '../server/internet/transport.ts'
@@ -13,6 +16,7 @@ import { InternetTools, ToolRouter } from '../server/internet/tools.ts'
 import { bravePublishedNanos, braveTariffReviewAt } from '../server/internet/tariffs.ts'
 import type { MeteredProvider, ModelRequest } from '../server/providers/model.ts'
 import { ModelRouter } from '../server/providers/router.ts'
+import { voiceReservation } from '../server/voice/tariffs.ts'
 import { closeTestServer, TestMemory, tempDirectory } from './fixtures/resources.ts'
 
 const owner = { userId: 'local-owner', deviceId: 'loopback', channel: 'local-web' } as const
@@ -31,7 +35,7 @@ function makeCore(storage: TestMemory, internet: InternetTools, cloud?: MeteredP
 }
 
 async function turn(core: MansurCore, conversationId: string, text: string, fields?: {
-  research?: ResearchInput; cloudConsent?: boolean; turnId?: string
+  research?: ResearchInput; cloudConsent?: boolean; turnId?: string; locale?: 'kk' | 'ru'; voiceSession?: string; handsFree?: boolean
 }) {
   const events: TurnEvent[] = []
   const turnId = fields?.turnId ?? randomUUID()
@@ -112,10 +116,10 @@ test('permission modes isolate explicit search terms, preserve trusted citation 
   const calls: URL[] = []
   const tools = new InternetTools(new PublicWebTransport(resolvePublic, async (url) => {
     calls.push(url)
-    if (url.pathname.includes('/search/page')) return response(JSON.stringify({ pages: [{ key: 'Article', title: 'Wiki overview',
-      excerpt: 'Index text &amp; context' }] }), 'application/json')
-    if (url.hostname === 'stat.gov.kz') return response('<title>Official statistics</title><meta property="article:published_time" content="2026-11-15"><nav>menu text</nav><main><article><p>Official dated figures and methodology for comparison across time.</p><script>SECRET_SCRIPT</script><form action="/other">SECRET_FORM</form></article></main>')
-    return response('<main>Second source provides a comparison of population measures in the published series.</main>')
+    if (url.pathname.includes('/search/page')) return response(JSON.stringify({ pages: [{ key: 'Article', title: 'Population of Kazakhstan',
+      excerpt: 'Population estimates &amp; context' }] }), 'application/json')
+    if (url.hostname === 'stat.gov.kz') return response('<title>Official population statistics</title><meta property="article:published_time" content="2026-11-15"><nav>menu text</nav><main><article><p>Official dated figures and methodology for comparison across time.</p><script>SECRET_SCRIPT</script><form action="/other">SECRET_FORM</form></article></main>')
+    return response('<title>Population of Kazakhstan</title><main>Second source provides a comparison of population measures in the published series.</main>')
   }))
   const core = makeCore(storage, tools)
   const chat = core.create(owner).id
@@ -134,8 +138,8 @@ test('permission modes isolate explicit search terms, preserve trusted citation 
   assert.match(result.text, /Official dated figures/)
   assert.doesNotMatch(result.text, /SECRET_SCRIPT|SECRET_FORM|menu text/)
   const sources = storage.getTurn(chat, result.turnId)?.researchSources
-  assert.ok(sources && sources.length === 2)
-  assert.deepEqual(sources.map(({ official, read }) => [official, read]), [[true, true], [false, true]])
+  assert.ok(sources && sources.length === 1)
+  assert.deepEqual(sources.map(({ official, read }) => [official, read]), [[true, true]])
   assert.equal(sources[0].publishedAt, '2026-11-15')
   assert.equal(storage.context(chat).length, 0)
   assert.equal(core.exportMemory(owner).entries.length, 0)
@@ -153,11 +157,10 @@ test('permission modes isolate explicit search terms, preserve trusted citation 
 
   core.setInternetPolicy(owner, { mode: 'auto', provider: 'wikimedia', confirmed: true })
   calls.length = 0
-  await turn(core, chat, 'Какое население Казахстана? Мой личный черновик')
+  await turn(core, chat, 'Без интернета расскажи про население Казахстана. Мой личный черновик')
   assert.equal(calls.length, 0)
   await turn(core, chat, 'Какое население Казахстана?')
-  assert.equal(calls[0].hostname, 'ru.wikipedia.org')
-  assert.match(calls[0].searchParams.get('q') ?? '', /Бюро национальной статистики/)
+  assert.equal(calls[0].hostname, 'stat.gov.kz')
   assert.equal(readResearchInput({ kind: 'search', target: 'test', language: 'bad', confirmed: true }), undefined)
 })
 
@@ -216,7 +219,7 @@ test('Brave has a dated tariff and combines its paid search with analysis under 
     calls++
     assert.equal(url.searchParams.get('q'), 'Open source data')
     assert.equal(storage.billing.searchCosts(owner.userId).reserved, bravePublishedNanos)
-    return response(JSON.stringify({ web: { results: [{ url: 'https://public.example.com/report', title: 'Public report' }] } }), 'application/json')
+    return response(JSON.stringify({ web: { results: [{ url: 'https://public.example.com/report', title: 'Open source data: public report' }] } }), 'application/json')
   })
   const configured = new InternetTools(transport, { token: 'synthetic-brave-token', rateNanos: bravePublishedNanos })
   assert.throws(() => configured.rate('brave', braveTariffReviewAt), { code: 'price_unknown' })
@@ -326,4 +329,148 @@ test('schema-8 copy retains history, voice settings, memory and permissions on m
   assert.equal(upgraded.persistent.page(owner.userId, '', undefined, 0).entries[0].title, 'A previous note')
   assert.equal(upgraded.persistent.policy(owner.userId).cloudAllowed, true)
   assert.equal(upgraded.cloudConsentMode(owner.userId), 'always')
+})
+
+const demographicQuestion = 'Қазақстанның 2026 жылғы демографиялық жағдайын талдап, 2025 жылмен салыстыр. Халықтың табиғи өсімі, туу және өлім көрсеткіштері бойынша қорытынды жаса. Ресми дереккөздерге сүйен'
+const datedTable = '<title>Қазақстанның табиғи қозғалысы</title><main><h2>Қаңтар–қазан</h2><table>' +
+  '<tr><th>Көрсеткіш</th><th>2025</th><th>2026</th></tr>' +
+  '<tr><td>Туу</td><td>32 000</td><td>28 000</td></tr>' +
+  '<tr><td>Өлім</td><td>10 000</td><td>11 000</td></tr>' +
+  '<tr><td>Табиғи өсім</td><td>22 000</td><td>17 000</td></tr></table><p>Синтетикалық тест дерегі.</p></main>'
+const bureauArticle = 'https://stat.gov.kz/industries/social-statistics/demography/publications/9876/'
+const fakeNow = new Date('2026-12-03T19:03:02.000Z')
+const onlyPublicSearch = { kind: 'search', confirmed: true } as const
+
+test('semantic planning composes public geography, timeframe and indicators while leaving private prose behind', () => {
+  const plan = publicResearchPlan(demographicQuestion + '. Мой коллега Бекет Синтетический, номер 31415926535, родился в 1965.', 'kk', fakeNow)
+  assert.ok(plan)
+  assert.deepEqual(plan.years, ['2026', '2025'])
+  assert.ok(plan.comparison && plan.official)
+  assert.ok(['kazakhstan', 'demography', 'births', 'deaths', 'naturalGrowth'].every((facet) => plan.facets.includes(facet as typeof plan.facets[number])))
+  assert.match(plan.queries[0].target, /Қазақстан.*туу.*өлім.*табиғи өсім.*2026 2025/)
+  assert.doesNotMatch(JSON.stringify(plan.queries), /Бекет|Синтетический|31415926535|1965|қорытынды/)
+  const alternate = publicResearchPlan('Сравни показатели инфляции и рынка труда в Казахстане за 2024 и 2025 по официальным данным', 'ru', fakeNow)
+  assert.ok(alternate)
+  assert.match(alternate.queries[0].target, /Казахстан.*инфляция.*занятость.*2024 2025/)
+  assert.match(publicResearchPlan('Compare latest inflation in France and Germany', 'en', fakeNow)?.queries[0].target ?? '', /France.*Germany.*inflation/)
+  assert.equal(publicResearchPlan('Без интернета проанализируй показатели инфляции Казахстана', 'ru', fakeNow), undefined)
+  assert.equal(publicResearchPlan('Мне нравится работать с данными', 'ru', fakeNow), undefined)
+})
+
+test('ordinary Kazakh research retries once, excludes irrelevant official and wiki-like hits and grounds same-period analysis', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: fakeNow })
+  using storage = new TestMemory(':memory:')
+  const queries: string[] = []
+  const fetched: string[] = []
+  const transport = new PublicWebTransport(resolvePublic, async (url) => {
+    if (url.hostname === 'api.search.brave.com') {
+      queries.push(url.searchParams.get('q') ?? '')
+      const results = [{ url: 'https://public.example.com/baltic', title: 'Baltic states population' },
+        { url: 'https://public.example.com/ports', title: 'Вентспилс порт Латвии' }]
+      if (queries.length === 2) results.push({ url: bureauArticle, title: 'Қазақстан халқының табиғи қозғалысы 2026 және 2025', })
+      return response(JSON.stringify({ web: { results } }), 'application/json')
+    }
+    fetched.push(url.href)
+    if (url.href === bureauArticle) return response(datedTable)
+    if (url.hostname === 'stat.gov.kz') return response('<title>Қазақстан демографиясы</title><main><p>Қазақстан халқының саны 2026 жылы. Толық деректер әзірленуде.</p></main>')
+    throw new Error('irrelevant pages must never be fetched')
+  })
+  const counted: ModelRequest[] = []
+  const model: MeteredProvider = {
+    async countInput(value) { counted.push(value); return 1450 },
+    async *stream(_request, accounting) {
+      accounting?.onUsage({ input: 1300, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 80, reasoning: 0 })
+      yield 'Қаңтар–қазан аралығында туу 32 000-нан 28 000-ға төмендеген [1].'
+    },
+  }
+  const core = makeCore(storage, new InternetTools(transport, { token: 'synthetic-brave-token', rateNanos: bravePublishedNanos }), model)
+  const chat = core.create(owner, 'gpt-6.1-terra', true).id
+  core.setCloudConsentMode(owner, { mode: 'always', confirmed: true })
+  core.setInternetPolicy(owner, { mode: 'auto', provider: 'brave', confirmed: true })
+  const result = await turn(core, chat, demographicQuestion, { locale: 'kk' })
+  assert.equal(queries.length, 2)
+  assert.notEqual(queries[0], queries[1])
+  assert.ok(queries.every((query) => query.includes('site:stat.gov.kz')))
+  assert.equal(fetched.some((url) => /baltic|ports/.test(url)), false)
+  assert.match(result.text, /Қаңтар–қазан.*28 000.*\[1\]/)
+  const visible = storage.getTurn(chat, result.turnId)?.researchSources
+  assert.equal(visible?.[0].url, bureauArticle)
+  assert.ok(visible?.every((item) => new URL(item.url).hostname === 'stat.gov.kz'))
+  assert.match(counted[0].instructions, /Trusted host clock:.*2026-12-03T19:03:02.000Z/)
+  assert.match(counted[0].instructions, /Compare identical periods and units/)
+  assert.match(counted[0].messages[0].content, /Табиғи өсім 22 000 17 000/)
+  assert.doesNotMatch(counted[0].messages[0].content, /Вентспилс|Baltic/)
+  assert.equal(storage.billing.searchCosts(owner.userId).day, bravePublishedNanos * 2)
+  assert.equal(storage.billing.report(owner.userId).pendingNanos, 0)
+})
+
+test('free official discovery follows dated HTML without forwarding any private draft to search', async () => {
+  using storage = new TestMemory(':memory:')
+  const URLs: URL[] = []
+  const transport = new PublicWebTransport(resolvePublic, async (url) => {
+    URLs.push(url)
+    if (url.href === bureauArticle) return response(datedTable)
+    if (url.hostname === 'stat.gov.kz' && url.pathname.includes('demography')) return response(
+      `<title>Қазақстан демографиясы</title><main><a href="${bureauArticle}">Қазақстанның 2025 және 2026 жылдардағы тууы, өлімі және табиғи өсімі</a><p>Демографиялық басылымдар тізімі.</p></main>`)
+    if (url.hostname === 'stat.gov.kz') return response('<title>Қазақстан демографиясы</title><main>Демографиялық жарияланымдарды ашыңыз.</main>')
+    throw new Error('Search index must not be called once the primary source provides comparable evidence')
+  })
+  const core = makeCore(storage, new InternetTools(transport))
+  const chat = core.create(owner).id
+  core.setInternetPolicy(owner, { mode: 'auto', provider: 'wikimedia', confirmed: true })
+  const result = await turn(core, chat, demographicQuestion + '. Мой частный маркер Береке.', { locale: 'kk' })
+  assert.ok(URLs.every((url) => url.hostname === 'stat.gov.kz' && !url.search))
+  assert.ok(URLs.some((url) => url.href === bureauArticle))
+  assert.match(result.text, /Табиғи өсім 22 000 17 000/)
+  assert.ok(storage.getTurn(chat, result.turnId)?.researchSources?.some(({ url }) => url === bureauArticle))
+})
+
+test('each voice research search shares the original speech budget and unused iterations do not dispatch', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: fakeNow })
+  using storage = new TestMemory(':memory:')
+  let searches = 0
+  const paid = new PublicWebTransport(resolvePublic, async (url) => {
+    if (url.hostname !== 'api.search.brave.com') return response('<title>Қазақстан демографиясы</title><main>Қазақстан халқының саны 2026 жылы.</main>')
+    searches++
+    return response(JSON.stringify({ web: { results: [] } }), 'application/json')
+  })
+  const core = makeCore(storage, new InternetTools(paid, { token: 'synthetic-brave-token', rateNanos: bravePublishedNanos }))
+  const chat = core.create(owner).id
+  const session = randomUUID()
+  const explicit = { ...onlyPublicSearch, target: 'Қазақстан демографиясы', language: 'kk' as const }
+  core.setInternetPolicy(owner, { mode: 'confirm', provider: 'brave', confirmed: true })
+  await assert.rejects(turn(core, chat, demographicQuestion, { locale: 'kk', handsFree: true, voiceSession: session, research: explicit }), { code: 'invalid_request' })
+  core.setInternetPolicy(owner, { mode: 'auto', provider: 'brave', confirmed: true })
+  await assert.rejects(turn(core, chat, demographicQuestion, { locale: 'kk', handsFree: true, voiceSession: session }), { code: 'voice_session' })
+  assert.equal(searches, 0)
+  storage.billing.setLimits(owner.userId, { requestCents: 1, dayCents: 100, monthCents: 500 })
+  storage.setVoiceSettings(owner.userId, { ...defaultVoice, enabled: true, stt: 'openai', audioConsent: true })
+  storage.beginVoiceOperation(owner.userId, chat, session, 'stt', true, null, voiceReservation('stt', session, 3_000_000, 'fixture'))
+  storage.finishVoiceOperation(owner.userId, chat, session, 'ready', { costNanos: 3_000_000 }, demographicQuestion)
+  const result = await turn(core, chat, demographicQuestion, { locale: 'kk', handsFree: true, voiceSession: session })
+  assert.equal(searches, 1)
+  assert.ok(result.final?.type === 'finished' && result.final.budget?.stage === 'search')
+  assert.match(result.text, /салыстырмалы дерек жеткіліксіз/)
+  assert.equal(storage.billing.allowances(owner.userId, Date.now(), session).request, 2_000_000)
+  assert.equal(storage.voiceReply(owner.userId, chat, result.turnId).groupId, session)
+  assert.ok(result.events.some((event) => event.type === 'started' && event.memorySpeech))
+})
+
+test('trusted current clock crosses date boundaries by time zone and is available in ordinary chat', async (t) => {
+  assert.match(systemClock(fakeNow, 'Asia/Qyzylorda'), /2026-12-04 00:03:02 GMT\+05:00 \(Asia\/Qyzylorda\)/)
+  t.mock.timers.enable({ apis: ['Date'], now: fakeNow })
+  using storage = new TestMemory(':memory:')
+  let prompt = ''
+  const provider: MeteredProvider = {
+    async countInput(value) { prompt = value.instructions; return 200 },
+    async *stream(_value, accounting) {
+      accounting?.onUsage({ input: 100, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 20, reasoning: 0 })
+      yield 'Дата взята из системных часов.'
+    },
+  }
+  const core = makeCore(storage, new InternetTools(), provider)
+  core.setCloudConsentMode(owner, { mode: 'always', confirmed: true })
+  const chat = core.create(owner, 'gpt-6.1-terra', true).id
+  await turn(core, chat, 'Какая сегодня дата и часовой пояс?')
+  assert.match(prompt, /Trusted host clock:.*2026-12-03T19:03:02.000Z/)
 })

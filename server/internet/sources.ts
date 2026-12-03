@@ -1,8 +1,9 @@
 import { parse, parseFragment, type DefaultTreeAdapterTypes as Tree } from 'parse5'
 import type { ResearchSource } from '../../shared/internet.ts'
+import { isPublicRegion, researchFacets, researchTokens, type PublicSearchPlan } from '../../shared/research-plan.ts'
 import { publicTarget } from './transport.ts'
 
-export type Evidence = { source: ResearchSource; text: string }
+export type Evidence = { source: ResearchSource; text: string; links?: readonly Evidence[] }
 const excluded = new Set(['script', 'style', 'noscript', 'template', 'head', 'nav', 'header', 'footer', 'aside', 'form',
   'input', 'button', 'select', 'iframe', 'svg', 'canvas', 'object'])
 const breaks = new Set(['p', 'div', 'section', 'tr', 'br', 'li', 'th', 'td', 'article', 'main', 'h1', 'h2', 'h3', 'h4'])
@@ -66,10 +67,54 @@ export function hit(url: string, title: string, excerpt = '', published?: string
   } catch { return undefined }
 }
 
-export function extractPage(url: string, html: string, mime: string, hint?: Evidence): Evidence | undefined {
+function relatedPublications(document: Tree.Node, value: string) {
+  if (!isOfficial(value)) return []
+  const origin = new URL(value)
+  const links = new Map<string, Evidence>()
+  for (const node of findNodes(document, ({ tagName }) => tagName === 'a')) {
+    const href = node.attrs.find(({ name }) => name === 'href')?.value
+    if (!href) continue
+    try {
+      const link = publicTarget(new URL(href, origin).href)
+      if (link.origin !== origin.origin || link.search || link.pathname === origin.pathname) continue
+      const path = decodeURI(link.pathname)
+      if (!/\/(?:publications|news|docs|details)\/(?:[\p{L}\d_-]{2,}\/)*[\p{L}\d_-]{2,}\/?$/u.test(path) ||
+        /(?:download|redirect|proxy|login|logout|callback)/iu.test(path)) continue
+      const label = plain(node, 180)
+      if (label.length < 12) continue
+      const related = hit(link.href, label)
+      if (related) links.set(link.href, related)
+      if (links.size >= 32) break
+    } catch { /* Ignore malformed or out-of-scope links. */ }
+  }
+  return [...links.values()]
+}
+
+function excerpt(document: Tree.Node, plan?: PublicSearchPlan) {
+  const broad = plain(document, plan ? 20_000 : 3400)
+  if (!plan || broad.length <= 3400) return broad
+  const blocks = findNodes(document, ({ tagName }) => tagName === 'table' || tagName === 'h2' || tagName === 'h3' || tagName === 'p').slice(0, 200)
+  const texts = blocks.map((block) => plain(block, 1800))
+  const ranked = texts.map((text, index) => {
+    const words = researchTokens(text)
+    const facets = researchFacets(words)
+    const topics = plan.facets.filter((facet) => !isPublicRegion(facet) && facets.includes(facet)).length
+    const dates = plan.years.filter((year) => words.includes(year)).length
+    return { index, score: topics * 3 + dates * 2 + (topics && blocks[index].tagName === 'table' ? 4 : 0) }
+  }).sort((a, b) => b.score - a.score)
+  if (!ranked[0]?.score) return broad.slice(0, 3400)
+  const keep = new Set<number>()
+  for (const { index, score } of ranked.slice(0, 4)) {
+    if (!score) continue
+    for (const offset of [-1, 0, 1]) if (texts[index + offset]) keep.add(index + offset)
+  }
+  return [...keep].sort((a, b) => a - b).map((index) => texts[index]).join('\n').slice(0, 3400)
+}
+
+export function extractPage(url: string, html: string, mime: string, hint?: Evidence, plan?: PublicSearchPlan): Evidence | undefined {
   if (mime === 'text/plain') {
     const source = hit(url, hint?.source.title ?? new URL(url).hostname)
-    const text = clean(html, 2300)
+    const text = clean(html, 3400)
     return source && text ? { source: { ...source.source, read: true }, text } : undefined
   }
   const tree = parse(html, { scriptingEnabled: false })
@@ -81,6 +126,8 @@ export function extractPage(url: string, html: string, mime: string, hint?: Evid
     .includes(item.property ?? item.name ?? item.itemprop))?.content) ?? hint?.source.publishedAt
   const preferred = findNodes(tree, (node) => ['article', 'main'].includes(node.tagName) || node.attrs.some(({ name, value }) => name === 'role' && value === 'main'))
   const body = findNodes(tree, (node) => node.tagName === 'body')[0]
-  const text = preferred.slice(0, 12).map((node) => plain(node, 2300)).find((value) => value.length >= 60) ?? (body ? plain(body, 2300) : '')
-  return text ? { source: { ...source.source, read: true, publishedAt }, text } : undefined
+  const content = preferred.slice(0, 12).find((node) => plain(node, 120).length >= 60) ?? body
+  const text = content ? excerpt(content, plan) : ''
+  const links = plan ? relatedPublications(content ?? tree, url) : []
+  return text ? { source: { ...source.source, read: true, publishedAt }, text, ...(links.length && { links }) } : undefined
 }

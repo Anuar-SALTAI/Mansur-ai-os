@@ -204,12 +204,12 @@ export class Memory {
 
   voiceReply(owner: string, conversation: string, turn: string) {
     const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId,
-      turns.memory_isolated AS isolated, turns.memory_refs AS refs FROM turns
+      turns.memory_isolated AS isolated, turns.memory_refs AS refs, (turns.research_sources IS NOT NULL) AS publicResearch FROM turns
       JOIN conversations ON turns.conversation_id = conversations.id
       WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
-      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null; isolated: number; refs: number } | undefined
+      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null; isolated: number; refs: number; publicResearch: number } | undefined
     if (!reply) throw new CoreError('not_found')
-    if (reply.isolated) {
+    if (reply.isolated && !(reply.publicResearch && reply.groupId && !reply.refs)) {
       if (!reply.refs) throw new CoreError('not_found')
       const records = this.persistent.turnReferences(owner, conversation, turn)
       if (records.length !== reply.refs || !this.canSpeakMemory(owner, records)) throw new CoreError('memory_consent')
@@ -365,7 +365,7 @@ export class Memory {
   reserveResearchCharge(owner: string, conversationId: string, turnId: string, operation: string, reservation: Reservation) {
     return this.#transaction(() => {
       if (!this.find(owner, conversationId) || this.getTurn(conversationId, turnId)?.status !== 'running') throw new CoreError('conflict')
-      return this.billing.reserve(owner, conversationId, operation, { ...reservation, group: turnId })
+      return this.billing.reserve(owner, conversationId, operation, { ...reservation, group: reservation.group ?? turnId })
     })
   }
 
@@ -416,7 +416,7 @@ export class Memory {
     this.#transaction(() => {
       const result = this.#db.prepare(`UPDATE turns SET output = ?, status = ?, error = ?, research_sources = ?
         WHERE conversation_id = ? AND id = ? AND status = 'running'`).run(output, status, error,
-        researchSources?.length ? JSON.stringify(researchSources) : null, conversationId, turnId)
+          researchSources ? JSON.stringify(researchSources) : null, conversationId, turnId)
       if (settlement && result.changes === 1) this.billing.finish(conversationId, turnId, settlement)
     })
   }

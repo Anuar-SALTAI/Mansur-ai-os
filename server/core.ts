@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { automaticResearch, internetModes, type ResearchInput, type ResearchProgress } from '../shared/internet.ts'
+import { internetModes, type ResearchInput, type ResearchProgress } from '../shared/internet.ts'
+import { publicResearchPlan, researchLanguage, reviewedResearchPlan, type PublicSearchPlan } from '../shared/research-plan.ts'
 import { isMemoryCategory, memoryQuestion, memoryTextLimit, onboardingLimit, parseMemoryCommand, type MemoryActivity, type MemoryPreview, type MemorySource } from '../shared/persistent-memory.ts'
 import type { VoiceReport } from '../shared/voice.ts'
 import { sttConsent, ttsConsent, readVoiceTiming, type VoiceTiming } from '../shared/voice.ts'
@@ -22,6 +23,7 @@ import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, u
 import { collectEvidence, localResearch, researchData, researchInstructions, sourceOnly, type InternetTools, type ToolName } from './internet/tools.ts'
 import { braveChargeModel, braveTariffVersion } from './internet/tariffs.ts'
 import type { Evidence } from './internet/sources.ts'
+import { systemClock } from './clock.ts'
 
 type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
@@ -385,27 +387,30 @@ export class MansurCore {
     return { tariff, reservation, count, maxOutputTokens }
   }
 
-  async #runResearch(principal: Principal, model: string, input: TurnInput, research: ResearchInput, transportSignal: AbortSignal,
+  async #runResearch(principal: Principal, model: string, input: TurnInput, research: ResearchInput, plan: PublicSearchPlan | undefined, transportSignal: AbortSignal,
     emit: (event: TurnEvent) => void | Promise<void>) {
     const { userId: owner } = principal
-    const { conversationId, turnId, text, locale } = input
+    const { conversationId, turnId, text, locale, voiceSession } = input
+    const group = voiceSession ?? turnId
     const tools = this.#internet
     const policy = this.#memory.internetPolicy(owner)
     if (!tools || policy.mode === 'off') throw new CoreError('internet_off')
     if (policy.mode === 'confirm' && !research.confirmed) throw new CoreError('internet_consent')
     tools.validate(research)
-    const rate = research.kind === 'search' ? tools.rate(policy.provider) : 0
+    const explicitRate = research.kind === 'search' && !plan?.scoped && !plan?.official ? tools.rate(policy.provider) : 0
     const route = this.#route(model)
     const cloud = route.provider !== 'mock'
-    const confirmed = input.cloudConsent === true
+    const confirmed = !input.handsFree && input.cloudConsent === true
     const checkCloud = () => { if (cloud) this.#memory.requireCloudConsent(owner, conversationId, confirmed) }
     checkCloud()
     if (cloud) assertNoMemorySecrets(text)
     const profile = this.#memory.replyProfile(owner)
     const tariff = cloud ? currentTariff(route.id, Date.now()) : undefined
     if (cloud && !tariff) throw new CoreError('price_unknown')
-    const preliminary = rate + (tariff ? maximumCost(tariff, 0, replyProfiles[profile]) : 0)
-    if (preliminary) this.#memory.billing.check(owner, preliminary, Date.now(), turnId, research.kind === 'search' ? 'search' : 'text')
+    const outputLimit = input.handsFree ? VOICE_REPLY_MAX_TOKENS : replyProfiles[profile]
+    const analysisMinimum = tariff ? maximumCost(tariff, 0, input.handsFree ? VOICE_REPLY_MIN_TOKENS : outputLimit) : 0
+    if (analysisMinimum) this.#memory.billing.check(owner, analysisMinimum, Date.now(), group)
+    if (explicitRate) this.#memory.billing.check(owner, explicitRate + analysisMinimum, Date.now(), group, 'search')
     transportSignal.throwIfAborted()
 
     const controller = new AbortController()
@@ -417,27 +422,30 @@ export class MansurCore {
     const progress = (stage: ResearchProgress) => { void emit({ type: 'research', stage, conversationId, turnId }) }
     const memoryAllowed = () => {
       const settings = this.#memory.persistent.policy(owner)
-      return settings.enabled && Boolean(this.#memory.find(owner, conversationId)?.memoryEnabled) && (!cloud || settings.cloudAllowed)
+      return !voiceSession && settings.enabled && Boolean(this.#memory.find(owner, conversationId)?.memoryEnabled) && (!cloud || settings.cloudAllowed)
     }
     const stillAllowed = () => {
       const current = this.#memory.internetPolicy(owner)
       return current.mode === policy.mode && current.provider === policy.provider
     }
     const grants = new Set<ToolName>(['web.search', 'web.fetch', 'memory.search'])
-    let searchOperation: string | undefined
+    let searchOperation: { id: string; rate: number } | undefined
     const router = tools.router((query) => this.#memory.persistent.relevant(owner, query, cloud), () => {
+      const rate = tools.rate(policy.provider)
       if (!rate) return
+      if (!stillAllowed()) throw new CoreError('internet_consent')
+      this.#memory.billing.check(owner, rate + analysisMinimum, Date.now(), group, 'search')
       const operation = randomUUID()
       this.#memory.reserveResearchCharge(owner, conversationId, turnId, operation, {
-        model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(),
+        model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(), group,
       })
-      searchOperation = operation
+      searchOperation = { id: operation, rate }
     })
     const authority = {
       grants, allowed: (tool: ToolName) => stillAllowed() && (tool !== 'memory.search' || memoryAllowed()),
       record: (tool: ToolName, outcome: Parameters<Memory['recordTool']>[4]) => {
         if (tool === 'web.search' && outcome === 'done' && searchOperation) {
-          this.#memory.billing.finish(conversationId, searchOperation, { costNanos: rate })
+          this.#memory.billing.finish(conversationId, searchOperation.id, { costNanos: searchOperation.rate })
           searchOperation = undefined
         }
         this.#memory.recordTool(owner, conversationId, turnId, tool, outcome)
@@ -455,31 +463,36 @@ export class MansurCore {
     let iterator: AsyncIterator<string> | undefined
     this.#active = active
     try {
-      this.#memory.start(owner, conversationId, turnId, text, locale, persona.version, { isolated: true })
+      this.#memory.start(owner, conversationId, turnId, text, locale, persona.version, { isolated: true, voiceSession })
       started = true
-      await emit({ type: 'started', conversationId, turnId, memoryIsolated: true })
-      evidence = await collectEvidence(research, policy.provider, router, authority, signal, progress)
+      await emit({ type: 'started', conversationId, turnId, memoryIsolated: true, ...(voiceSession && { memorySpeech: true }) })
+      const researchResult = await collectEvidence(research, policy.provider, router, authority, signal, progress, plan)
+      evidence = researchResult.evidence
+      budget = researchResult.budget
       signal.throwIfAborted()
       const records = memoryAllowed() ? await router.run('memory.search', { text }, authority, signal) : []
       active.memoryIds = records.map(({ id }) => id)
       if (records.length) this.#memory.requireMemoryAccess(owner, conversationId, records, cloud)
       progress('analyze')
-      if (!cloud || !evidence.some(({ text: excerpt }) => Boolean(excerpt))) {
-        output = localResearch(evidence, locale) + (records.length && !cloud ? '\n\n' + localMemoryReply(records, locale) : '')
+      if (!cloud || !evidence.some(({ source, text: excerpt }) => source.read && Boolean(excerpt))) {
+        output = localResearch(evidence, locale, researchResult.gaps && Boolean(plan?.comparison || plan?.official)) +
+          (records.length && !cloud ? '\n\n' + localMemoryReply(records, locale) : '')
       } else {
         checkCloud()
         const messages: ModelRequest['messages'][number][] = [{ role: 'user', content: 'WEB_EVIDENCE\n' + researchData(evidence) }]
         if (records.length) messages.push({ role: 'user', content: 'MANSUR_MEMORY_DATA\n' + memoryData(records) })
         messages.push({ role: 'user', content: text })
-        const request: ModelRequest = { messages, locale, signal, maxOutputTokens: replyProfiles[profile],
-          instructions: [memoryInstructions, researchInstructions,
-            locale === 'kk' ? 'Use Kazakh when language is ambiguous.' : 'Use Russian when language is ambiguous.'].join('\n') }
-        const quote = await this.#quote(owner, route, request, turnId, false)
+        const request: ModelRequest = { messages, locale, signal, maxOutputTokens: outputLimit,
+          instructions: [systemClock(), memoryInstructions, researchInstructions,
+            researchResult.gaps && 'The evidence pass found gaps. State any uncovered part of the request explicitly.',
+            input.handsFree && 'Use concise spoken language, without tables. Include the period and essential caveats.',
+            locale === 'kk' ? 'Use Kazakh when language is ambiguous.' : 'Use Russian when language is ambiguous.'].filter(Boolean).join('\n') }
+        const quote = await this.#quote(owner, route, request, group, input.handsFree === true)
         signal.throwIfAborted()
         checkCloud()
         if (records.length) this.#memory.requireMemoryAccess(owner, conversationId, records, true)
         if (!stillAllowed()) throw new CoreError('internet_consent')
-        const charge = this.#memory.reserveResearchCharge(owner, conversationId, turnId, turnId, quote.reservation)
+        const charge = this.#memory.reserveResearchCharge(owner, conversationId, turnId, turnId, { ...quote.reservation, group })
         settlement = 'unconfirmed'
         let usage: Usage | undefined
         const publicText = new PublicReply()
@@ -494,8 +507,8 @@ export class MansurCore {
             if (output.length > RESPONSE_LIMIT) throw new ProviderError('response_limit')
             if (chunk.done) break
           }
-          output = guardMemoryClaim(output, locale).replace(/\bhttps?:\/\/[^\s<>]+/giu, '')
-            .replace(/\[(\d+)\]/gu, (marker, index: string) => Number(index) >= 1 && Number(index) <= evidence.length ? marker : '')
+          output = guardMemoryClaim(input.handsFree ? guardVoiceClaim(output, locale) : output, locale).replace(/\bhttps?:\/\/[^\s<>]+/giu, '')
+            .replace(/\[(\d+)\]/gu, (marker, index: string) => evidence[Number(index) - 1]?.source.read ? marker : '')
           if (!output.trim()) throw new ProviderError('provider_incomplete')
         } catch (error) {
           if (error instanceof ProviderError && error.rejected) settlement = 'released'
@@ -526,7 +539,7 @@ export class MansurCore {
       controller.abort()
       if (iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       try {
-        if (searchOperation) this.#memory.billing.finish(conversationId, searchOperation, 'unconfirmed')
+        if (searchOperation) this.#memory.billing.finish(conversationId, searchOperation.id, 'unconfirmed')
         if (started) this.#memory.finish(conversationId, turnId, output, status, failure, settlement,
           succeeded ? sourceOnly(evidence) : undefined)
       } finally {
@@ -552,13 +565,20 @@ export class MansurCore {
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
     if (this.#active) throw new CoreError('busy')
-    const canResearch = !continuedFrom && !voiceSession && !input.handsFree && !input.memoryReview
-    if (input.research && !canResearch) throw new CoreError('invalid_request')
-    const research = input.research ?? (canResearch && this.#internet && this.#memory.internetPolicy(principal.userId).mode === 'auto'
-      ? automaticResearch(text, locale) : undefined)
-    if (research) return this.#runResearch(principal, conversation.model, input, research, transportSignal, emit)
     const question = continuedFrom ? undefined : memoryQuestion(text)
-    if (!question && !continuedFrom && !input.handsFree && parseMemoryCommand(text)) throw new CoreError('memory_command')
+    const memoryCommand = continuedFrom ? undefined : parseMemoryCommand(text)
+    if (!question && !input.handsFree && memoryCommand) throw new CoreError('memory_command')
+    const canResearch = !continuedFrom && !input.memoryReview && !question && !memoryCommand
+    if (input.research && (!canResearch || input.handsFree)) throw new CoreError('invalid_request')
+    const internetMode = this.#internet && canResearch ? this.#memory.internetPolicy(principal.userId).mode : 'off'
+    const plan = internetMode !== 'off' ? publicResearchPlan(text, input.research?.language ?? researchLanguage(text, locale)) : undefined
+    const first = plan?.queries[0]
+    const research = input.research ?? (internetMode === 'auto' && first ? { kind: 'search', confirmed: false, ...first } as const : undefined)
+    if (research) {
+      const selected = research.kind === 'fetch' ? undefined : first?.target === research.target ? plan :
+        reviewedResearchPlan(research.target, research.language, text)
+      return this.#runResearch(principal, conversation.model, input, research, selected, transportSignal, emit)
+    }
     const memoryPolicy = this.#memory.persistent.policy(principal.userId)
     const memoryEnabled = conversation.memoryEnabled && memoryPolicy.enabled && !continuedFrom
     const matches = question && memoryEnabled ? this.#memory.persistent.recall(principal.userId, question) : []

@@ -1,5 +1,6 @@
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
 import type { ResearchInput, ResearchSource } from '../shared/internet'
+import { publicResearchPlan, researchIntent, researchLanguage } from '../shared/research-plan'
 import { ApiError } from './api'
 import { MemoryPanel } from './ui/MemoryPanel'
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
@@ -12,7 +13,7 @@ import { Blade } from './ui/Blades'
 import { Boot } from './ui/Boot'
 import { Hud } from './ui/Hud'
 import { SettingsPanel } from './ui/SettingsPanel'
-import { ResearchComposer, ResearchSources } from './ui/InternetPanel'
+import { ResearchComposer, ResearchSources, ResearchSuggestion } from './ui/InternetPanel'
 import { internetCopy } from './internet-copy'
 import { voiceLabels } from './voice/labels'
 import { VoicePanel, VoiceStatus } from './voice/VoicePanel'
@@ -309,18 +310,23 @@ export default function App() {
   }
 
   function sendResearch(research: ResearchInput) {
-    if (!canSend || chat.busy || voiceDraft || handsFree || capturing || session.current) return
+    if (!canSend || chat.busy || handsFree || capturing || session.current) return
     const text = draft.trim() || research.target
     follow.current = true
     setDraft('')
     setCloudConsent(false)
     setMemoryStoryConversation(undefined)
-    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent, { research }).then((ok) => {
-      if (!ok) setDraft((current) => current || text)
+    void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent, { research,
+      voiceSession: voiceDraft?.session, language: voiceDraft?.language, originalTranscript: voiceDraft?.originalTranscript }).then((ok) => {
+      if (ok) setVoiceDraft(null)
+      else setDraft((current) => current || text)
     })
   }
 
   const internetMode = chat.settings?.internet?.mode ?? 'off'
+  const draftLanguage = voiceDraft?.language ?? researchLanguage(draft, locale)
+  const researchCandidate = internetMode !== 'off' && !handsFree && !parseMemoryCommand(draft) && !memoryQuestion(draft) && researchIntent(draft)
+  const suggestedQuery = researchCandidate ? publicResearchPlan(draft, draftLanguage)?.queries[0]?.target : undefined
 
   return (
     <>
@@ -461,8 +467,11 @@ export default function App() {
                     disabled={chat.busy || chat.settings.cloud === 'disabled'}
                     onClick={() => void chat.setConversationConsent(id, true)}>{t.allowDialogueConsent}</button>
                 )}
+                {researchCandidate && (internetMode === 'confirm' || !suggestedQuery) && <ResearchSuggestion key={draft}
+                  locale={locale} suggested={suggestedQuery} disabled={!canSend || chat.busy || capturing || deleting}
+                  send={(target) => sendResearch({ kind: 'search', target, language: draftLanguage, confirmed: true })} />}
                 {internetMode !== 'off' && !handsFree && <ResearchComposer key={id ?? 'new'} locale={locale} mode={internetMode}
-                  disabled={!canSend || chat.busy || Boolean(voiceDraft) || capturing || deleting} send={sendResearch} />}
+                  disabled={!canSend || chat.busy || capturing || deleting} send={sendResearch} />}
                 {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
                   : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft) && !memoryQuestion(draft))}>{t.send}</button>}

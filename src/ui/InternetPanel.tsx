@@ -113,3 +113,20 @@ export function ResearchSources({ locale, sources, remember }: {
     })}</ol>
   </section>
 }
+
+export function ResearchSuggestion({ locale, suggested, disabled, send }: {
+  locale: Locale
+  suggested?: string
+  disabled: boolean
+  send: (target: string) => void
+}) {
+  const t = internetCopy[locale]
+  const [query, setQuery] = useState('')
+  const target = suggested ?? query.trim()
+  return <div className="mansur-research-fields">
+    {suggested ? <small>{t.publicQuery} · {suggested}</small> : <label>{t.terms}<input value={query} maxLength={140}
+      disabled={disabled} onChange={(event) => setQuery(event.target.value)}
+      onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault() }} /></label>}
+    <button type="button" className="bl-btn" disabled={disabled || !target} onClick={() => send(target)}>{t.answerWithSources}</button>
+  </div>
+}
