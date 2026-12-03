@@ -52,6 +52,7 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(() => localStorage.getItem('mansur.locale') === 'kk' ? 'kk' : 'ru')
   const [password, setPassword] = useState('')
   const [draft, setDraft] = useState('')
+  const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview; batchId?: string } | null>(null)
@@ -286,8 +287,12 @@ export default function App() {
     setDraft('')
     setCloudConsent(false)
     void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent,
-      { voiceSession: voiceDraft?.session, language: voiceDraft?.language, originalTranscript: voiceDraft?.originalTranscript }).then((ok) => {
-      if (ok) setVoiceDraft(null)
+      { voiceSession: voiceDraft?.session, language: voiceDraft?.language, originalTranscript: voiceDraft?.originalTranscript,
+        memoryReview: id && memoryStoryConversation === id && !voiceDraft ? true : undefined }).then((ok) => {
+      if (ok) {
+        setVoiceDraft(null)
+        setMemoryStoryConversation(undefined)
+      }
       else setDraft((current) => current || text)
     })
   }
@@ -447,6 +452,13 @@ export default function App() {
         onToggleMic={() => lockMic(!micLocked)} onTogglePause={togglePause} onBeforeSave={() => stopHandsFree()}
         close={() => setVoiceOpen(false)} />}
       {memoryPanel && chat.memory && <MemoryPanel locale={locale} client={chat.memory} conversation={id} preview={memoryPanel.preview} batchId={memoryPanel.batchId}
+        onStoryDraft={id && cloud && chat.settings?.cloud !== 'disabled' && !draft.trim() && !chat.busy ? (story) => {
+          setMemoryStoryConversation(id)
+          setVoiceDraft(null)
+          setDraft(story)
+          setCloudConsent(false)
+          setMemoryPanel(null)
+        } : undefined}
         close={() => setMemoryPanel(null)} openDialogue={(target) => {
           voice.reset()
           setVoiceDraft(null)

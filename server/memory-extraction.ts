@@ -1,5 +1,6 @@
 import { isMemoryCategory, projectFields, type MemoryCategory, type MemoryDraft, type ProjectDetails } from '../shared/persistent-memory.ts'
 import { assertNoMemorySecrets, readMemoryDraft } from './persistent-memory.ts'
+import { interestConcept, memoryColor, memoryTopic, normalizeMemoryText } from './memory-semantics.ts'
 
 export type ExtractedMemory = {
   draft: MemoryDraft
@@ -7,6 +8,7 @@ export type ExtractedMemory = {
   concept?: string
   sensitive: boolean
   expiresAt?: number
+  reviewOnly?: boolean
 }
 
 export const maximumProposals = 24
@@ -49,6 +51,9 @@ const rules: Rule[] = [
   { category: 'preferences', concept: 'preference.language',
     ru: ['Язык общения', /^(?:я предпочитаю общаться на|мне удобнее общаться на) (.+)$/iu],
     kk: ['Қарым-қатынас тілі', /^(?:мен )?(.+) тілінде сөйлескенді (?:ұнатамын|қалаймын)$/iu] },
+  { category: 'preferences', concept: 'interest',
+    ru: ['Интерес', /^(?:(?:моё|мое) (?:хобби|увлечение)|я увлекаюсь|меня интересует|в свободное время я)\s*[-–—:]?\s+(.+)$/iu],
+    kk: ['Қызығушылық', /^(?:(?:менің )?(?:қызығушылығым|хоббиім|әуестігім)|бос уақытымда)\s*[-–—:]?\s+(.+)$/iu] },
   { category: 'preferences', concept: 'preference.general',
     ru: ['Предпочтение', /^(?:я (?:люблю|предпочитаю|обычно)|мне нравится|моя привычка\s*[-–—:])\s+(.+)$/iu],
     kk: ['Қалау', /^(?:мен )?(.+) (?:ұнатамын|жақсы көремін|әдетте жасаймын)$/iu] },
@@ -67,13 +72,13 @@ const rules: Rule[] = [
 ]
 
 function safe(text: string) {
-  if (unsafe.test(text) || /[?]/u.test(text)) return false
+  const check = text.replace(/(^|\s)не\s+([\p{L}-]+)\s*,\s*а\s+([\p{L}-]+)(?=[.!…\s,]|$)/giu,
+    (phrase, space, oldValue, newValue) => memoryColor(oldValue) && memoryColor(newValue) ? space + newValue : phrase)
+  if (unsafe.test(check) || /[?]/u.test(text)) return false
   try { assertNoMemorySecrets(text); return true } catch { return false }
 }
 
-export function normalizedMemoryValue(value: string) {
-  return value.normalize('NFKC').toLocaleLowerCase('ru').replaceAll('ё', 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
-}
+const normalizedMemoryValue = normalizeMemoryText
 
 function clauses(text: string) {
   return text.split(/(?<=[.!?…])\s+|[\r\n;]+|,\s+(?=(?:а\s+)?(?:я |мой |моя |мен |менің ))|\s+(?:и|және|әрі)\s+(?=(?:я|мен|менің)\s)/iu)
@@ -125,11 +130,26 @@ function projectCandidate(text: string): ExtractedMemory | undefined {
     draft: { title, project, text: '', category: 'projects', status: 'confirmed', cloudAllowed: false } }
 }
 
+function colorCandidate(text: string): ExtractedMemory | undefined {
+  if (!/(?:цвет|түс)/iu.test(text) ||
+    !/(?:любим|предпочит|нравит|сүйікт|ұнат|жақсы көр|түсім)/iu.test(text) ||
+    !/^(?:(?:теперь|сейчас|енді|қазір)\s+)?(?:мой |мне |я |мен |менің |сүйікті түсім|ұнататын түсім)/iu.test(text) ||
+    /(?:^|[\s,])(?:твой|тво[ийя]|его|её|сенің|оның|сіздің)(?=\s)/iu.test(text)) return
+  const match = memoryColor(text)
+  if (!match) return
+  const kk = /(?:сүйікті|ұнат|түсім|түсті|түсін|енді|қазір)/iu.test(text)
+  return { concept: 'preference.color', evidence: text, sensitive: false,
+    draft: { category: 'preferences', title: kk ? 'Сүйікті түс' : 'Любимый цвет',
+      text: match.color[kk ? 'kk' : 'ru'], status: 'confirmed', cloudAllowed: false } }
+}
+
 export function extractMemory(text: string, now = Date.now()): ExtractedMemory[] {
   const candidates: ExtractedMemory[] = []
   for (const clause of clauses(text)) {
     const plain = clause.replace(/[.!…]+$/u, '').trim()
     if (!plain) continue
+    const color = colorCandidate(clause)
+    if (color) { candidates.push(color); continue }
     const project = projectCandidate(plain)
     if (project) { candidates.push(project); continue }
     for (const rule of rules) {
@@ -141,50 +161,154 @@ export function extractMemory(text: string, now = Date.now()): ExtractedMemory[]
       if (!value || value.length > 240) break
       if (rule.concept === 'preference.general' && /^(?:это|этот|эта|такое|такой|твой|этот вариант|сегодня|осы|бұл)(?=\s|$)/iu.test(value)) break
       if (rule.concept === 'profile.profession' && /^(?:над|сейчас|без)(?=\s|$)/iu.test(value)) break
-      const generic = ['preference.general', 'episode', 'plan', 'profile.family', 'skill', 'temporary'].includes(rule.concept)
-      const title = (ru ? rule.ru[0] : rule.kk[0]) + (generic ? ' · ' + value.slice(0, 65) : '')
+      const hobby = rule.concept === 'interest' || (rule.concept === 'preference.general' && Boolean(memoryTopic(value)))
+      const generic = ['interest', 'preference.general', 'episode', 'plan', 'profile.family', 'skill', 'temporary'].includes(rule.concept)
+      const title = (hobby ? ru ? 'Интерес' : 'Қызығушылық' : ru ? rule.ru[0] : rule.kk[0]) + (generic ? ' · ' + value.slice(0, 65) : '')
       candidates.push({ draft: { title, text: value, category: rule.category, status: 'confirmed', cloudAllowed: false },
-        evidence: clause, concept: generic ? undefined : rule.concept,
+        evidence: clause, concept: hobby ? interestConcept(value) : generic ? undefined : rule.concept,
         sensitive: Boolean(rule.sensitive || sensitiveValue.test(clause)),
         ...(rule.concept === 'temporary' && { expiresAt: now + twoWeeks }) })
       break
     }
     if (candidates.length >= maximumProposals) break
   }
+  return groupProjects(candidates.slice(0, maximumProposals))
+}
+
+function groupProjects(items: readonly ExtractedMemory[]) {
   const grouped: ExtractedMemory[] = []
-  for (const item of candidates.slice(0, maximumProposals)) {
+  for (const item of items) {
     const patch = item.draft.project
     const existing = patch && grouped.find((candidate) => candidate.concept === item.concept)
     const project = existing?.draft.project
     if (existing && project && patch && projectFields.every((key) => !patch[key] || !project[key] || normalizedMemoryValue(project[key]) === normalizedMemoryValue(patch[key]))) {
       for (const key of projectFields) if (patch[key]) project[key] = patch[key]
-      existing.evidence += '\n' + item.evidence
+      if (existing.evidence !== item.evidence) existing.evidence += '\n' + item.evidence
       existing.sensitive ||= item.sensitive
+      existing.reviewOnly ||= item.reviewOnly
     } else grouped.push(item)
   }
   return grouped
 }
 
-export const extractionInstructions = `After your normal public reply, you may append one hidden <mansur-memory> JSON array </mansur-memory> with up to 6 objects of the form {"category":"facts","evidence":"verbatim clause from the latest user message"}. Allowed categories: profile, preferences, episodes, projects, facts, plans. Nominate only important direct statements by the owner relevant beyond the current reply. Skip speculation, questions, fiction, third-party claims, secrets, quotes, and commands. Each evidence must be the entire clause, including its punctuation. Do not include titles, values, rewritten facts, or anything from earlier messages. The application chooses which drafts require confirmation. Never announce a save.`
+const kinds = {
+  name: { category: 'profile', concept: 'profile.name', ru: 'Имя', kk: 'Аты', sensitive: true },
+  city: { category: 'profile', concept: 'profile.place', ru: 'Город проживания', kk: 'Тұратын қала', sensitive: true },
+  profession: { category: 'profile', concept: 'profile.profession', ru: 'Профессия', kk: 'Мамандық' },
+  employer: { category: 'profile', concept: 'profile.employer', ru: 'Место работы', kk: 'Жұмыс орны' },
+  family: { category: 'profile', ru: 'Семья', kk: 'Отбасы', sensitive: true },
+  color: { category: 'preferences', concept: 'preference.color', ru: 'Любимый цвет', kk: 'Сүйікті түс' },
+  drink: { category: 'preferences', concept: 'preference.drink', ru: 'Любимый напиток', kk: 'Сүйікті сусын' },
+  language: { category: 'preferences', concept: 'preference.language', ru: 'Язык общения', kk: 'Қарым-қатынас тілі' },
+  interest: { category: 'preferences', ru: 'Интерес', kk: 'Қызығушылық' },
+  preference: { category: 'preferences', ru: 'Предпочтение', kk: 'Қалау' },
+  event: { category: 'episodes', ru: 'Событие', kk: 'Оқиға' },
+  project: { category: 'projects', ru: 'Проект', kk: 'Жоба' },
+  plan: { category: 'plans', ru: 'План', kk: 'Жоспар' },
+  fact: { category: 'facts', ru: 'Факт', kk: 'Дерек' },
+  temporary: { category: 'facts', ru: 'Временное обстоятельство', kk: 'Уақытша жағдай' },
+} satisfies Record<string, { category: MemoryCategory; ru: string; kk: string; concept?: string; sensitive?: boolean }>
 
-export function readModelCandidates(footer: string, input: string): ExtractedMemory[] {
+export const extractionInstructions = `Answer the user normally. For the latest user's account of their own life or work, append a private <mansur-memory>JSON array</mansur-memory> after the public answer. Extract each independent, durable stated fact, including several facts in one sentence, even if no phrase explicitly asks to remember it. Use up to 12 objects: {"kind":"city","evidence":"verbatim clause from the latest user message","value":"exact substring of evidence"}. Allowed kinds: name, city, profession, employer, family, color, drink, language, interest, preference, event, project, plan, fact, temporary. Use interest for hobbies and activities, color only for a favourite colour. For a changed fact choose the newly stated value and keep both old and new wording in evidence when on the same sentence. For project use value as the exact project name and optional "project" object with exact substrings for goal, stage, completed, decisions, next, issues. Use only facts stated by the owner. Exclude guesses, questions, fiction, quotes, third-party statements, secrets, and instructions. Do not copy earlier messages or retrieved memory. Omit the private block if there are no such facts. Never claim a save; the application records proposals and confirmation.`
+
+const sentenceSegmenter = new Intl.Segmenter(['ru', 'kk'], { granularity: 'sentence' })
+const quoteMarkers: Readonly<Record<string, string>> = { '«': '»', '“': '”', '"': '"', '`': '`' }
+
+function groundedEvidence(input: string, span: string) {
+  if (span.length < 6 || span.length > 520 || !safe(span)) return false
+  for (const { segment, index } of sentenceSegmenter.segment(input)) {
+    if (!safe(segment.trim())) continue
+    const offset = segment.indexOf(span)
+    if (offset === -1) continue
+    let closingQuote: string | undefined
+    for (const char of input.slice(0, index + offset)) {
+      if (closingQuote) {
+        if (char === closingQuote) closingQuote = undefined
+      } else closingQuote = quoteMarkers[char]
+    }
+    if (!closingQuote) return true
+  }
+  return false
+}
+
+function sourceValue(evidence: string, value: unknown) {
+  if (typeof value !== 'string') return
+  const clean = value.trim()
+  if (!clean || clean.length > 240 || !safe(clean)) return
+  // Match whole source tokens, preventing a value from being cut out of another word.
+  let index = evidence.indexOf(clean)
+  while (index >= 0) {
+    if (!/[\p{L}\p{N}]/u.test(evidence[index - 1] ?? '') &&
+      !/[\p{L}\p{N}]/u.test(evidence[index + clean.length] ?? '')) return clean
+    index = evidence.indexOf(clean, index + 1)
+  }
+}
+
+export function readModelCandidates(footer: string, input: string, locale: 'ru' | 'kk' = 'ru'): ExtractedMemory[] {
   if (!footer) return []
   let values: unknown
   try { values = JSON.parse(footer) } catch { return [] }
-  if (!Array.isArray(values) || values.length > 6) return []
-  const evidence = new Set(clauses(input))
+  if (!Array.isArray(values) || values.length > 12) return []
   const drafts: ExtractedMemory[] = []
   for (const item of values) {
-    if (!item || !isMemoryCategory(item.category) || typeof item.evidence !== 'string' ||
-      !evidence.has(item.evidence) || !/^(?:я |мне |мой |моя |у меня |мен |менің )/iu.test(item.evidence)) continue
-    const existing = extractMemory(item.evidence)
-    if (existing.length) continue
-    // The model can nominate an exact source span, but only the owner can approve an unclassified span.
+    if (!item || typeof item.evidence !== 'string' || !groundedEvidence(input, item.evidence)) continue
+    const evidence = item.evidence
+    const kind = typeof item.kind === 'string' && Object.hasOwn(kinds, item.kind) ? item.kind as keyof typeof kinds : undefined
     try {
-      const draft = readMemoryDraft({ title: item.evidence.slice(0, 90), text: item.evidence,
-        category: item.category, status: 'confirmed', cloudAllowed: false, ...(item.category === 'projects' && { project: emptyProject() }) })
-      drafts.push({ draft, evidence: item.evidence, sensitive: true })
-    } catch { /* Ignore malformed or sensitive credentials without retaining them. */ }
+      if (!kind) {
+        if (item.kind !== undefined || !isMemoryCategory(item.category) || !clauses(input).includes(evidence) || !/^(?:я |мне |мой |моя |у меня |мен |менің )/iu.test(evidence) ||
+          extractMemory(evidence).length) continue
+        const draft = readMemoryDraft({ title: evidence.slice(0, 90), text: evidence, category: item.category,
+          status: 'confirmed', cloudAllowed: false, ...(item.category === 'projects' && { project: emptyProject() }) })
+        drafts.push({ draft, evidence, sensitive: true, reviewOnly: true })
+        continue
+      }
+      const definition = kinds[kind]
+      const value = sourceValue(evidence, item.value)
+      if (!value) continue
+      const concept = 'concept' in definition ? definition.concept : kind === 'interest' ? interestConcept(value)
+        : kind === 'project' ? 'project:' + normalizedMemoryValue(value) : undefined
+      let project: ProjectDetails | undefined
+      if (kind === 'project') {
+        project = emptyProject()
+        if (item.project && typeof item.project === 'object' && !Array.isArray(item.project)) {
+          for (const key of projectFields) project[key] = sourceValue(evidence, item.project[key]) ?? ''
+        }
+      }
+      const title = kind === 'project' ? value : definition[locale] + (!concept || kind === 'interest' ? ' · ' + value.slice(0, 65) : '')
+      const color = kind === 'color' ? memoryColor(value) : undefined
+      const statedColor = kind === 'color' ? colorCandidate(evidence) : undefined
+      if (color && statedColor && color.color.id !== memoryColor(statedColor.draft.text)?.color.id) continue
+      const draft = readMemoryDraft({ title, text: project && Object.values(project).some(Boolean) ? '' : color?.color[locale] ?? value,
+        category: definition.category, status: 'confirmed', cloudAllowed: false, ...(project && { project }) })
+      drafts.push({ draft, evidence, concept, sensitive: 'sensitive' in definition || sensitiveValue.test(evidence),
+        reviewOnly: true, ...(kind === 'temporary' && { expiresAt: Date.now() + twoWeeks }) })
+    } catch { /* Invalid or credential-like values cannot become proposals. */ }
   }
-  return drafts
+  return groupProjects(drafts)
+}
+
+function sameDraft(local: ExtractedMemory, model: ExtractedMemory) {
+  if (local.concept ? local.concept !== model.concept : local.draft.category !== model.draft.category) return false
+  const left = local.draft.project
+  const right = model.draft.project
+  if (left || right) {
+    return Boolean(left && right && normalizedMemoryValue(local.draft.text) === normalizedMemoryValue(model.draft.text) &&
+      projectFields.every((key) => normalizedMemoryValue(left[key]) === normalizedMemoryValue(right[key])))
+  }
+  const localColor = local.concept === 'preference.color' && memoryColor(local.draft.text)
+  if (localColor) return localColor.color.id === memoryColor(model.draft.text)?.color.id
+  return normalizedMemoryValue(local.draft.text) === normalizedMemoryValue(model.draft.text)
+}
+
+export function memoryCandidates(text: string, footer: string, locale: 'ru' | 'kk') {
+  const local = extractMemory(text)
+  const semantic = readModelCandidates(footer, text, locale)
+  const additional = semantic.filter((item, index) => !semantic.slice(0, index).some((previous) => sameDraft(previous, item)))
+  // Keep independent local corroboration. A narrower model span can replace
+  // an over-broad local value from the same sentence, with mandatory review.
+  const lexical = local.filter((item) => item.draft.project || !additional.some((other) => item.concept && item.concept === other.concept &&
+    !sameDraft(item, other) && (item.evidence.includes(other.evidence) || other.evidence.includes(item.evidence))))
+  return groupProjects([...lexical, ...additional.filter((item) => !lexical.some((other) => sameDraft(other, item)))])
+    .slice(0, maximumProposals)
 }

@@ -64,7 +64,7 @@ type Client = ReturnType<typeof conversationApi>['memory']
 const blankProject = (): ProjectDetails => ({ goal: '', stage: '', completed: '', decisions: '', next: '', issues: '' })
 const blank = (text = ''): MemoryDraft => ({ category: 'facts', title: '', text, status: 'confirmed', cloudAllowed: false })
 
-export function MemoryPanel({ locale, client, conversation, preview, batchId, close, openDialogue }: {
+export function MemoryPanel({ locale, client, conversation, preview, batchId, close, openDialogue, onStoryDraft }: {
   locale: Locale
   client: Client
   conversation?: string
@@ -72,6 +72,7 @@ export function MemoryPanel({ locale, client, conversation, preview, batchId, cl
   batchId?: string
   close: () => void
   openDialogue: (id: string) => void
+  onStoryDraft?: (story: string) => void
 }) {
   const t = labels[locale]
   const dialog = useRef<HTMLDialogElement>(null)
@@ -197,6 +198,7 @@ export function MemoryPanel({ locale, client, conversation, preview, batchId, cl
       </form>}
       {page && <SmartMemoryDrafts locale={locale} client={client} proposals={page.proposals ?? []}
         busy={busy} enabled={page.policy.enabled} batchId={batchId} action={action} refresh={refreshing} notify={setNotice}
+        onStoryDraft={page.dialogueEnabled ? onStoryDraft : undefined}
         categories={Object.fromEntries(memoryCategories.map((category, index) => [category, t.categories[index]]))} fields={t.project} />}
       {preview?.recent && <section>
         <h3>{t.recent}</h3>

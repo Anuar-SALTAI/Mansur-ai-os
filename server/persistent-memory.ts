@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { isMemoryCategory, memoryCategories, memoryTextLimit, memoryTitleLimit, projectFieldLimit, projectFields,
+import { isMemoryCategory, memoryCategories, memoryTextLimit, memoryTitleLimit, projectFieldLimit, projectFields, referencesOwnInterests,
   type MemoryActivity, type MemoryCategory, type MemoryDraft, type MemoryEntry, type MemoryPolicy, type MemoryProposal, type MemoryQuestion, type MemoryRevision, type MemorySource, type ProjectDetails } from '../shared/persistent-memory.ts'
 import type { ExtractedMemory } from './memory-extraction.ts'
 import { CoreError } from './errors.ts'
+import { interestRelevance, isInterest, memoryColor, recalledColor } from './memory-semantics.ts'
 
 export const persistentMemoryMigration = `
   ALTER TABLE conversations ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1 CHECK (memory_enabled IN (0, 1));
@@ -77,7 +78,7 @@ const conceptAliases: Record<string, readonly string[]> = {
   'profile.place': ['город проживания', 'город', 'тұратын қала', 'қала'],
   'profile.profession': ['профессия', 'работа', 'мамандық'],
   'profile.employer': ['место работы', 'работодатель', 'жұмыс орны'],
-  'preference.color': ['любимый цвет', 'предпочтительный цвет', 'цвет', 'сүйікті түс', 'ұнататын түс', 'түс'],
+  'preference.color': ['любимый цвет', 'мой любимый цвет', 'предпочтительный цвет', 'цвет', 'сүйікті түс', 'сүйікті түсім', 'ұнататын түс', 'ұнататын түсім', 'түс'],
   'preference.drink': ['любимый напиток', 'напиток', 'сүйікті сусын', 'сусын'],
   'preference.language': ['язык общения', 'язык', 'қарым қатынас тілі', 'тіл'],
 }
@@ -154,10 +155,17 @@ function snapshot(entry: MemoryEntry): MemoryDraft {
   return { category, title, text, project, status, cloudAllowed }
 }
 
-type Candidate = Omit<MemoryProposal, 'id' | 'createdAt' | 'source'> & { concept?: string }
+function contentFingerprint({ category, title, text, project, status, concept, expiresAt }: MemoryEntry) {
+  return createHash('sha256').update(JSON.stringify([category, title, text, project, status, concept, expiresAt])).digest('hex')
+}
+
+type Candidate = Omit<MemoryProposal, 'id' | 'createdAt' | 'source'> & { baseline?: string }
 type ProposalRow = { id: string; data: string; source: string; createdAt: number }
-function proposal(row: ProposalRow): MemoryProposal & { concept?: string } {
-  return { ...JSON.parse(row.data) as Candidate, id: row.id, createdAt: row.createdAt, source: JSON.parse(row.source) as MemorySource }
+function proposal(row: ProposalRow) {
+  const { baseline, batchId, draft, evidence, sensitive, conflict, target, concept, expiresAt } = JSON.parse(row.data) as Candidate
+  const item: MemoryProposal = { id: row.id, createdAt: row.createdAt, source: JSON.parse(row.source) as MemorySource,
+    batchId, draft, evidence, sensitive, conflict, target, concept, expiresAt }
+  return { item, baseline }
 }
 
 function searchTerms(text: string, relevantOnly: boolean, expand = false) {
@@ -294,7 +302,7 @@ export class PersistentMemory {
     const rows = this.#db.prepare('SELECT id, data, source, created_at AS createdAt FROM memory_proposals WHERE owner_id = ? ORDER BY created_at DESC, rowid LIMIT ?')
       .all(owner, proposalLimit) as ProposalRow[]
     return rows.map((row) => {
-      const item = proposal(row)
+      const { item } = proposal(row)
       const before = item.target && this.get(owner, item.target.id)
       return before ? { ...item, before: snapshot(before) } : item
     })
@@ -313,8 +321,10 @@ export class PersistentMemory {
     const target = this.#match(owner, candidate)
     if (!target) return { target, draft: candidate.draft, duplicate: false, conflict: false }
     if (!target.project || !candidate.draft.project) {
+      const color = candidate.concept === 'preference.color' && memoryColor(candidate.draft.text)
+      const sameColor = color && color.color.id === memoryColor(target.text)?.color.id
       return { target, draft: candidate.draft,
-        duplicate: sameValue(target.text, candidate.draft.text) && (!target.expiresAt || target.expiresAt > Date.now()), conflict: true }
+        duplicate: (sameColor || sameValue(target.text, candidate.draft.text)) && (!target.expiresAt || target.expiresAt > Date.now()), conflict: true }
     }
     const patch = candidate.draft.project
     const keys = projectFields.filter((key) => patch[key] && !sameValue(patch[key], target.project![key]))
@@ -351,7 +361,7 @@ export class PersistentMemory {
         const signature = JSON.stringify([item.concept, titleKey(item.draft.title), titleKey(item.draft.text), item.draft.project])
         if (this.#db.prepare('SELECT 1 FROM memory_proposals WHERE owner_id = ? AND signature = ?').get(owner, signature)) continue
         const prior = item.concept && (this.#db.prepare(`SELECT id, data, source, created_at AS createdAt FROM memory_proposals
-          WHERE owner_id = ? AND json_extract(data, '$.concept') = ?`).all(owner, item.concept) as ProposalRow[]).map(proposal)
+          WHERE owner_id = ? AND json_extract(data, '$.concept') = ?`).all(owner, item.concept) as ProposalRow[]).map((row) => proposal(row).item)
         if (prior && !draft.project && prior.some((pendingItem) => sameValue(pendingItem.draft.text, draft.text))) continue
         const conflictingPending = (prior || []).filter((pendingItem) => {
           const previousProject = pendingItem.draft.project
@@ -365,7 +375,7 @@ export class PersistentMemory {
             WHERE owner_id = ? AND id = ?`).run(owner, pendingItem.id)
         }
         const sensitive = item.sensitive || Boolean(target && target.category === 'profile')
-        if (!onboarding && policy.capture === 'auto' && !sensitive && !conflict && !pendingConflict) {
+        if (!onboarding && policy.capture === 'auto' && !item.reviewOnly && !sensitive && !conflict && !pendingConflict) {
           const count = Number(this.#db.prepare('SELECT count(*) AS total FROM memory_entries WHERE owner_id = ?').get(owner)?.total)
           if (target || count < maximumEntries) {
             this.#save(owner, draft, source, target, item)
@@ -376,7 +386,7 @@ export class PersistentMemory {
         if (pending >= proposalLimit) continue
         activity.batchId ??= randomUUID()
         const proposalData: Candidate = { ...item, draft, batchId: activity.batchId, sensitive, conflict: conflict || pendingConflict,
-          ...(target && { target: { id: target.id, revision: target.revision } }) }
+          ...(target && { target: { id: target.id, revision: target.revision }, baseline: contentFingerprint(target) }) }
         this.#db.prepare('INSERT INTO memory_proposals VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), owner, signature, JSON.stringify(proposalData), JSON.stringify(source), conversation, target?.id ?? null, Date.now())
         pending++
@@ -396,18 +406,18 @@ export class PersistentMemory {
       })
       const now = Date.now()
       if (accept && (!confirmed || !this.policy(owner).enabled ||
-        selected.some((item) => (item.sensitive || item.conflict) && !sensitiveConfirmed))) throw new CoreError('memory_consent')
-      const changed: string[] = []
-      for (const item of selected) {
+        selected.some(({ item }) => (item.sensitive || item.conflict) && !sensitiveConfirmed))) throw new CoreError('memory_consent')
+      const changed: MemoryEntry[] = []
+      for (const { item, baseline } of selected) {
         if (accept) {
           if (item.expiresAt && item.expiresAt <= now) throw new CoreError('conflict')
           if (item.source.kind === 'conversation' && !this.#db.prepare(
             'SELECT 1 FROM conversations WHERE id = ? AND owner_id = ? AND memory_enabled = 1',
           ).get(item.source.conversationId, owner)) throw new CoreError('memory_consent')
           const current = this.#match(owner, item)
-          if (current?.id !== item.target?.id || current?.revision !== item.target?.revision) throw new CoreError('conflict')
-          const saved = this.#save(owner, { ...item.draft, cloudAllowed: false }, item.source, item.target, item)
-          changed.push(saved.id)
+          if (current?.id !== item.target?.id || (current && current.revision !== item.target?.revision &&
+            (!baseline || contentFingerprint(current) !== baseline))) throw new CoreError('conflict')
+          changed.push(this.#save(owner, { ...item.draft, cloudAllowed: false }, item.source, current, item))
         }
         this.#db.prepare('DELETE FROM memory_proposals WHERE owner_id = ? AND id = ?').run(owner, item.id)
       }
@@ -417,6 +427,7 @@ export class PersistentMemory {
 
   recall(owner: string, question: MemoryQuestion): MemoryEntry[] {
     const { category, query, concept } = question
+    if (question.interests) return this.#interests(owner, query ?? '', false, 6)
     const modifiers = new Set(['каком', 'какой', 'какую', 'наш', 'нашего', 'нашем', 'біздің', 'қай', 'қандай', 'қазір',
       'на', 'мы', 'остановились', 'тоқтадық', 'где', 'фаза', 'статус', 'жерде'])
     const name = query && titleKey(query).split(' ').filter((word) => !modifiers.has(word) &&
@@ -427,9 +438,18 @@ export class PersistentMemory {
     const rows = this.#db.prepare(`SELECT ${fields} FROM memory_entries m WHERE m.owner_id = ? AND m.category = ?
       AND m.status = 'confirmed' AND (m.expires_at IS NULL OR m.expires_at > ?)
       AND (? IS NULL OR m.concept = ? OR m.title_key IN (SELECT value FROM json_each(?)))
-      ${queryScope} ORDER BY m.updated_at DESC, m.id DESC LIMIT 6`)
-      .all(owner, category, Date.now(), concept ?? null, concept ?? null, aliases, ...(specific ? [`title : (${specific})`] : [])) as Row[]
+      ${queryScope} ORDER BY (m.concept IS NOT NULL AND m.concept = ?) DESC, m.updated_at DESC, m.id DESC LIMIT 6`)
+      .all(owner, category, Date.now(), concept ?? null, concept ?? null, aliases, ...(specific ? [`title : (${specific})`] : []), concept ?? null) as Row[]
+    if (concept && rows[0]?.concept === concept) return [entry(rows[0])]
     return rows.map(entry)
+  }
+
+  #interests(owner: string, query: string, cloud: boolean, limit: number) {
+    const rows = this.#db.prepare(`SELECT ${fields} FROM memory_entries m WHERE m.owner_id = ? AND m.category = 'preferences'
+      AND m.status = 'confirmed' AND (? = 0 OR m.cloud_allowed = 1) AND (m.expires_at IS NULL OR m.expires_at > ?)
+      ORDER BY m.updated_at DESC, m.id DESC`).all(owner, +cloud, Date.now()) as Row[]
+    return rows.map(entry).filter(isInterest)
+      .sort((left, right) => interestRelevance(right, query) - interestRelevance(left, query)).slice(0, limit)
   }
 
   rememberTurnReferences(conversation: string, turn: string, records: readonly MemoryEntry[]) {
@@ -444,6 +464,7 @@ export class PersistentMemory {
   }
 
   relevant(owner: string, text: string, cloud: boolean): MemoryEntry[] {
+    if (referencesOwnInterests(text)) return this.#interests(owner, text, cloud, 3)
     const terms = searchTerms(text, true, !cloud)
     if (!terms) return []
     const rows = this.#db.prepare(`SELECT ${fields} FROM memory_fts
@@ -458,8 +479,9 @@ export class PersistentMemory {
 export function memoryData(records: readonly MemoryEntry[]) {
   const excerpts = []
   let size = 2
-  for (const { title, text, category, project, updatedAt } of records) {
-    const data = { category, title, updatedAt, notes: Array.from(text).slice(0, project ? 120 : 520).join(''),
+  for (const { title, text, category, concept, project, updatedAt } of records) {
+    const notes = concept === 'preference.color' ? recalledColor(text) : text
+    const data = { category, title, concept, updatedAt, notes: Array.from(notes).slice(0, project ? 120 : 520).join(''),
       ...(project && { project: Object.fromEntries(projectFields.map((key) => [key, Array.from(project[key]).slice(0, 160).join('')])) }) }
     const added = JSON.stringify(data).length + 1
     if (size + added > contextSize) continue

@@ -133,8 +133,8 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, onTiming, onCompleted,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming;
+    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, memoryReview, onTiming, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean;
     onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }, canSpeak: boolean) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
@@ -169,7 +169,7 @@ export function useChat(locale: Locale) {
           setMemoryActivity(event.memoryActivity)
         }
         setActive(turn)
-      }, continuedFrom, voiceSession, handsFree, voiceTiming)
+      }, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview)
       const finalTurn = turn
       if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }

@@ -7,6 +7,7 @@ import { extractMemory } from '../server/memory-extraction.ts'
 import { PublicReply } from '../server/public-reply.ts'
 import { Memory } from '../server/memory.ts'
 import { ModelRouter } from '../server/providers/router.ts'
+import { OpenAIProvider } from '../server/providers/openai.ts'
 import type { MeteredProvider } from '../server/providers/model.ts'
 import { VoiceSessionManager } from '../server/voice/session.ts'
 import { defaultVoice } from '../shared/voice.ts'
@@ -25,7 +26,7 @@ function makeCore(storage: Memory, provider?: MeteredProvider) {
 }
 
 async function turn(core: MansurCore, conversationId: string, text: string, options: {
-  locale?: Locale; voiceSession?: string; handsFree?: boolean; cloudConsent?: boolean
+  locale?: Locale; voiceSession?: string; handsFree?: boolean; cloudConsent?: boolean; memoryReview?: boolean
 } = {}) {
   const events: TurnEvent[] = []
   const turnId = randomUUID()
@@ -62,7 +63,9 @@ test('one RU/KZ onboarding narrative becomes a package without saving guesses, q
   assert.throws(() => core.resolveMemoryProposals(owner, ids, true, true, false), { code: 'memory_consent' })
   assert.equal(core.exportMemory(owner).entries.length, 0)
   const result = core.resolveMemoryProposals(owner, ids, true, true, true)
-  assert.deepEqual(result, { processed: 9, saved: 9 })
+  assert.equal(result.processed, 9)
+  assert.equal(result.saved, 9)
+  assert.equal(result.entries.length, 9)
   assert.ok(core.exportMemory(owner).entries.every(({ source, cloudAllowed }) => source.kind === 'onboarding' && !cloudAllowed))
   assert.equal(pending(core).length, 0)
 })
@@ -301,4 +304,144 @@ test('finishing after a consent revocation accepts neither nominations nor norma
   assert.match((await request).text, /Принято/)
   assert.equal(pending(core).length, 0)
   assert.equal(core.exportMemory(owner).entries.length, 0)
+})
+
+test('legacy blue is stated once and confirmed green replaces it across SQLite restart', async () => {
+  using dir = tempDirectory('mansur-color-regression-')
+  const path = join(dir.path, 'memory.sqlite')
+  let savedId = ''
+  {
+    using storage = new TestMemory(path)
+    const core = makeCore(storage)
+    const blue = core.saveMemory(owner, { title: 'Сүйікті түсім', text: 'Мой любимый цвет — синий.',
+      category: 'preferences', status: 'confirmed', cloudAllowed: false, confirmed: true })
+    savedId = blue.id
+    const chat = core.create(owner).id
+    assert.equal((await turn(core, chat, 'Какой мой любимый цвет?')).text, 'Ваш любимый цвет — синий.')
+    await turn(core, chat, 'Менің сүйікті түсім бұрын көк еді, енді жасыл.', { locale: 'kk' })
+    const [change] = pending(core)
+    assert.equal(change.target?.id, blue.id)
+    assert.equal(change.before?.text, 'Мой любимый цвет — синий.')
+    assert.equal(change.draft.text, 'жасыл')
+    assert.throws(() => core.resolveMemoryProposals(owner, [change.id], true, true, false), { code: 'memory_consent' })
+    const permissionOnly = core.saveMemory(owner, { ...blue, cloudAllowed: true, confirmed: true }, blue.id)
+    const result = core.resolveMemoryProposals(owner, [change.id], true, true, true)
+    assert.equal(result.saved, 1)
+    assert.equal(result.entries[0].id, blue.id)
+    assert.equal(result.entries[0].text, 'жасыл')
+    assert.equal(result.entries[0].revision, permissionOnly.revision + 1)
+  }
+  using storage = new TestMemory(path)
+  const core = makeCore(storage)
+  assert.equal(core.exportMemory(owner).entries.length, 1)
+  assert.equal(storage.persistent.get(id, savedId)?.cloudAllowed, false)
+  assert.equal(core.memoryRevisions(owner, savedId)[0].draft.text, 'Мой любимый цвет — синий.')
+  const newChat = core.create(owner).id
+  assert.equal((await turn(core, newChat, 'Менің сүйікті түсім қандай?', { locale: 'kk' })).text, 'Сіздің сүйікті түсіңіз — жасыл.')
+})
+
+test('Kazakh fishing statement answers interest questions in both languages without recalling a colour', async () => {
+  using storage = new TestMemory(':memory:')
+  const core = makeCore(storage)
+  core.setMemoryPolicy(owner, approved)
+  const chat = core.create(owner).id
+  await turn(core, chat, 'Мой любимый цвет — синий.')
+  const result = await turn(core, chat, 'Мен балық аулауды ұнатамын', { locale: 'kk' })
+  assert.equal(result.events.find((event) => event.type === 'finished')?.memoryActivity?.saved, 1)
+  const newChat = core.create(owner).id
+  assert.equal((await turn(core, newChat, 'Менің қызығушылықтарым қандай?', { locale: 'kk' })).text,
+    'Сіздің қызығушылықтарыңыз — балық аулау.')
+  assert.equal((await turn(core, newChat, 'Какие у меня увлечения?')).text, 'Ваши увлечения — рыбалка.')
+  assert.equal((await turn(core, newChat, 'Какой мой любимый цвет?')).text, 'Ваш любимый цвет — синий.')
+})
+
+test('Luna extracts eight grounded facts in one metered turn and receives only scoped memory for recall', async () => {
+  using storage = new TestMemory(':memory:')
+  const account = [
+    'Бұл әңгімеде мені Айдар деп атай беріңіз, үйім Көкшетау қаласында.',
+    'Я много лет провожу инженерные изыскания.', 'Среди цветов мне ближе тёмный изумруд.',
+    'Бос күнімді балық аулауға арнаймын.', 'В Сарыарқа уже готов черновик прототипа.',
+    'Сарыарқа нужна для учёта воды.', 'До весны собираюсь выпустить каталог.', 'В прошлом году состоялся мой первый марафон.',
+  ]
+  const candidates = [
+    { kind: 'name', evidence: account[0], value: 'Айдар' },
+    { kind: 'city', evidence: account[0], value: 'Көкшетау' },
+    { kind: 'profession', evidence: account[1], value: 'инженерные изыскания' },
+    { kind: 'color', evidence: account[2], value: 'тёмный изумруд' },
+    { kind: 'interest', evidence: account[3], value: 'балық аулауға' },
+    { kind: 'project', evidence: account[4], value: 'Сарыарқа', project: { stage: 'черновик прототипа' } },
+    { kind: 'project', evidence: account[5], value: 'Сарыарқа', project: { goal: 'учёта воды' } },
+    { kind: 'plan', evidence: account[6], value: 'выпустить каталог' },
+    { kind: 'event', evidence: account[7], value: 'первый марафон' },
+    { kind: 'city', evidence: account[0], value: 'Алматы' },
+    { kind: 'event', evidence: 'У меня есть яхта.', value: 'яхта' },
+    { kind: 'project', evidence: 'Я храню пароль для Демонстрации.', value: 'Демонстрации' },
+  ]
+  const story = [...account, 'Позднее он пошутил: «У меня есть яхта.»'].join(' ')
+  assert.ok(extractMemory(story).length < 8)
+  type Call = { path: string; model: string; input: { role: string; content: string }[]; instructions: string; store?: boolean }
+  const calls: Call[] = []
+  const provider = new OpenAIProvider('synthetic-test-key', luna, async (url, init) => {
+    const path = new URL(String(url)).pathname
+    const body = JSON.parse(String(init?.body)) as Omit<Call, 'path'>
+    calls.push({ path, ...body })
+    if (path.endsWith('/input_tokens')) return Response.json({ object: 'response.input_tokens', input_tokens: 1800 })
+    assert.equal(path, '/v1/responses')
+    const delta = body.input.at(-1)?.content === story
+      ? `Түсіндім. <mansur-memory>${JSON.stringify(candidates)}</mansur-memory>`
+      : 'Сіз балық аулауды ұнатасыз.'
+    const events = [
+      { type: 'response.output_text.delta', delta },
+      { type: 'response.completed', response: { model: luna, service_tier: 'default', usage: {
+        input_tokens: 1600, input_tokens_details: { cached_tokens: 0 }, output_tokens: 250,
+        output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 1850,
+      } } },
+    ]
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  const core = makeCore(storage, provider)
+  core.setMemoryPolicy(owner, approved)
+  const cloud = core.create(owner, luna, true).id
+  const sent = await turn(core, cloud, story, { locale: 'kk', cloudConsent: true, memoryReview: true })
+  assert.equal(sent.text.trim(), 'Түсіндім.')
+  assert.equal(calls.length, 2)
+  assert.match(calls[1].instructions, /For project use value as the exact project name/)
+  assert.ok(!storage.getTurn(cloud, sent.turnId)?.output.includes('mansur-memory'))
+  const proposals = pending(core)
+  assert.equal(proposals.length, 8)
+  assert.equal(new Set(proposals.map(({ batchId }) => batchId)).size, 1)
+  assert.equal(core.exportMemory(owner).entries.length, 0)
+  assert.doesNotMatch(JSON.stringify(proposals), /Алматы|яхта|пароль/)
+  assert.deepEqual(proposals.find(({ draft }) => draft.category === 'projects')?.draft.project,
+    { goal: 'учёта воды', stage: 'черновик прототипа', completed: '', decisions: '', next: '', issues: '' })
+  assert.equal(core.resolveMemoryProposals(owner, proposals.map(({ id }) => id), true, true, true).saved, 8)
+  const local = core.create(owner).id
+  assert.match((await turn(core, local, 'Менің атым кім?', { locale: 'kk' })).text, /Айдар/)
+  assert.match((await turn(core, local, 'Мен қайда тұрамын?', { locale: 'kk' })).text, /Көкшетау/)
+  assert.match((await turn(core, local, 'Жоба Сарыарқа қай кезеңде?', { locale: 'kk' })).text, /черновик прототипа/)
+
+  const recall = core.create(owner, luna, true).id
+  const ask = 'Менің қызығушылықтарым қандай?'
+  assert.match((await turn(core, recall, ask, { locale: 'kk', cloudConsent: true })).text, /балық аулау/)
+  const fishing = core.exportMemory(owner).entries.find(({ concept }) => concept === 'interest:fishing')!
+  core.saveMemory(owner, { ...fishing, cloudAllowed: true, confirmed: true }, fishing.id)
+  assert.match((await turn(core, recall, ask, { locale: 'kk', cloudConsent: true })).text, /балық аулау/)
+  core.setMemoryPolicy(owner, { enabled: true, cloudAllowed: true, confirmed: true })
+  assert.match((await turn(core, recall, ask, { locale: 'kk' })).text, /балық аулау/)
+  assert.equal(calls.length, 2)
+  assert.equal((await turn(core, recall, ask, { locale: 'kk', cloudConsent: true })).text, 'Сіз балық аулауды ұнатасыз.')
+  assert.deepEqual(calls.map(({ path, model }) => [path, model]), [
+    ['/v1/responses/input_tokens', luna], ['/v1/responses', luna], ['/v1/responses/input_tokens', luna], ['/v1/responses', luna],
+  ])
+  const final = calls[3]
+  assert.equal(final.store, false)
+  assert.equal(final.input.length, 2)
+  assert.match(final.input[0].content, /MANSUR_MEMORY_DATA\n.*interest:fishing.*балық аулауға/)
+  assert.doesNotMatch(JSON.stringify(final.input), /Айдар|Көкшетау|Сарыарқа|изумруд/)
+  assert.equal(final.input[1].content, ask)
+  assert.ok(storage.billing.report(id).day.costNanos > 0)
+  storage.billing.setLimits(id, { requestCents: 0, dayCents: 100, monthCents: 500 })
+  await assert.rejects(turn(core, recall, ask, { locale: 'kk', cloudConsent: true }), { code: 'budget_limit' })
+  assert.equal(calls.length, 4)
 })

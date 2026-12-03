@@ -69,7 +69,7 @@ export function conversationApi(token: string) {
       resolve: async (ids: string[], accept: boolean, confirmed: boolean, sensitiveConfirmed: boolean) =>
         (await request('/memory/proposals', token, {
           method: 'POST', body: JSON.stringify({ ids, accept, confirmed, sensitiveConfirmed }),
-        })).json() as Promise<{ processed: number; saved: number }>,
+        })).json() as Promise<{ processed: number; saved: number; entries: Pick<MemoryEntry, 'id' | 'title' | 'text' | 'revision' | 'project'>[] }>,
       revisions: async (id: string) => (await request(`/memory/${id}/revisions`, token)).json() as Promise<MemoryRevision[]>,
       dialogue: async (id: string, enabled: boolean) => (await request(`/conversations/${id}/memory`, token, {
         method: 'PUT', body: JSON.stringify({ enabled }),
@@ -117,9 +117,9 @@ export function conversationApi(token: string) {
     delete: async (id: string) => { await request(`/conversations/${id}`, token, { method: 'DELETE' }) },
     cancel: async (id: string, turnId: string) =>
       { await request(`/conversations/${id}/turns/${turnId}/cancel`, token, { method: 'POST' }) },
-    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string, handsFree?: boolean, voiceTiming?: VoiceTiming) {
+    async stream(id: string, turnId: string, text: string, locale: Locale, cloudConsent: boolean, signal: AbortSignal, onEvent: (event: TurnEvent) => void, continuedFrom?: string, voiceSession?: string, handsFree?: boolean, voiceTiming?: VoiceTiming, memoryReview?: boolean) {
       const res = await request(`/conversations/${id}/turns`, token, {
-        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming }), signal,
+        method: 'POST', body: JSON.stringify({ turnId, text: continuedFrom ? undefined : text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview }), signal,
       })
       if (!res.body || !res.headers.get('content-type')?.startsWith('application/x-ndjson')) throw new ApiError('connection_lost')
       const reader = res.body.getReader()

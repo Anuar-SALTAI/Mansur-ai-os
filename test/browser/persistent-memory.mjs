@@ -12,7 +12,19 @@ import { closeTestServer, TestMemory, tempDirectory } from '../fixtures/resource
 const { chromium } = await import(process.env.MANSUR_TEST_PLAYWRIGHT ?? 'playwright')
 using directory = tempDirectory('mansur-memory-browser-')
 using storage = new TestMemory(join(directory.path, 'memory.sqlite'))
-const core = new MansurCore(storage, new ModelRouter(new MockProvider()))
+const story = 'До весны собираюсь выпустить путеводитель.'
+let generations = 0
+const provider = {
+  async countInput() { return 180 },
+  async *stream(request, accounting) {
+    generations++
+    assert.equal(request.messages.at(-1)?.content, story)
+    accounting.onUsage({ input: 160, cached: 0, cacheWrite30m: 0, cacheWrite12h: 0, output: 30, reasoning: 0 })
+    const candidate = { kind: 'plan', evidence: story, value: 'выпустить путеводитель' }
+    yield `Понятно. <mansur-memory>${JSON.stringify([candidate])}</mansur-memory>`
+  },
+}
+const core = new MansurCore(storage, new ModelRouter(new MockProvider(), [{ id: 'gpt-6-luna', provider: 'openai', client: provider }]))
 const passphrase = 'synthetic-memory-browser-fixture'
 const http = integrationApi({ core: () => core, files: staticFiles(fileURLToPath(new URL('../../dist', import.meta.url))), password: passphrase })
 let browser
@@ -148,7 +160,7 @@ try {
   assert.equal(await dialogButton('Подтвердить выбранные').isEnabled(), false)
   await proposals.getByRole('checkbox', { name: 'Подтверждаю выбранные чувствительные записи и изменения' }).check()
   await dialogButton('Подтвердить выбранные').click()
-  await dialog.getByText('Записей сохранено · 4', { exact: true }).waitFor()
+  await dialog.getByText(/^Записей сохранено · 4 · /u).waitFor()
   assert.equal(postedTurns.length, 3)
 
   await dialog.getByLabel('Режим долговременной памяти').selectOption('auto')
@@ -163,7 +175,46 @@ try {
   await send('Какой мой любимый цвет?')
   await page.locator('.mansur-transcript').getByText('Ваш любимый цвет — синий.', { exact: true }).waitFor()
   assert.equal(await dialog.count(), 0)
+  await send('Менің сүйікті түсім бұрын көк еді, енді жасыл.')
+  await button('Проверить предложения памяти · 1').click()
+  await dialog.getByText('Предлагаемое значение · жасыл', { exact: true }).waitFor()
+  await dialog.getByRole('checkbox', { name: 'Сүйікті түс', exact: true }).check()
+  assert.equal(await dialogButton('Подтвердить выбранные').isEnabled(), false)
+  await dialog.getByRole('checkbox', { name: 'Подтверждаю выбранные чувствительные записи и изменения' }).check()
+  await dialogButton('Подтвердить выбранные').click()
+  await dialog.getByText('Записей сохранено · 1 · Сүйікті түс — жасыл', { exact: true }).waitFor()
+  await dialogButton('Закрыть').click()
+  await send('Мен балық аулауды ұнатамын')
+  await page.getByText('Сохранено в память · 1', { exact: true }).waitFor()
+  await button('Новый диалог').click()
+  await send('Менің қызығушылықтарым қандай?')
+  const interests = page.locator('.mansur-transcript').getByText('Ваши увлечения — рыбалка и музыка.', { exact: true })
+    .or(page.locator('.mansur-transcript').getByText('Ваши увлечения — музыка и рыбалка.', { exact: true }))
+  await interests.waitFor()
+  await send('Какой мой любимый цвет?')
+  await page.locator('.mansur-transcript').getByText('Ваш любимый цвет — зелёный.', { exact: true }).waitFor()
+  console.log('Confirmed blue-to-green update and cross-dialogue recall of fishing passed.')
   console.log('Onboarding batch, separate sensitive approval, opt-in autosave and direct recall passed.')
+
+  await button('Настройки моделей').click()
+  await page.locator('#new-model').selectOption('gpt-6-luna')
+  await button('Создать облачный диалог').click()
+  await page.locator('.mansur-cloud-notice').waitFor()
+  await openMemory()
+  await dialog.getByText('Расскажите о себе', { exact: true }).click()
+  await dialog.getByLabel('Рассказ о себе').fill(story)
+  const postsBeforeHandoff = postedTurns.length
+  await dialogButton('Перенести в облачный диалог').click()
+  assert.equal(await page.locator('#message').inputValue(), story)
+  assert.equal(await button('Отправить').isEnabled(), false)
+  assert.equal(generations, 0)
+  assert.equal(postedTurns.length, postsBeforeHandoff)
+  await page.locator('.mansur-consent input').check()
+  await button('Отправить').click()
+  await button('Проверить предложения памяти · 1').click()
+  await dialog.getByText('Предлагаемое значение · выпустить путеводитель', { exact: true }).waitFor()
+  assert.equal(generations, 1)
+  console.log('Cloud onboarding handoff remained a draft until text consent and a manual send.')
   assert.deepEqual(crashes, [])
   assert.deepEqual(external, [])
   console.log('1366×768 Chromium: bilingual local commands, project recall across conversations, permissions, edit, JSON export and confirmed deletion')

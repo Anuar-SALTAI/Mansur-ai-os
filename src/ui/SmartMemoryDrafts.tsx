@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { conversationApi } from '../api'
-import type { Locale } from '../../shared/protocol'
+import { MAX_MESSAGE, type Locale } from '../../shared/protocol'
 import { onboardingLimit, projectFields, type MemoryProposal } from '../../shared/persistent-memory'
 
 type Client = ReturnType<typeof conversationApi>['memory']
@@ -11,6 +11,7 @@ const words = {
     confirm: 'Подтверждаю выбранные чувствительные записи и изменения',
     sensitive: 'Требует отдельного подтверждения', conflict: 'Заменяет существующие сведения', before: 'Сейчас в памяти',
     none: 'Новых предложений нет.', found: 'Предложений подготовлено', saved: 'Записей сохранено', rejected: 'Предложений отклонено',
+    draft: 'Перенести в облачный диалог', proposedValue: 'Предлагаемое значение',
   },
   kk: {
     onboarding: 'Өзіңіз туралы айтыңыз', story: 'Өзіңіз туралы әңгіме', propose: 'Топтама дайындау', proposals: 'Жад ұсыныстары', all: 'Барлық ұсыныстар',
@@ -18,10 +19,11 @@ const words = {
     confirm: 'Таңдалған сезімтал жазбалар мен өзгерістерді растаймын',
     sensitive: 'Бөлек растау қажет', conflict: 'Бұрынғы мәліметті ауыстырады', before: 'Жадтағы ағымдағы жазба',
     none: 'Жаңа ұсыныс жоқ.', found: 'Ұсыныс дайындалды', saved: 'Жазба сақталды', rejected: 'Ұсыныс қабылданбады',
+    draft: 'Бұлттағы диалогке көшіру', proposedValue: 'Ұсынылған мән',
   },
 }
 
-export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, batchId, action, refresh, notify, categories, fields }: {
+export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, batchId, action, refresh, notify, categories, fields, onStoryDraft }: {
   locale: Locale
   client: Client
   proposals: MemoryProposal[]
@@ -33,6 +35,7 @@ export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, ba
   notify: (message: string) => void
   categories: Readonly<Record<string, string>>
   fields: readonly string[]
+  onStoryDraft?: (story: string) => void
 }) {
   const t = words[locale]
   const [story, setStory] = useState('')
@@ -49,7 +52,9 @@ export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, ba
       setSelected([])
       setConfirmed(false)
       refresh()
-      notify(`${accept ? t.saved : t.rejected} · ${accept ? result.saved : result.processed}`)
+      const values = result.entries.slice(0, 3).map(({ title, text, project }) => [title, text || project?.stage].filter(Boolean).join(' — '))
+      const details = values.length ? ` · ${values.join(', ')}` : ''
+      notify(accept ? `${t.saved} · ${result.saved}${details}` : `${t.rejected} · ${result.processed}`)
     })
   }
 
@@ -71,6 +76,8 @@ export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, ba
         <label>{t.story}<textarea aria-label={t.story} maxLength={onboardingLimit} rows={6} value={story}
           onChange={(event) => setStory(event.target.value)} /></label>
         <button className="bl-btn" type="submit" disabled={busy || !story.trim()}>{t.propose}</button>
+        {onStoryDraft && <button className="bl-btn" type="button" disabled={busy || !story.trim() || story.trim().length > MAX_MESSAGE}
+          onClick={() => onStoryDraft(story.trim())}>{t.draft}</button>}
       </form>
     </details>}
     {proposals.length > 0 && <section aria-label={t.proposals} className="mansur-memory-results">
@@ -104,6 +111,7 @@ export function SmartMemoryDrafts({ locale, client, proposals, busy, enabled, ba
             <div key={key}><dt>{fields[index]}</dt><dd>{before.project[key]}</dd></div>)}</dl>}
         </details>}
         <p className="mansur-memory-content">{evidence}</p>
+        {draft.text && draft.text !== evidence && <p className="mansur-memory-content">{t.proposedValue} · {draft.text}</p>}
         {draft.project && <dl>{projectFields.map((key, index) => draft.project?.[key] &&
           <div key={key}><dt>{fields[index]}</dt><dd>{draft.project[key]}</dd></div>)}</dl>}
       </article>)}

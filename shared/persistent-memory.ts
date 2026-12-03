@@ -86,18 +86,28 @@ export type MemoryProposal = {
 export type MemoryActivity = { proposed: number; saved: number; batchId?: string }
 export type MemoryRevision = { revision: number; changedAt: number; source: MemorySource; draft: MemoryDraft }
 
-export type MemoryQuestion = { category: MemoryCategory; concept?: string; query?: string; previous?: boolean }
+export type MemoryQuestion = { category: MemoryCategory; concept?: string; query?: string; previous?: boolean; interests?: true }
+
+export function referencesOwnInterests(text: string) {
+  return !/[«»"`]/u.test(text) && /(?:^|\s)(?:мо(?:й|я|ё|е|и|их|им|ими|ю)|у меня|менің|маған|мен нені|мен неге|мен немен)(?=\s|$)/iu.test(text) &&
+    /(?:интерес|увлеч|хобби|люблю|қызығ|әуес|ұнат|бос уақыт)/iu.test(text)
+}
 
 export function memoryQuestion(input: string): MemoryQuestion | undefined {
   const text = input.trim().normalize('NFC').toLocaleLowerCase('ru').replace(/^(?:мансур|мансұр)[, ]+\s*/u, '')
   if (/[«»"`]/u.test(text)) return undefined
   const command = parseMemoryCommand(text)
   if (command?.kind === 'recall' && command.category) return { category: command.category, previous: command.previous }
+  if (/[.!?…]\s+\S|[\r\n;]/u.test(text)) return undefined
   if (/(?:мой|любимый|предпочитаю|менің|ұнататын|сүйікті)/u.test(text) &&
     /(?:какой|какая|что|қандай|қайсы)/u.test(text)) {
     if (/цвет|түсім|түс\b/u.test(text)) return { category: 'preferences', concept: 'preference.color' }
     if (/напит|сусын|ішем/u.test(text)) return { category: 'preferences', concept: 'preference.drink' }
     if (/тіл|язык/u.test(text)) return { category: 'preferences', concept: 'preference.language' }
+  }
+  if (referencesOwnInterests(text) &&
+    /(?:^|\s)(?:какие|каково|чем|что|расскажи|қандай|немен|неге|нені|не)(?=\s|[?.!]|$)/u.test(text)) {
+    return { category: 'preferences', interests: true, query: text }
   }
   if (/^(?:где я живу|қайда тұрамын|мен қайда тұрамын)(?:[?.!])?$/u.test(text)) return { category: 'profile', concept: 'profile.place' }
   if (/^(?:как меня зовут|менің атым кім|атым кім)(?:[?.!])?$/u.test(text)) return { category: 'profile', concept: 'profile.name' }

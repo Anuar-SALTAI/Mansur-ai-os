@@ -339,7 +339,7 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming } = await body(req)
+      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview } = await body(req)
       if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
         throw new CoreError('invalid_request')
       }
@@ -347,6 +347,9 @@ export function integrationApi(options: {
         throw new CoreError('invalid_request')
       }
       if (handsFree !== undefined && (typeof handsFree !== 'boolean' || (handsFree && !voiceSession))) {
+        throw new CoreError('invalid_request')
+      }
+      if (memoryReview !== undefined && (memoryReview !== true || continuedFrom !== undefined || voiceSession !== undefined)) {
         throw new CoreError('invalid_request')
       }
       if (voiceSession !== undefined && (typeof voiceSession !== 'string' || !isId.test(voiceSession) || continuedFrom !== undefined)) {
@@ -368,7 +371,8 @@ export function integrationApi(options: {
       if (res.destroyed) disconnect.abort()
       try {
         await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
-          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true, voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming) },
+          locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true,
+          voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming), memoryReview: memoryReview === true },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {
