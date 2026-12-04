@@ -63,6 +63,7 @@ export type ErrorCode = TurnError
   | 'model_not_allowed'
   | 'internet_off'
   | 'internet_query'
+  | 'backup_finance'
   | 'continuation_unavailable'
   | 'voice_disabled'
   | 'voice_consent'

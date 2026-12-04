@@ -9,6 +9,7 @@ import { ModelRouter } from './providers/router.ts'
 import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
 import { InternetTools } from './internet/tools.ts'
+import { connectedBackup } from './backup/ipc.ts'
 
 import { AzureSpeech, OpenAITranscription } from './voice/providers.ts'
 import { VoiceSessionManager } from './voice/session.ts'
@@ -97,8 +98,10 @@ async function main() {
   let core: MansurCore
   let voice: VoiceSessionManager
   let memory: Memory | undefined
+  let stopping = false
+  const backup = connectedBackup(stop)
   const server = integrationApi({
-    core: () => core, voice: () => voice, password, files,
+    core: () => core, voice: () => voice, password, files, backup,
     audit: (event) => console.info('[mansur]', event),
   })
   try {
@@ -124,6 +127,7 @@ async function main() {
     console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()
+    if (process.connected) process.disconnect()
     server.close()
     const taken = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
     console.error(taken ? 'Port 8787 is already in use.' : 'MANSUR startup failed. Check the build and data directory.')
@@ -131,12 +135,17 @@ async function main() {
     return
   }
 
-  const stop = () => {
-    server.close(() => void Promise.all([core.stop(), voice.stop()]).finally(() => memory?.close()))
+  function stop() {
+    if (stopping) return
+    stopping = true
+    server.close(() => void Promise.all([core?.stop(), voice?.stop()]).then(() => memory?.close()).catch(() => {
+      process.exitCode = 1
+    }).finally(() => { if (process.connected) process.disconnect() }))
     server.closeAllConnections()
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  if (process.connected) process.send?.({ backup: 'ready' }, () => {})
 }
 
 await main()

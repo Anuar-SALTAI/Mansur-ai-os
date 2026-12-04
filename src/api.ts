@@ -1,4 +1,5 @@
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
+import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
 
@@ -7,10 +8,12 @@ import type { Transcribed, VoiceReport, VoiceSettings, VoiceTiming } from '../sh
 export class ApiError extends Error {
   readonly code: ErrorCode
   readonly budget?: BudgetLimit
-  constructor(code: ErrorCode, budget?: BudgetLimit) {
+  readonly problem?: BackupProblem
+  constructor(code: ErrorCode, budget?: BudgetLimit, problem?: BackupProblem) {
     super(code)
     this.code = code
     this.budget = budget
+    this.problem = problem
   }
 }
 
@@ -29,8 +32,8 @@ async function request(path: string, token?: string, init?: RequestInit) {
     throw new ApiError('connection_lost')
   }
   if (!response.ok) {
-    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit } | null
-    throw new ApiError(failure?.error ?? 'server_error', failure?.budget)
+    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit; problem?: BackupProblem } | null
+    throw new ApiError(failure?.error ?? 'server_error', failure?.budget, failure?.problem)
   }
   return response
 }
@@ -44,6 +47,14 @@ export async function login(password: string) {
 
 export function conversationApi(token: string) {
   return {
+    backup: {
+      call: async (action: BackupRequest) => (await request('/backup', token, action.action === 'report' ? undefined : {
+        method: 'POST', body: JSON.stringify(action),
+      })).json() as Promise<BackupResponse>,
+      finance: async (costNanos: number, confirmed: boolean) => {
+        await request('/backup/finance', token, { method: 'POST', body: JSON.stringify({ costNanos, confirmed }) })
+      },
+    },
     memory: {
       page: async (text: string, category: MemoryCategory | '', offset: number, conversation?: string) => {
         const query = new URLSearchParams({ q: text, offset: String(offset) })

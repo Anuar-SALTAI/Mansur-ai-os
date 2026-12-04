@@ -111,11 +111,39 @@ export class Billing {
   }
 
   check(owner: string, amount: number, now: number, group?: string, stage: BudgetLimit['stage'] = 'text') {
+    if (this.recoveryStatus()) throw new CoreError('backup_finance')
     const allowances = this.allowances(owner, now, group)
     for (const scope of ['request', 'day', 'month'] as const) {
       if (amount > allowances[scope]) throw new CoreError('budget_limit', {
         stage, scope, requiredNanos: amount, availableNanos: Math.max(0, allowances[scope]),
       })
+    }
+  }
+
+  recoveryStatus() {
+    return this.#db.prepare('SELECT archived_at AS archivedAt, restored_at AS restoredAt FROM recovery_finance WHERE singleton = 1')
+      .get() as { archivedAt: number; restoredAt: number } | undefined
+  }
+
+  reconcileRecovery(owner: string, costNanos: unknown, confirmed: unknown) {
+    if (confirmed !== true || typeof costNanos !== 'number' || !Number.isSafeInteger(costNanos) || costNanos < 0) {
+      throw new CoreError('invalid_request')
+    }
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      if (!this.recoveryStatus()) throw new CoreError('conflict')
+      if (this.#db.prepare(`SELECT 1 FROM model_charges WHERE owner_id = ? AND state IN ('reserved', 'unconfirmed') LIMIT 1`)
+        .get(owner)) throw new CoreError('backup_finance')
+      const operation = randomUUID()
+      const now = Date.now()
+      this.#db.prepare(`INSERT INTO model_charges
+        (id, owner_id, conversation_id, turn_id, model, tariff_version, opened_at, reserved_nanos, state, cost_nanos, reconciled_at)
+        VALUES (?, ?, ?, ?, 'recovery-adjustment', 'recovery-v1', ?, 0, 'reconciled', ?, ?)`)
+        .run(operation, owner, operation, operation, now, costNanos, now)
+      this.#db.exec('DELETE FROM recovery_finance; COMMIT')
+    } catch (error) {
+      this.#db.exec('ROLLBACK')
+      throw error
     }
   }
 
@@ -210,7 +238,7 @@ export class Billing {
       .all(owner) as PendingCharge[]
     const last = this.#db.prepare(`SELECT model, cost_nanos AS costNanos, ${usageFields} FROM model_charges
       WHERE owner_id = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1`).get(owner) as UsageRow | undefined
-    const remainingNanos = Math.max(0, Math.min(limits.dayCents * NANOS_PER_CENT - day.costNanos,
+    const remainingNanos = this.recoveryStatus() ? 0 : Math.max(0, Math.min(limits.dayCents * NANOS_PER_CENT - day.costNanos,
       limits.monthCents * NANOS_PER_CENT - month.costNanos) - pendingNanos)
     const latest = last ? { model: last.model, costNanos: last.costNanos, usage: last.input === null ? null : {
       input: last.input, cached: last.cached, cacheWrite30m: last.cacheWrite30m, cacheWrite12h: last.cacheWrite12h,

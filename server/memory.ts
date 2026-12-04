@@ -67,7 +67,19 @@ const migrations = [
     FOREIGN KEY (conversation_id, turn_id) REFERENCES turns(conversation_id, id) ON DELETE CASCADE
   );
   CREATE INDEX internet_event_owner ON internet_events(owner_id, sequence DESC);`,
+  `CREATE TABLE recovery_finance (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), archived_at INTEGER NOT NULL, restored_at INTEGER NOT NULL
+  );`,
 ]
+export const dataSchemaVersion = migrations.length
+
+export function initializeSchema(db: DatabaseSync, from: number, through = dataSchemaVersion) {
+  if (!Number.isInteger(from) || from < 0 || from > through || through > dataSchemaVersion) throw new Error('memory_version')
+  for (let version = from; version < through; version++) {
+    db.exec(migrations[version])
+    db.exec(`PRAGMA user_version = ${version + 1}`)
+  }
+}
 const conversationFields = 'id, title, updated_at AS updatedAt, model, cloud_text_allowed AS cloudTextAllowed, memory_enabled AS memoryEnabled'
 type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> & { cloudTextAllowed: number; memoryEnabled: number }
 
@@ -96,12 +108,8 @@ export class Memory {
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;')
       this.#transaction(() => {
         const version = this.#db.prepare('PRAGMA user_version').get()?.user_version
-        if (typeof version !== 'number' || version > migrations.length) throw new Error('memory_version')
-        for (const [index, sql] of migrations.entries()) {
-          if (index < version) continue
-          this.#db.exec(sql)
-          this.#db.exec(`PRAGMA user_version = ${index + 1}`)
-        }
+        if (typeof version !== 'number') throw new Error('memory_version')
+        initializeSchema(this.#db, version)
       })
     } catch (error) {
       this.#db.close()

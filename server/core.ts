@@ -294,6 +294,12 @@ export class MansurCore {
     return this.settings(principal)
   }
 
+  recoveryFinance(principal: Principal, values?: Record<string, unknown>) {
+    check(principal, values ? 'billing:reconcile' : 'settings:read')
+    if (values) this.#memory.billing.reconcileRecovery(principal.userId, values.costNanos, values.confirmed)
+    return this.#memory.billing.recoveryStatus()
+  }
+
   #route(model: string) {
     const route = this.#router.get(model)
     if (!route) throw new CoreError('model_not_allowed')

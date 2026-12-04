@@ -503,6 +503,7 @@ export default function App() {
           void chat.open(target)
         }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
+        backup={chat.backup} onBackupChange={() => { void chat.refreshSettings() }}
         onInternet={chat.saveInternet}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}
         onMemory={chat.memory ? () => { setSettingsOpen(false); setMemoryPanel({}) } : undefined}

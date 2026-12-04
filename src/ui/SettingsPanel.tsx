@@ -3,6 +3,9 @@ import { cloudConsentModes, isReplyProfile, MOCK_MODEL, replyProfiles, type Clou
 import { copy, errors } from '../i18n'
 import { InternetSettingsPanel } from './InternetPanel'
 import type { InternetMode, InternetProvider } from '../../shared/internet'
+import type { conversationApi } from '../api'
+import { BackupPanel } from './BackupPanel'
+import { backupLabels } from '../backup-copy'
 
 function units(value: string, decimals: number) {
   const match = /^(\d+)(?:[.,](\d+))?$/.exec(value.trim())
@@ -12,7 +15,7 @@ function units(value: string, decimals: number) {
 }
 
 export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
-  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory, onInternet }: {
+  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory, onInternet, backup, onBackupChange }: {
   locale: Locale
   model: string
   settings: Settings
@@ -20,6 +23,8 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   error: ErrorCode | null
   onClose: () => void
   onMemory?: () => void
+  backup?: ReturnType<typeof conversationApi>['backup']
+  onBackupChange: () => void
   onInternet: (mode: InternetMode, provider: InternetProvider, confirmed: boolean) => Promise<boolean>
   onCreate: (model: string, consent: boolean) => Promise<void>
   dialogueConsent: boolean
@@ -42,6 +47,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   const [chargeId, setChargeId] = useState('')
   const [actual, setActual] = useState('')
   const [verified, setVerified] = useState(false)
+  const [showBackup, setShowBackup] = useState(false)
   const [invalid, setInvalid] = useState(false)
   const [saved, setSaved] = useState(false)
 
@@ -92,6 +98,10 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
       </header>
       <div className="mansur-model-content">
         {onMemory && <button className="bl-btn" type="button" onClick={onMemory}>{t.memorySettings}</button>}
+        {backup && <details onToggle={(event) => setShowBackup(event.currentTarget.open)}>
+          <summary>{backupLabels[locale].title}</summary>
+          {showBackup && <BackupPanel locale={locale} client={backup} refreshBudget={onBackupChange} />}
+        </details>}
         {settings.internet && <InternetSettingsPanel locale={locale} value={settings.internet} busy={busy} save={onInternet} />}
         <dl className="mansur-model-grid">
           <dt>{t.currentProvider}</dt><dd>{model === MOCK_MODEL ? 'MockProvider' : 'OpenAI'}</dd>

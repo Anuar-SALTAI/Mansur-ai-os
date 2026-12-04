@@ -1,7 +1,7 @@
 {
   "name": "mansur-ai-os",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "MANSUR AI OS local text assistant",
   "license": "MIT",
   "type": "module",
@@ -12,7 +12,8 @@
     "start": "node scripts/start.mjs",
     "build": "tsc -b && vite build",
     "lint": "oxlint src server shared scripts test vite.config.ts",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "backup": "node scripts/backup.mjs"
   },
   "dependencies": {
     "@react-three/fiber": "9.7.0",

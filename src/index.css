@@ -2209,3 +2209,15 @@ kbd {
   color: #92dbff;
   overflow-wrap: anywhere;
 }
+
+.mansur-backup, .mansur-backup > div, .mansur-backup > details {
+  display: grid;
+  gap: .45rem;
+}
+.mansur-backup label { display: block; }
+.mansur-backup p { margin: .2rem 0; }
+.mansur-backup-path { overflow-wrap: anywhere; }
+.mansur-backup-confirm {
+  padding: .5rem;
+  border: 1px solid rgba(255, 191, 120, .45);
+}

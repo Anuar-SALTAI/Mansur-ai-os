@@ -5,9 +5,12 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
 import { readResearchInput } from '../shared/internet.ts'
+import { readBackupRequest } from '../shared/backup.ts'
+import type { BackupClient } from './backup/ipc.ts'
+import { BackupError, backupProblem } from './backup/error.ts'
 import { MAX_RECORD_BYTES, readVoiceTiming } from '../shared/voice.ts'
 import type { VoiceSessionManager } from './voice/session.ts'
-import { localAccess } from './access.ts'
+import { localAccess, permits } from './access.ts'
 import type { MansurCore } from './core.ts'
 import { CoreError } from './errors.ts'
 
@@ -44,6 +47,7 @@ const statusByError: Record<ErrorCode, number> = {
   memory_secret: 400, memory_conflict: 409, memory_limit: 409, memory_command: 409, memory_consent: 403,
   voice_disabled: 403, voice_consent: 403, voice_audio: 400, voice_length: 400, voice_empty: 400, voice_session: 409,
   budget_limit: 409, cloud_disabled: 403, cloud_consent: 403, model_not_allowed: 400, price_unknown: 409,
+  backup_finance: 409,
   internet_off: 403, internet_consent: 403, internet_target: 400, internet_query: 400, internet_unavailable: 502,
 }
 
@@ -113,6 +117,7 @@ export function integrationApi(options: {
   core: () => MansurCore
   password: string
   voice?: () => VoiceSessionManager
+  backup?: BackupClient
   files?: ReturnType<typeof staticFiles>
   audit?: (event: AuditEvent) => void
 }) {
@@ -180,6 +185,25 @@ export function integrationApi(options: {
 
     const principal = access.authenticate(req.headers.authorization)
     if (!principal) throw new CoreError('unauthorized')
+    if (url.pathname === API + '/backup/finance' && method === 'POST') {
+      return json(res, 200, { finance: options.core().recoveryFinance(principal, await body(req)) })
+    }
+    if (url.pathname === API + '/backup' && (method === 'GET' || method === 'POST')) {
+      if (!options.backup) throw new CoreError('not_found')
+      const request = method === 'GET' ? { action: 'report' } as const : readBackupRequest(await body(req))
+      if (!request) throw new CoreError('invalid_request')
+      if (!permits(principal, request.action === 'report' ? 'backup:read' : 'backup:manage')) throw new CoreError('forbidden')
+      res.setTimeout(0)
+      try {
+        if ('passphrase' in request && request.passphrase === options.password) throw new BackupError('invalid')
+        const response = await options.backup(request)
+        if ('report' in response) response.report.finance = options.core().recoveryFinance(principal)
+        return json(res, 200, response)
+      } catch (error) {
+        const problem = backupProblem(error)
+        return json(res, problem === 'invalid' || problem === 'bad_archive' ? 400 : 409, { problem })
+      } finally { res.socket?.setTimeout(SOCKET_IDLE_MS) }
+    }
     if (url.pathname.startsWith(API + '/voice/')) {
       const voice = options.voice?.()
       if (!voice) throw new CoreError('not_found')
