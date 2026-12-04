@@ -9,6 +9,7 @@ import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import type { InternetMode, InternetProvider, ResearchSource } from '../shared/internet.ts'
 import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
+import { AgentStore, agentMigration, interruptAgentWork } from './agents/store.ts'
 
 const migrations = [
   `CREATE TABLE conversations (
@@ -70,6 +71,7 @@ const migrations = [
   `CREATE TABLE recovery_finance (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1), archived_at INTEGER NOT NULL, restored_at INTEGER NOT NULL
   );`,
+  agentMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -97,12 +99,14 @@ const voiceDraftTtl = 30 * 60_000
 export class Memory {
   readonly #db: DatabaseSync
   readonly billing: Billing
+  readonly agents: AgentStore
   readonly persistent: PersistentMemory
   readonly #voiceDrafts = new Map<string, { conversation: string; transcript: string; expires: number }>()
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
+    this.agents = new AgentStore(this.#db, this.billing)
     this.persistent = new PersistentMemory(this.#db)
     try {
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;')
@@ -133,6 +137,7 @@ export class Memory {
     this.#transaction(() => {
       this.#db.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'running'")
       this.billing.recoverInterrupted()
+      interruptAgentWork(this.#db)
       this.#db.exec("UPDATE voice_operations SET state = 'failed' WHERE state = 'running'")
     })
   }
@@ -181,6 +186,10 @@ export class Memory {
       if (this.#db.prepare("SELECT 1 FROM turns WHERE conversation_id = ? AND status = 'running'").get(id)) {
         throw new CoreError('busy')
       }
+      if (this.#db.prepare("SELECT 1 FROM agent_tasks WHERE owner_id = ? AND conversation_id = ? AND state = 'running'").get(owner, id)) {
+        throw new CoreError('busy')
+      }
+      this.#db.prepare('DELETE FROM agent_tasks WHERE owner_id = ? AND conversation_id = ?').run(owner, id)
       return this.#db.prepare('DELETE FROM conversations WHERE owner_id = ? AND id = ?').run(owner, id).changes === 1
     })
     if (deleted) {

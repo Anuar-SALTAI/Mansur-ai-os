@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { MasterAgent } from './agents/service.ts'
 import { internetModes, type ResearchInput, type ResearchProgress } from '../shared/internet.ts'
 import { publicResearchPlan, researchLanguage, reviewedResearchPlan, type PublicSearchPlan } from '../shared/research-plan.ts'
 import { isMemoryCategory, memoryQuestion, memoryTextLimit, onboardingLimit, parseMemoryCommand, type MemoryActivity, type MemoryPreview, type MemorySource } from '../shared/persistent-memory.ts'
@@ -60,6 +61,7 @@ function check(principal: Principal, operation: Operation) {
 }
 
 export class MansurCore {
+  readonly agents: MasterAgent
   readonly #memory: Memory
   readonly #router: ModelRouter
   readonly #timeoutMs: number | undefined
@@ -70,6 +72,7 @@ export class MansurCore {
 
   constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available'], internet?: InternetTools) {
     this.#memory = memory
+    this.agents = new MasterAgent(memory, router, internet)
     this.#router = router
     this.#timeoutMs = timeoutMs
     this.#voiceAvailability = voiceAvailability
@@ -206,6 +209,7 @@ export class MansurCore {
   }
 
   #invalidateMemory(owner: string, { conversation, record, cloud }: { conversation?: string; record?: string; cloud?: true } = {}) {
+    this.agents.invalidate(owner, 'memory', conversation)
     const active = this.#active
     if (!active?.memoryIds.length || active.userId !== owner || (cloud && !active.cloudMemory) ||
       (conversation && active.conversationId !== conversation) || (record && !active.memoryIds.includes(record))) return
@@ -245,6 +249,7 @@ export class MansurCore {
     const changed = previous.mode !== mode || previous.provider !== provider
     if (changed && mode !== 'off' && values.confirmed !== true) throw new CoreError('internet_consent')
     this.#memory.setInternetPolicy(principal.userId, mode, provider)
+    if (changed) this.agents.invalidate(principal.userId, 'internet')
     if (changed && this.#active?.research && this.#active.userId === principal.userId) this.#active.controller.abort()
     return this.settings(principal)
   }
@@ -270,6 +275,7 @@ export class MansurCore {
     if (mode === 'always' && values.confirmed !== true) throw new CoreError('cloud_consent')
     const changed = this.#memory.cloudConsentMode(principal.userId) !== mode
     this.#memory.setCloudConsentMode(principal.userId, mode)
+    if (changed) this.agents.invalidate(principal.userId, 'cloud')
     if (changed && this.#active?.cloudResearch && this.#active.userId === principal.userId) this.#active.controller.abort()
     return this.settings(principal)
   }
@@ -284,6 +290,7 @@ export class MansurCore {
   setConversationCloudConsent(principal: Principal, id: string, allowed: boolean) {
     check(principal, 'conversation:consent')
     const result = this.#memory.setConversationCloudConsent(principal.userId, id, allowed)
+    if (!allowed) this.agents.invalidate(principal.userId, 'cloud', id)
     if (!allowed && this.#active?.cloudResearch && this.#active.userId === principal.userId && this.#active.conversationId === id) this.#active.controller.abort()
     return result
   }
@@ -332,6 +339,7 @@ export class MansurCore {
   delete(principal: Principal, id: string) {
     check(principal, 'conversation:delete')
     if (this.#active?.conversationId === id && this.#active.userId === principal.userId) throw new CoreError('busy')
+    if (this.agents.isUsing(principal.userId, id)) throw new CoreError('busy')
     if (!this.#memory.delete(principal.userId, id)) throw new CoreError('not_found')
   }
 
@@ -349,7 +357,7 @@ export class MansurCore {
   async stop() {
     const active = this.#active
     active?.controller.abort()
-    await active?.finished
+    await Promise.all([active?.finished, this.agents.stop()])
   }
 
   async #quote(owner: string, route: CloudRoute, request: ModelRequest, group: string | undefined, handsFree: boolean) {

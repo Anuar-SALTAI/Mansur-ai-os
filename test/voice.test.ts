@@ -286,7 +286,7 @@ test('migration upgrades the v0.2 schema without loss of text, settings or confi
 
   {
     using old = new DatabaseSync(filename)
-    old.exec(`DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
+    old.exec(`DROP TABLE agent_audit; DROP TABLE agent_memory_refs; DROP TABLE agent_evidence; DROP TABLE agent_operations; DROP TABLE agent_assignments; DROP TABLE agent_tasks; DROP TABLE agent_controls; DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
       DROP TABLE memory_turn_refs; DROP TABLE memory_proposals; DROP TABLE memory_revisions;
       ALTER TABLE turns DROP COLUMN memory_refs;
       DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;

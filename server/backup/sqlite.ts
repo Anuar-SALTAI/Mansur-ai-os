@@ -1,3 +1,4 @@
+import { suspendRestoredAgents } from '../agents/store.ts'
 import { lstat } from 'node:fs/promises'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { dirname } from 'node:path'
@@ -114,5 +115,9 @@ export function markRestored(path: string, archivedAt: number) {
   migrated.close()
   using db = new DatabaseSync(path)
   db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;')
+  db.exec('BEGIN IMMEDIATE')
   db.prepare('INSERT OR REPLACE INTO recovery_finance VALUES (1, ?, ?)').run(archivedAt, Date.now())
+  db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
+  suspendRestoredAgents(db, 'local-owner')
+  db.exec('COMMIT')
 }

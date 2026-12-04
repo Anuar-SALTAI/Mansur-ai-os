@@ -1,3 +1,4 @@
+import type { AgentControl, AgentRequest, AgentTask, AgentView } from '../shared/agents'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
@@ -47,6 +48,16 @@ export async function login(password: string) {
 
 export function conversationApi(token: string) {
   return {
+    agents: {
+      view: async () => (await request('/agents', token)).json() as Promise<AgentView>,
+      detail: async (id: string) => (await request('/agents/tasks/' + encodeURIComponent(id), token)).json() as Promise<AgentTask>,
+      start: async (task: AgentRequest) => (await request('/agents/tasks', token, {
+        method: 'POST', body: JSON.stringify(task),
+      })).json() as Promise<{ id: string }>,
+      control: async (control: AgentControl) => (await request('/agents/control', token, {
+        method: 'POST', body: JSON.stringify({ ...control, confirmed: true }),
+      })).json() as Promise<AgentView>,
+    },
     backup: {
       call: async (action: BackupRequest) => (await request('/backup', token, action.action === 'report' ? undefined : {
         method: 'POST', body: JSON.stringify(action),

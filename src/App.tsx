@@ -1,3 +1,5 @@
+import { agentCopy } from './agent-copy'
+import { AgentPanel } from './ui/AgentPanel'
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
 import type { ResearchInput, ResearchSource } from '../shared/internet'
 import { publicResearchPlan, researchIntent, researchLanguage } from '../shared/research-plan'
@@ -59,6 +61,7 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
+  const [agentOpen, setAgentOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview; batchId?: string } | null>(null)
   const [memoryError, setMemoryError] = useState<ErrorCode>()
@@ -384,9 +387,10 @@ export default function App() {
                   onClick={() => void chat.olderConversations()}>{t.more}</button>}
               </nav>
             </Blade>
-            <Blade area="chat" title={t.dialog} actions={id && (
-              <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>
-            )}>
+            <Blade area="chat" title={t.dialog} actions={<>
+              {chat.agents && <button className="bl-btn" onClick={() => { stopHandsFree(); setAgentOpen(true) }}>{agentCopy[locale].title}</button>}
+              {id && <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>}
+            </>}>
               {deleting && id && (
                 <div className="mansur-delete" role="alertdialog" aria-label={t.deletePrompt}>
                   <p>{t.deletePrompt}</p>
@@ -502,6 +506,10 @@ export default function App() {
           setMemoryPanel(null)
           void chat.open(target)
         }} />}
+      {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
+        initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
+        canUseMemory={chat.detail?.conversation.memoryEnabled === true} limitCents={chat.settings.billing.limits.requestCents}
+        onClose={() => setAgentOpen(false)} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         backup={chat.backup} onBackupChange={() => { void chat.refreshSettings() }}
         onInternet={chat.saveInternet}

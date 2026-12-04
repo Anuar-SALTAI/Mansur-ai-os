@@ -21,6 +21,7 @@ export function useChat(locale: Locale) {
   const pending = useRef<Pending | null>(null)
   const [memory, setMemory] = useState<Client['memory']>()
   const [voice, setVoice] = useState<Client['voice']>()
+  const [agents, setAgents] = useState<Client['agents']>()
   const [backup, setBackup] = useState<Client['backup']>()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
@@ -53,6 +54,7 @@ export function useChat(locale: Locale) {
         setVoice(undefined)
         setMemory(undefined)
         setBackup(undefined)
+        setAgents(undefined)
         setSettings(null)
         setHistory(emptyHistory)
         setDetail(null)
@@ -89,6 +91,7 @@ export function useChat(locale: Locale) {
     setVoice(api.voice)
     setMemory(api.memory)
     setBackup(api.backup)
+    setAgents(api.agents)
     setPhase('boot')
     setSettings(configuration)
     setHistory(page)
@@ -269,6 +272,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, memory, backup, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, memory, backup, agents, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

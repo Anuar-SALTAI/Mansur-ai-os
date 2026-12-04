@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { MansurCore } from '../server/core.ts'
 import { HOST, integrationApi } from '../server/http.ts'
 import { guardMemoryClaim } from '../server/memory-reply.ts'
-import { Memory } from '../server/memory.ts'
+import { Memory, dataSchemaVersion } from '../server/memory.ts'
 import type { MeteredProvider, ModelRequest } from '../server/providers/model.ts'
 import { ModelRouter } from '../server/providers/router.ts'
 import { parseMemoryCommand, type MemoryEntry } from '../shared/persistent-memory.ts'
@@ -257,7 +257,7 @@ test('migration on a schema-6 copy preserves dialogue, original transcript, voic
   }
   {
     using old = new DatabaseSync(baseline)
-    old.exec(`DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
+    old.exec(`DROP TABLE agent_audit; DROP TABLE agent_memory_refs; DROP TABLE agent_evidence; DROP TABLE agent_operations; DROP TABLE agent_assignments; DROP TABLE agent_tasks; DROP TABLE agent_controls; DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
       DROP TABLE memory_turn_refs; DROP TABLE memory_proposals; DROP TABLE memory_revisions;
       ALTER TABLE turns DROP COLUMN memory_refs;
       DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;
@@ -280,7 +280,7 @@ test('migration on a schema-6 copy preserves dialogue, original transcript, voic
   using archived = new DatabaseSync(baseline, { readOnly: true })
   using upgraded = new DatabaseSync(candidate, { readOnly: true })
   assert.equal(archived.prepare('PRAGMA user_version').get()?.user_version, 6)
-  assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, 10)
+  assert.equal(upgraded.prepare('PRAGMA user_version').get()?.user_version, dataSchemaVersion)
   assert.equal(upgraded.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
 })
 

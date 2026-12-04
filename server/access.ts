@@ -9,12 +9,12 @@ export type Principal = Readonly<{
 export type Operation = 'conversation:list' | 'conversation:create' | 'conversation:read'
   | 'conversation:delete' | 'conversation:consent' | 'turn:start' | 'turn:cancel' | 'provider:status'
   | 'settings:read' | 'settings:write' | 'billing:reconcile' | 'voice:manage' | 'memory:read' | 'memory:write'
-  | 'backup:read' | 'backup:manage'
+  | 'backup:read' | 'backup:manage' | 'agents:read' | 'agents:manage'
 
 const operations = new Set<Operation>([
   'conversation:list', 'conversation:create', 'conversation:read', 'conversation:delete', 'conversation:consent',
   'turn:start', 'turn:cancel', 'provider:status', 'settings:read', 'settings:write', 'billing:reconcile', 'voice:manage', 'memory:read', 'memory:write',
-  'backup:read', 'backup:manage',
+  'backup:read', 'backup:manage', 'agents:read', 'agents:manage',
 ])
 
 export function permits(principal: Principal, operation: Operation) {

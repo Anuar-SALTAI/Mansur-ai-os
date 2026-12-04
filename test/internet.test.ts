@@ -321,7 +321,7 @@ test('schema-8 copy retains history, voice settings, memory and permissions on m
   }
   {
     using raw = new DatabaseSync(path)
-    raw.exec('DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources; PRAGMA user_version = 8')
+    raw.exec('DROP TABLE agent_audit; DROP TABLE agent_memory_refs; DROP TABLE agent_evidence; DROP TABLE agent_operations; DROP TABLE agent_assignments; DROP TABLE agent_tasks; DROP TABLE agent_controls; DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources; PRAGMA user_version = 8')
   }
   using upgraded = new TestMemory(path)
   assert.equal(upgraded.internetPolicy(owner.userId).mode, 'off')

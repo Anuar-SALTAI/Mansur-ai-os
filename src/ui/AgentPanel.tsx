@@ -1,0 +1,179 @@
+import { useEffect, useRef, useState } from 'react'
+import { agentRoles, type AgentControl, type AgentCost, type AgentRequest, type AgentTask, type AgentView } from '../../shared/agents'
+import { researchLink } from '../../shared/internet'
+import { publicResearchPlan, researchLanguage } from '../../shared/research-plan'
+import { MOCK_MODEL, type ErrorCode, type Locale } from '../../shared/protocol'
+import { agentCopy } from '../agent-copy'
+import { ApiError, type conversationApi } from '../api'
+import { errors } from '../i18n'
+
+type Client = ReturnType<typeof conversationApi>['agents']
+
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, onClose }: {
+  locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
+  canUseMemory: boolean; limitCents: number; onClose: () => void
+}) {
+  const t = agentCopy[locale]
+  const dialog = useRef<HTMLDialogElement>(null)
+  const attempt = useRef<{ key: string; id: string }>(undefined)
+  const [view, setView] = useState<AgentView>()
+  const [task, setTask] = useState<AgentTask>()
+  const [selected, setSelected] = useState('')
+  const [goal, setGoal] = useState(initialGoal.slice(0, 3000))
+  const [query, setQuery] = useState('')
+  const [memory, setMemory] = useState(false)
+  const [cloud, setCloud] = useState(false)
+  const [models, setModels] = useState<AgentRequest['models']>({ master: MOCK_MODEL, researcher: MOCK_MODEL, reviewer: MOCK_MODEL })
+  const [cents, setCents] = useState(0)
+  const [hours, setHours] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState<ErrorCode>()
+  const suggested = internet && !query.trim() ? publicResearchPlan(goal, researchLanguage(goal, locale))?.queries[0]?.target : undefined
+  const hasCloud = Object.values(models).some((item) => item !== MOCK_MODEL)
+
+  useEffect(() => { dialog.current?.showModal() }, [])
+  useEffect(() => {
+    let mounted = true
+    let inFlight = false
+    async function load() {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const status = await client.view()
+        const id = selected || status.active || status.tasks[0]?.id
+        const current = id ? await client.detail(id) : undefined
+        if (mounted) { setView(status); setTask(current) }
+      } catch (error) {
+        if (mounted) setProblem(error instanceof ApiError ? error.code : 'connection_lost')
+      } finally { inFlight = false }
+    }
+    void load()
+    const timer = setInterval(() => { void load() }, 1250)
+    return () => { mounted = false; clearInterval(timer) }
+  }, [client, selected])
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true)
+    setProblem(undefined)
+    try { await action() }
+    catch (error) { setProblem(error instanceof ApiError ? error.code : 'connection_lost') }
+    finally { setBusy(false) }
+  }
+  const control = (next: AgentControl) => void run(async () => { setView(await client.control(next)) })
+  const number = new Intl.NumberFormat(locale === 'kk' ? 'kk-KZ' : 'ru-RU', { maximumFractionDigits: 9 })
+  const money = ({ spent, held }: AgentCost) => t.costs + ' ' + number.format(spent / 1e9) + ' USD · ' + t.held + ' ' + number.format(held / 1e9) + ' USD'
+  const enabled = Boolean(view && !view.halted && !view.active && !busy && conversation && goal.trim() &&
+    (!hasCloud || cloud && cents > 0 && cloudDialogue) && Number.isInteger(cents) && cents >= 0 && cents <= limitCents &&
+    view.roles.every((role) => role.state === 'active'))
+
+  return <dialog ref={dialog} onClose={onClose} className="mansur-model-panel mansur-agent-panel" aria-labelledby="mansur-agents-title">
+    <header className="bl-head"><h2 className="bl-title" id="mansur-agents-title">{t.title}</h2>
+      <button type="button" className="bl-btn" onClick={() => dialog.current?.close()}>{t.close}</button>
+    </header>
+    <div className="mansur-model-content">
+      {problem && <p className="mansur-error" role="alert">{errors[locale][problem]}</p>}
+      {view && <p>{t.owner} · {money(view.ownerCost)}</p>}
+      {view?.halted && <p role="status">{t.halt}</p>}
+      <section aria-label={t.controls}>
+        {view?.roles.map((role) => <p key={role.id}>{t[role.id]} · {role.version} · {t[role.state]}
+          {role.until && <> · {new Date(role.until).toLocaleString(locale === 'kk' ? 'kk-KZ' : 'ru-RU')}</>}</p>)}
+        <details>
+          <summary>{t.controls}</summary>
+          <label>{t.hours}<select aria-label={t.hours} value={hours} onChange={(event) => setHours(event.target.value)}>
+            <option value="">{t.perpetual}</option><option value="24">{t.oneDay}</option><option value="168">{t.oneWeek}</option>
+          </select></label>
+          {view?.roles.map(({ id, state }) => <div key={id} className="mansur-voice-controls" aria-label={t[id]}>
+            <span>{t[id]}</span>
+            <button type="button" className="bl-btn" disabled={busy} onClick={() =>
+              control({ action: 'activate', role: id, hours: hours ? Number(hours) : undefined })}>{t.activate}</button>
+            <button type="button" className="bl-btn" disabled={busy || state !== 'active'}
+              onClick={() => control({ action: 'pause', role: id })}>{t.pause}</button>
+            <button type="button" className="bl-btn" disabled={busy || state === 'revoked'}
+              onClick={() => control({ action: 'revoke', role: id })}>{t.revoke}</button>
+          </div>)}
+        </details>
+        {view && <button type="button" className="bl-btn" disabled={busy}
+          onClick={() => control({ action: view.halted ? 'resume' : 'stop' })}>{view.halted ? t.resume : t.stop}</button>}
+        {view?.active && <button type="button" className="bl-btn" disabled={busy}
+          onClick={() => { if (view.active) control({ action: 'cancel', id: view.active }) }}>{t.cancel}</button>}
+      </section>
+      <details open={!task}>
+        <summary>{t.newTask}</summary>
+        {!conversation ? <p>{t.openDialogue}</p> : <form onSubmit={(event) => {
+          event.preventDefault()
+          if (!enabled || !conversation) return
+          void run(async () => {
+            const payload = { conversation, goal, locale, publicQuery: internet ? query.trim() || undefined : undefined,
+              memory: canUseMemory && memory, cloud, models, budgetCents: cents }
+            const key = JSON.stringify(payload)
+            if (attempt.current?.key !== key) attempt.current = { key, id: globalThis.crypto.randomUUID() }
+            const result = await client.start({ ...payload, id: attempt.current.id })
+            setSelected(result.id)
+            setTask(await client.detail(result.id))
+            attempt.current = undefined
+          })
+        }}>
+          <label>{t.goal}<textarea required maxLength={3000} rows={3} value={goal} onChange={(event) => setGoal(event.target.value)} /></label>
+          {internet ? <><label>{t.publicQuery}<input maxLength={140} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+            {suggested && <button className="bl-btn" type="button" onClick={() => setQuery(suggested)}>{t.suggest}</button>}
+            <p>{t.webHint}</p></> : <p>{t.webOff}</p>}
+          {canUseMemory && <label><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
+          {cloudDialogue && <details>
+            <summary>{t.model}</summary>
+            {agentRoles.map((role) => <label key={role}>{t[role]}
+              <select aria-label={t[role]} value={models[role]} onChange={(event) => setModels({ ...models, [role]: event.target.value })}>
+                {view?.models.map((model) => <option key={model.id} value={model.id} disabled={!model.available}>{model.id}</option>)}
+              </select>
+            </label>)}
+            {hasCloud && <label><input type="checkbox" checked={cloud} onChange={(event) => setCloud(event.target.checked)} /> {t.cloud}</label>}
+          </details>}
+          <label>{t.budget}<input type="number" min={0} max={limitCents} step={1}
+            value={cents} onChange={(event) => setCents(Number(event.target.value))} /></label>
+          <small>{t.max} · {limitCents}</small>
+          <button className="bl-btn" disabled={!enabled} type="submit">{t.start}</button>
+        </form>}
+      </details>
+      {Boolean(view?.tasks.length) && <label>{t.choose}<select aria-label={t.choose} value={selected || task?.id || ''}
+        onChange={(event) => setSelected(event.target.value)}>
+        {view?.tasks.map((item) => <option key={item.id} value={item.id}>{item.goal.slice(0, 90)} · {t[item.state]}</option>)}
+      </select></label>}
+      {task && <section aria-label={t.report}>
+        <h3>{task.goal}</h3>
+        <p role="status">{t[task.state]} · {money(task.cost)}</p>
+        {task.error && <p className="mansur-error">{errors[locale][task.error]}</p>}
+        {task.plan?.summary && <p>{t.plan} · {task.plan.summary}</p>}
+        <details><summary>{t.stages}</summary>
+          <ol>{task.assignments.map((step) => <li key={step.id}>
+            {t[step.phase]} · {t[step.role]} · {step.model} · {t[step.state]} · {money(step.cost)}
+          </li>)}</ol>
+          <details><summary>{t.operation}</summary>
+            <ul>{task.operations.map((item) => <li key={item.id}>{item.kind} · {t[item.state]} · {money(item.cost)}</li>)}</ul>
+          </details>
+        </details>
+        {task.review && <div><h3>{t.review}</h3>
+          <p>{t.unsupported} · {task.review.rejected}</p>
+          {task.review.concerns && <p>{task.review.concerns}</p>}
+          {task.review.disputed && <p>{t.disputed}</p>}
+        </div>}
+        {task.report && <div><h3>{t.report}</h3><p>{task.report.summary}</p>
+          {task.report.insufficient && <p>{t.insufficient}</p>}
+          {task.report.needsOwner && <p>{t.decision}</p>}
+          {task.report.recommendation && <p>{t.recommendation} · {task.report.recommendation}</p>}
+          {task.report.newRole && <p>{t.newRole} · {task.report.newRole}</p>}
+          <ul>{task.report.claims.map(({ id, quote }) => <li key={id + ':' + quote}>[{id}] {quote}</li>)}</ul>
+        </div>}
+        {task.evidence.length > 0 && <div><h3>{t.sources}</h3>
+          <ul>{task.evidence.map(({ id, source }) => {
+            const url = researchLink(source.url)
+            return <li key={id}>[{id}] {url ? <a href={url.href} target="_blank" rel="noopener noreferrer">{source.title}</a> : source.title}
+              {' · '}{source.publishedAt ?? new Date(source.retrievedAt).toLocaleDateString(locale === 'kk' ? 'kk-KZ' : 'ru-RU')}
+              {!source.read && <> · {t.unread}</>}</li>
+          })}</ul>
+        </div>}
+        {task.memories.length > 0 && <div><h3>{t.memories}</h3>
+          <ul>{task.memories.map(({ title, text }, index) => <li key={index + ':' + title}>{title} · {text}</li>)}</ul>
+        </div>}
+      </section>}
+    </div>
+  </dialog>
+}

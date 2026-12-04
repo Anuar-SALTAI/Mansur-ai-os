@@ -1,0 +1,43 @@
+import { agentRoles, type AgentControl, type AgentRequest } from '../../shared/agents.ts'
+import { locales, MAX_BUDGET_CENTS, MOCK_MODEL, type Locale } from '../../shared/protocol.ts'
+import { archiveId } from '../../shared/backup.ts'
+import { CoreError } from '../errors.ts'
+
+export const taskId = (value: unknown): value is string => typeof value === 'string' && archiveId.test(value)
+
+export function readAgentRequest(data: Record<string, unknown>): AgentRequest {
+  const { id, conversation, locale, goal, budgetCents, publicQuery, memory, cloud, models, roleBudgets } = data
+  if (!taskId(id) || !taskId(conversation) || !locales.includes(locale as Locale) ||
+    typeof goal !== 'string' || !goal.trim() || goal.length > 3000 || typeof budgetCents !== 'number' ||
+    !Number.isInteger(budgetCents) || budgetCents < 0 || budgetCents > MAX_BUDGET_CENTS ||
+    typeof memory !== 'boolean' || typeof cloud !== 'boolean' ||
+    (publicQuery !== undefined && (typeof publicQuery !== 'string' || !publicQuery.trim() || publicQuery.length > 140)) ||
+    (models !== undefined && (!models || typeof models !== 'object' || Array.isArray(models)))) throw new CoreError('invalid_request')
+  if (roleBudgets !== undefined && (!roleBudgets || typeof roleBudgets !== 'object' || Array.isArray(roleBudgets))) throw new CoreError('invalid_request')
+  const roleCaps = roleBudgets as Record<string, unknown> | undefined
+  const caps = Object.fromEntries(agentRoles.map((role) => {
+    const cap = roleCaps?.[role] ?? budgetCents
+    if (typeof cap !== 'number' || !Number.isInteger(cap) || cap < 0 || cap > budgetCents) throw new CoreError('invalid_request')
+    return [role, cap]
+  })) as AgentRequest['roleBudgets']
+  const choices = models as Record<string, unknown> | undefined
+  const checked = Object.fromEntries(agentRoles.map((role) => {
+    const model = choices?.[role] ?? MOCK_MODEL
+    if (typeof model !== 'string' || model.length > 80) throw new CoreError('invalid_request')
+    return [role, model]
+  })) as AgentRequest['models']
+  return { id, conversation, locale: locale as Locale, goal: goal.trim(), memory, cloud, models: checked, budgetCents, roleBudgets: caps,
+    publicQuery: typeof publicQuery === 'string' ? publicQuery.trim() : undefined }
+}
+
+export function readAgentControl(data: Record<string, unknown>): AgentControl {
+  if ((data.action === 'stop' || data.action === 'resume') && data.confirmed === true) return { action: data.action }
+  if (data.action === 'cancel' && taskId(data.id)) return { action: 'cancel', id: data.id }
+  const role = agentRoles.find((item) => item === data.role)
+  const { action, hours } = data
+  if (role && (action === 'activate' || action === 'pause' || action === 'revoke') && data.confirmed === true &&
+    (hours === undefined || action === 'activate' && typeof hours === 'number' && Number.isInteger(hours) && hours >= 1 && hours <= 168)) {
+    return { action, role, hours: typeof hours === 'number' ? hours : undefined }
+  }
+  throw new CoreError('invalid_request')
+}

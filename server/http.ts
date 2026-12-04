@@ -19,6 +19,7 @@ const SOCKET_IDLE_MS = 70_000
 const BODY_LIMIT = 24 * 1024
 const ID = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
 const isId = new RegExp(`^${ID}$`)
+const agentTaskPath = new RegExp(`^${API}/agents/tasks/(${ID})$`)
 const detailPath = new RegExp(`^${API}/conversations/(${ID})$`)
 const consentPath = new RegExp(`^${API}/conversations/(${ID})/cloud-consent$`)
 const turnsPath = new RegExp(`^${API}/conversations/(${ID})/turns$`)
@@ -185,6 +186,15 @@ export function integrationApi(options: {
 
     const principal = access.authenticate(req.headers.authorization)
     if (!principal) throw new CoreError('unauthorized')
+    if (url.pathname === API + '/agents' && method === 'GET') return json(res, 200, options.core().agents.view(principal))
+    if (url.pathname === API + '/agents/control' && method === 'POST') {
+      return json(res, 200, options.core().agents.control(principal, await body(req)))
+    }
+    if (url.pathname === API + '/agents/tasks' && method === 'POST') {
+      return json(res, 202, options.core().agents.start(principal, await body(req)))
+    }
+    const agentTask = agentTaskPath.exec(url.pathname)
+    if (agentTask && method === 'GET') return json(res, 200, options.core().agents.detail(principal, agentTask[1]))
     if (url.pathname === API + '/backup/finance' && method === 'POST') {
       return json(res, 200, { finance: options.core().recoveryFinance(principal, await body(req)) })
     }

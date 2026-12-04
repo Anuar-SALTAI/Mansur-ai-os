@@ -1,9 +1,12 @@
 import { setTimeout } from 'node:timers/promises'
+import { mockRoleReply } from '../agents/roles.ts'
 import type { ModelProvider, ModelRequest } from './model.ts'
 
 export class MockProvider implements ModelProvider {
-  async *stream({ messages, locale, signal }: ModelRequest) {
+  async *stream({ messages, locale, signal, instructions }: ModelRequest) {
     const input = messages.at(-1)?.content ?? ''
+    const role = mockRoleReply(input, instructions, locale)
+    if (role) { signal.throwIfAborted(); yield JSON.stringify(role); return }
     const preview = Array.from(input).slice(0, 160).join('')
     const kazakh = /[әғқңөұүһі]/iu.test(input) || (!/[а-яё]/iu.test(input) && locale === 'kk')
     const answer = kazakh

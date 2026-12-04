@@ -2221,3 +2221,9 @@ kbd {
   padding: .5rem;
   border: 1px solid rgba(255, 191, 120, .45);
 }
+
+.mansur-agent-panel section, .mansur-agent-panel details { min-width: 0; overflow-wrap: anywhere; }
+.mansur-agent-panel section > *, .mansur-agent-panel summary { margin-bottom: .4rem; }
+.mansur-agent-panel textarea { display: block; width: 100%; max-width: 100%; box-sizing: border-box; resize: vertical; color: inherit; background: #061720; border: 1px solid #3a6b76; }
+.mansur-agent-panel ul, .mansur-agent-panel ol { padding-inline-start: 1.5rem; }
+.mansur-agent-panel a { color: #94dce5; }
