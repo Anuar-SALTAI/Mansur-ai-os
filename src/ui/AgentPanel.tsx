@@ -122,13 +122,13 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
         onChange={(event) => setPolicy({ ...policy, strategy: event.target.value as AgentPreferences['strategy'] })}>
         <option value="manual">{t.manual}</option><option value="adaptive">{t.adaptive}</option>
       </select></label>
-      {policy.strategy === 'adaptive' && <label><input type="checkbox" checked={policy.allowTerra}
+      {policy.strategy === 'adaptive' && <label className="mansur-check"><input type="checkbox" checked={policy.allowTerra}
         onChange={(event) => setPolicy({ ...policy, allowTerra: event.target.checked })} /> {t.allowTerra}</label>}
       {policy.mode === 'auto' && <>
-        <label><input type="checkbox" checked={policy.autoCloud} onChange={(event) => setPolicy({ ...policy, autoCloud: event.target.checked })} /> {t.autoCloud}</label>
-        <label><input type="checkbox" checked={policy.autoWeb} onChange={(event) => setPolicy({ ...policy, autoWeb: event.target.checked })} /> {t.autoWeb}</label>
+        <label className="mansur-check"><input type="checkbox" checked={policy.autoCloud} onChange={(event) => setPolicy({ ...policy, autoCloud: event.target.checked })} /> {t.autoCloud}</label>
+        <label className="mansur-check"><input type="checkbox" checked={policy.autoWeb} onChange={(event) => setPolicy({ ...policy, autoWeb: event.target.checked })} /> {t.autoWeb}</label>
       </>}
-      <label><input type="checkbox" checked={approved} onChange={(event) => setApproved(event.target.checked)} /> {t.approvePrefs}</label>
+      <label className="mansur-check"><input type="checkbox" checked={approved} onChange={(event) => setApproved(event.target.checked)} /> {t.approvePrefs}</label>
       <button className="bl-btn" type="button" onClick={savePolicy} disabled={busy || !approved}>{t.savePreferences}</button>
     </details>
       <details open={!task}>
@@ -152,7 +152,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           {internet ? <><label>{t.publicQuery}<input maxLength={140} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
             {suggested && <button className="bl-btn" type="button" onClick={() => setQuery(suggested)}>{t.suggest}</button>}
             <p>{t.webHint}</p></> : <p>{t.webOff}</p>}
-          {canUseMemory && <label><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
+          {canUseMemory && <label className="mansur-check"><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
           {cloudDialogue && <details>
             <summary>{t.model}</summary>
             {agentRoles.map((role) => <label key={role}>{t[role]}
@@ -160,7 +160,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
                 {view?.models.map((model) => <option key={model.id} value={model.id} disabled={!model.available}>{model.id}</option>)}
               </select>
             </label>)}
-            {hasCloud && <label><input type="checkbox" checked={cloud} onChange={(event) => setCloud(event.target.checked)} /> {t.cloud}</label>}
+            {hasCloud && <label className="mansur-check"><input type="checkbox" checked={cloud} onChange={(event) => setCloud(event.target.checked)} /> {t.cloud}</label>}
           </details>}
           <label>{t.budget}<input type="number" min={0} max={limitCents} step={1}
             value={cents} onChange={(event) => setCents(Number(event.target.value))} /></label>

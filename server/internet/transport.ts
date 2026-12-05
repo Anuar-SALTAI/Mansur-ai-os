@@ -65,7 +65,7 @@ function aborted<T>(operation: Promise<T>, signal: AbortSignal) {
   })
 }
 
-type GetOptions = { signal: AbortSignal; format: 'page' | 'json'; secret?: { token: string; origin: string }; beforeDispatch?: () => void }
+type GetOptions = { signal: AbortSignal; format: 'page' | 'json'; secret?: { token: string; origin: string }; beforeDispatch?: () => void; exact?: boolean }
 export class PublicWebTransport {
   readonly #resolve: Resolve
   readonly #send: Wire
@@ -105,7 +105,7 @@ export class PublicWebTransport {
         }
         if ([301, 302, 303, 307, 308].includes(status)) {
           const location = header('location')
-          if (options.format === 'json' || redirects === 3 || !location || /[\p{Cc}\s\\]/u.test(location)) {
+          if (options.exact || options.format === 'json' || redirects === 3 || !location || /[\p{Cc}\s\\]/u.test(location)) {
             throw new CoreError('internet_target')
           }
           const next = publicTarget(new URL(location, url).href)

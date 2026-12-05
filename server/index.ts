@@ -124,6 +124,7 @@ async function main() {
     })
     core = new MansurCore(memory, router, undefined, () => voice.availability(),
       new InternetTools(undefined, braveKey ? { token: braveKey, rateNanos: braveRate } : undefined))
+    core.autonomy.start()
     console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()

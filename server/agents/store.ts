@@ -183,6 +183,19 @@ export class AgentStore {
     })
   }
 
+  recoverReport(owner: string, id: string, writeTurn: () => void) {
+    return this.#atomic(() => {
+      const recovered = this.#db.prepare(`UPDATE agent_tasks SET state='completed',error=NULL
+        WHERE owner_id=? AND id=? AND state='interrupted' AND report IS NOT NULL
+        AND EXISTS (SELECT 1 FROM agent_assignments WHERE task_id=? AND phase='report' AND state='completed')`)
+        .run(owner, id, id)
+      if (!recovered.changes) return false
+      writeTurn()
+      this.audit(owner, id, 'master', 'report', 'recovered')
+      return true
+    })
+  }
+
   operation(owner: string, task: string, assignment: string, role: AgentRole, id: string, kind: string,
     state: AgentOperation['state'], settlement?: Settlement, diagnostics?: AgentModelDiagnostics) {
     this.#atomic(() => {
@@ -194,10 +207,11 @@ export class AgentStore {
     })
   }
 
-  reserve(owner: string, task: string, assignment: string, role: AgentRole, id: string, kind: string, reservation: Reservation) {
+  reserve(owner: string, task: string, assignment: string, role: AgentRole, id: string, kind: string, reservation: Reservation, check?: () => void) {
     return this.#atomic(() => {
       const current = this.row(owner, task)
       if (!current || current.state !== 'running') throw new CoreError('conflict')
+      check?.()
       this.checkBudget(owner, current, role, kind, reservation.maxNanos)
       const group = agentChargeGroup(task)
       const charge = this.#billing.reserve(owner, group, id, { ...reservation, group: reservation.group ?? group })

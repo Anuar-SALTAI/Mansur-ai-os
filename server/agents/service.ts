@@ -28,7 +28,9 @@ const luna = 'gpt-6-luna'
 const terra = 'gpt-6.1-terra'
 const maxProviderText = 14_000
 type Job = { owner: string; request: AgentRequest; generation: Record<AgentRole, number>; controller: AbortController;
-  signal: AbortSignal; deadline: AbortSignal; group: string; provider?: InternetProvider; operations: number; finished: Promise<void> }
+  signal: AbortSignal; deadline: AbortSignal; group: string; provider?: InternetProvider; operations: number; finished: Promise<void>;
+  schedule?: ScheduledAuthority }
+export type ScheduledAuthority = { sources: readonly string[]; check(): void; budget(amount: number, stage: 'text' | 'search'): void }
 type Assignment<P extends AgentPhase = AgentPhase> = { role: AgentRole; phase: P; id: string }
 
 async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
@@ -161,7 +163,7 @@ export class MasterAgent {
     return task
   }
 
-  start(principal: Principal, data: Record<string, unknown>, voiceSession?: string) {
+  start(principal: Principal, data: Record<string, unknown>, voiceSession?: string, schedule?: ScheduledAuthority) {
     const owner = this.#principal(principal, true)
     const requested = readAgentRequest(data)
     const store = this.#memory.agents
@@ -176,6 +178,7 @@ export class MasterAgent {
       return { id: existing.id, state: existing.state }
     }
     if (this.#active) throw new CoreError('busy')
+    schedule?.check()
     const conversation = this.#memory.find(owner, request.conversation)
     if (!conversation) throw new CoreError('not_found')
     assertNoMemorySecrets(request.goal)
@@ -207,7 +210,7 @@ export class MasterAgent {
     const deadline = AbortSignal.timeout(this.#timeout)
     const job: Job = { owner, request, generation, controller, deadline, signal: AbortSignal.any([controller.signal, deadline]),
       group,
-      provider: request.publicQuery ? policy.provider : undefined, operations: 0, finished: Promise.resolve() }
+      provider: request.publicQuery || schedule?.sources.length ? policy.provider : undefined, operations: 0, finished: Promise.resolve(), schedule }
     this.#active = job
     job.finished = Promise.resolve().then(() => this.#run(job)).finally(() => { this.#active = undefined })
     // The accepted request owns the work. Report database failures without logging task data.
@@ -243,6 +246,18 @@ export class MasterAgent {
     return this.#active?.owner === owner && this.#active.request.conversation === conversation
   }
 
+  waitFor(task: string) {
+    return this.#active?.request.id === task ? this.#active.finished : Promise.resolve()
+  }
+
+  recoverScheduledReport(owner: string, task: AgentTask, locale: AgentRequest['locale']) {
+    const report = task.report
+    if (task.state !== 'interrupted' || !report) return false
+    return this.#memory.agents.recoverReport(owner, task.id, () => {
+      this.#memory.finishAgentTurn(task.conversation, task.id, 'completed', reportText(report, locale), task.evidence.map(({ source }) => source))
+    })
+  }
+
   async stop() {
     const active = this.#active
     active?.controller.abort()
@@ -251,6 +266,7 @@ export class MasterAgent {
 
   #check(job: Job, role: AgentRole) {
     job.signal.throwIfAborted()
+    job.schedule?.check()
     const store = this.#memory.agents
     if (!store.allowed(job.owner, 'master', job.generation.master) || !store.allowed(job.owner, role, job.generation[role])) {
       store.audit(job.owner, job.request.id, role, 'permission', 'blocked')
@@ -302,6 +318,7 @@ export class MasterAgent {
         if (!tariff) throw new CoreError('price_unknown')
         const floor = maximumCost(tariff, 0, maxOutputTokens)
         this.#memory.billing.check(owner, floor, now, job.group)
+        job.schedule?.budget(floor, 'text')
         const task = store.row(owner, request.id)
         if (!task) throw new CoreError('not_found')
         store.checkBudget(owner, task, role, 'model', floor)
@@ -313,8 +330,10 @@ export class MasterAgent {
         diagnostics.maxOutputTokens = output
         if (output < 16) throw new CoreError('invalid_request')
         quote = { tariff, count, output }
+        const maxNanos = maximumCost(tariff, count, output)
         const charge = store.reserve(owner, request.id, id, role, operation, 'model',
-          { model: route.id, tariffVersion: tariff.version, maxNanos: maximumCost(tariff, count, output), openedAt: Date.now(), group: job.group })
+          { model: route.id, tariffVersion: tariff.version, maxNanos, openedAt: Date.now(), group: job.group },
+          () => { this.#check(job, role); job.schedule?.budget(maxNanos, 'text') })
         settlement = 'unconfirmed'
         accounting = { clientRequestId: charge, onRequestId: (key) => {
           if (!signal.aborted && isProviderRequestId(key)) {
@@ -400,7 +419,8 @@ export class MasterAgent {
     const store = this.#memory.agents
     const tools = this.#tools
     if (role !== 'researcher') throw new CoreError('forbidden')
-    const web = plan.web && Boolean(provider && request.publicQuery)
+    const sources = job.schedule?.sources ?? []
+    const web = plan.web && Boolean(provider && (request.publicQuery || sources.length))
     const evidence: AgentEvidence[] = []
     let memories: readonly MemoryEntry[] = []
     let gaps = false
@@ -424,9 +444,10 @@ export class MasterAgent {
       const rate = tools.rate(provider)
       if (!rate) return
       store.reserve(owner, request.id, id, role, operation.id, 'web.search',
-        { model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(), group: job.group })
+        { model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(), group: job.group },
+        () => { this.#check(job, role); job.schedule?.budget(rate, 'search') })
       operation.rate = rate
-    })
+    }, () => { if (!allowed('web.fetch')) throw new CoreError('internet_consent') })
     const authority = { grants: new Set<ToolName>([...(web ? ['web.search', 'web.fetch'] as const : []),
       ...(plan.memory && request.memory ? ['memory.search'] as const : [])]), allowed,
     record: (tool: ToolName, outcome: ToolOutcome) => {
@@ -444,7 +465,22 @@ export class MasterAgent {
       this.#memory.requireMemoryAccess(owner, request.conversation, memories, false)
       store.recordMemories(request.id, id, memories)
     }
-    if (web && provider && request.publicQuery) {
+    if (web && sources.length) {
+      for (const target of sources) {
+        this.#check(job, role)
+        try {
+          const page = await router.run('web.fetch', { target, exact: true }, authority, signal)
+          if (page?.source.url !== target) continue
+          const text = usableText(page.text, 3400)
+          if (text) evidence.push({ id: evidence.length + 1, source: { ...page.source, title: usableText(page.source.title, 180) }, text })
+        } catch (error) {
+          this.#check(job, role)
+          if (error instanceof CoreError && error.code === 'internet_consent') throw error
+        }
+      }
+      store.recordEvidence(request.id, id, evidence)
+      gaps = evidence.length !== sources.length
+    } else if (web && provider && request.publicQuery) {
       const searchPlan = followup?.plan ?? this.#publicPlan(request)
       if (!searchPlan) throw new CoreError('invalid_request')
       const first = searchPlan.queries[0]
@@ -490,7 +526,7 @@ export class MasterAgent {
       const plan = await this.#assignment(job, 'master', 'plan', async (assignment): Promise<AgentPlan> => {
         const web = Boolean(job.provider)
         const data = await this.#model(job, assignment, { goal: request.goal, web, memory: request.memory })
-        return { summary: usableText(data.summary, 500), web: web && data.web, memory: request.memory && data.memory,
+        return { summary: usableText(data.summary, 500), web: web && (data.web || Boolean(job.schedule?.sources.length)), memory: request.memory && data.memory,
           needsOwner: data.needsOwner === true, newRole: usableText(data.newRole, 300) || undefined }
       })
       if (plan.needsOwner) {

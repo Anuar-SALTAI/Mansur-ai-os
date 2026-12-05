@@ -1,4 +1,7 @@
 import { AgentTurn } from './ui/AgentTurn'
+import { AutonomyPanel } from './ui/AutonomyPanel'
+import { autonomyCopy } from './autonomy-copy'
+import type { ScheduleDraft } from '../shared/autonomy'
 import { agentCopy } from './agent-copy'
 import { AgentPanel } from './ui/AgentPanel'
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
@@ -64,6 +67,7 @@ export default function App() {
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
+  const [tasksOpen, setTasksOpen] = useState<{ draft?: ScheduleDraft }>()
   const [selectedAgent, setSelectedAgent] = useState<string>()
   const [directGoal, setDirectGoal] = useState<string>()
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -407,6 +411,7 @@ export default function App() {
               </nav>
             </Blade>
             <Blade area="chat" title={t.dialog} actions={<>
+              {chat.autonomy && <button type="button" className="bl-btn" onClick={() => { stopHandsFree(); setTasksOpen({}) }}>{autonomyCopy[locale].title}</button>}
               {chat.agents && <button className="bl-btn" onClick={() => { stopHandsFree(); setSelectedAgent(undefined); setAgentOpen(true) }}>{agentCopy[locale].title}</button>}
               {id && <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>}
             </>}>
@@ -439,7 +444,9 @@ export default function App() {
                     locale={locale} settings={chat.settings} client={chat.agents} cloudDialogue={cloud} disabled={chat.busy || Boolean(hasActiveAgent) || handsFree}
                     onChange={() => void refreshAgentTurns(turn.conversationId)}
                     details={(task) => { stopHandsFree(); setSelectedAgent(task); setAgentOpen(true) }}
-                    onDirect={(goal) => { setDraft(goal); setDirectGoal(goal); setCloudConsent(false) }} /> : undefined}
+                    onDirect={(goal) => { setDraft(goal); setDirectGoal(goal); setCloudConsent(false) }} /> : turn.scheduleDraft && chat.autonomy ?
+                    <button type="button" className="bl-btn" disabled={chat.busy || handsFree}
+                      onClick={() => setTasksOpen({ draft: turn.scheduleDraft })}>{autonomyCopy[locale].draft}</button> : undefined}
                   onSpeak={(!turn.memoryIsolated || Boolean(turn.agentTaskId)) && !handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
@@ -530,6 +537,9 @@ export default function App() {
           setMemoryPanel(null)
           void chat.open(target)
         }} />}
+      {tasksOpen && chat.autonomy && chat.settings && <AutonomyPanel locale={locale} client={chat.autonomy} conversation={id}
+        draft={tasksOpen.draft} limit={chat.settings.billing.limits.requestCents} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
+        onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
         canUseMemory={chat.detail?.conversation.memoryEnabled === true} limitCents={chat.settings.billing.limits.requestCents}

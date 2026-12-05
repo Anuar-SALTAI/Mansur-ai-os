@@ -22,6 +22,7 @@ export function useChat(locale: Locale) {
   const [memory, setMemory] = useState<Client['memory']>()
   const [voice, setVoice] = useState<Client['voice']>()
   const [agents, setAgents] = useState<Client['agents']>()
+  const [autonomy, setAutonomy] = useState<Client['autonomy']>()
   const [backup, setBackup] = useState<Client['backup']>()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
@@ -55,6 +56,7 @@ export function useChat(locale: Locale) {
         setMemory(undefined)
         setBackup(undefined)
         setAgents(undefined)
+        setAutonomy(undefined)
         setSettings(null)
         setHistory(emptyHistory)
         setDetail(null)
@@ -92,6 +94,7 @@ export function useChat(locale: Locale) {
     setMemory(api.memory)
     setBackup(api.backup)
     setAgents(api.agents)
+    setAutonomy(api.autonomy)
     setPhase('boot')
     setSettings(configuration)
     setHistory(page)
@@ -166,8 +169,8 @@ export function useChat(locale: Locale) {
         if (event.type === 'started') {
           current.started = true
           if (event.memoryIsolated) turn = { ...turn, memoryIsolated: true }
-          if (event.agentProposal || event.agentTaskId) {
-            turn = { ...turn, agentProposal: event.agentProposal, agentTaskId: event.agentTaskId }
+          if (event.agentProposal || event.agentTaskId || event.scheduleDraft) {
+            turn = { ...turn, agentProposal: event.agentProposal, agentTaskId: event.agentTaskId, scheduleDraft: event.scheduleDraft }
           }
           memorySpeech = Boolean(event.memorySpeech)
         }
@@ -288,6 +291,6 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, memory, backup, agents, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, memory, backup, agents, autonomy, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, refreshAgentTurns, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

@@ -16,7 +16,7 @@ const readLimit = 7
 type ToolMap = {
   'memory.search': { request: { text: string }; result: readonly MemoryEntry[] }
   'web.search': { request: { target: string; language: SearchLanguage; provider: InternetProvider; domain?: string }; result: Evidence[] }
-  'web.fetch': { request: { target: string; hint?: Evidence; plan?: PublicSearchPlan }; result: Evidence | undefined }
+  'web.fetch': { request: { target: string; hint?: Evidence; plan?: PublicSearchPlan; exact?: boolean }; result: Evidence | undefined }
 }
 export type ToolName = keyof ToolMap
 export type ToolOutcome = 'started' | 'done' | 'blocked' | 'cancelled' | 'failed'
@@ -78,7 +78,7 @@ export class InternetTools {
     }
   }
 
-  router(readMemory: (text: string) => readonly MemoryEntry[], beforeSearch: () => void) {
+  router(readMemory: (text: string) => readonly MemoryEntry[], beforeSearch: () => void, beforeFetch?: () => void) {
     return new ToolRouter({
       'memory.search': async ({ text }) => readMemory(text),
       'web.search': async ({ target, language, provider, domain }, signal) => {
@@ -86,9 +86,9 @@ export class InternetTools {
         this.rate(provider)
         return this.#search(target, language, provider, signal, beforeSearch, domain)
       },
-      'web.fetch': async ({ target, hint, plan }, signal) => {
+      'web.fetch': async ({ target, hint, plan, exact }, signal) => {
         this.validate({ kind: 'fetch', target, language: 'ru', confirmed: false })
-        const page = await this.#transport.get(target, { signal, format: 'page' })
+        const page = await this.#transport.get(target, { signal, format: 'page', exact, beforeDispatch: beforeFetch })
         return extractPage(page.url, page.text, page.mime, hint, plan)
       },
     })

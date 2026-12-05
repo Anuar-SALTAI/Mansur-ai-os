@@ -1,4 +1,5 @@
 import type { AgentPreferences, AgentTurnProgress } from './agents.ts'
+import type { ScheduleDraft } from './autonomy.ts'
 import type { MemoryActivity } from './persistent-memory.ts'
 import type { InternetSettings, ResearchProgress, ResearchSource } from './internet.ts'
 export const API = '/api/v1'
@@ -107,6 +108,7 @@ export type Turn = {
   researchSources?: ResearchSource[]
   agentTaskId?: string
   agentProposal?: true
+  scheduleDraft?: ScheduleDraft
   agentProgress?: AgentTurnProgress
 }
 
@@ -142,7 +144,7 @@ export type Settings = {
 }
 
 export type TurnEvent = (
-  | { type: 'started'; memoryIsolated?: true; memorySpeech?: true; agentTaskId?: string; agentProposal?: true }
+  | { type: 'started'; memoryIsolated?: true; memorySpeech?: true; agentTaskId?: string; agentProposal?: true; scheduleDraft?: ScheduleDraft }
   | { type: 'research'; stage: ResearchProgress }
   | { type: 'delta'; delta: string }
   | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null; memoryActivity?: MemoryActivity; researchSources?: ResearchSource[]; budget?: BudgetLimit }

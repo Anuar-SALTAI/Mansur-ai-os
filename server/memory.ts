@@ -10,6 +10,8 @@ import type { InternetMode, InternetProvider, ResearchSource } from '../shared/i
 import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
 import { AgentStore, agentChargeGroup, agentDiagnosticsMigration, agentMigration, coordinationMigration, interruptAgentWork } from './agents/store.ts'
+import { AutonomyStore, autonomyMigration } from './autonomy/store.ts'
+import type { ScheduleDraft } from '../shared/autonomy.ts'
 
 const migrations = [
   `CREATE TABLE conversations (
@@ -74,6 +76,7 @@ const migrations = [
   agentMigration,
   agentDiagnosticsMigration,
   coordinationMigration,
+  autonomyMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -90,10 +93,11 @@ type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> 
 function savedConversation(row: ConversationRow): Conversation {
   return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1, memoryEnabled: row.memoryEnabled === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated, research_sources AS sources, agent_task_id AS agentId, agent_proposal AS proposal'
-type TurnRow = Omit<Turn, 'memoryIsolated' | 'researchSources' | 'agentTaskId' | 'agentProposal' | 'agentProgress'> & { isolated: number; sources: string | null; agentId: string | null; proposal: number }
-function savedTurn({ isolated, sources, agentId, proposal, ...turn }: TurnRow): Turn {
-  return { ...turn, ...(agentId && { agentTaskId: agentId }), ...(proposal === 1 && { agentProposal: true }), ...(isolated && { memoryIsolated: true }), ...(sources && { researchSources: JSON.parse(sources) as ResearchSource[] }) }
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated, research_sources AS sources, agent_task_id AS agentId, agent_proposal AS proposal, schedule_draft AS draft'
+type TurnRow = Omit<Turn, 'memoryIsolated' | 'researchSources' | 'agentTaskId' | 'agentProposal' | 'agentProgress' | 'scheduleDraft'> & { isolated: number; sources: string | null; agentId: string | null; proposal: number; draft: string | null }
+function savedTurn({ isolated, sources, agentId, proposal, draft, ...turn }: TurnRow): Turn {
+  return { ...turn, ...(agentId && { agentTaskId: agentId }), ...(proposal === 1 && { agentProposal: true }), ...(isolated && { memoryIsolated: true }),
+    ...(sources && { researchSources: JSON.parse(sources) as ResearchSource[] }), ...(draft && { scheduleDraft: JSON.parse(draft) as ScheduleDraft }) }
 }
 const historyPage = 50
 const voiceDraftTtl = 30 * 60_000
@@ -102,6 +106,7 @@ export class Memory {
   readonly #db: DatabaseSync
   readonly billing: Billing
   readonly agents: AgentStore
+  readonly autonomy: AutonomyStore
   readonly persistent: PersistentMemory
   readonly #voiceDrafts = new Map<string, { conversation: string; transcript: string; expires: number }>()
 
@@ -109,6 +114,7 @@ export class Memory {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
     this.agents = new AgentStore(this.#db, this.billing)
+    this.autonomy = new AutonomyStore(this.#db)
     this.persistent = new PersistentMemory(this.#db)
     try {
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;')
@@ -413,6 +419,14 @@ export class Memory {
 
   proposeAgentTurn(owner: string, conversation: string, id: string, goal: string, locale: Locale, voiceSession?: string) {
     this.#transaction(() => this.writeAgentTurn(owner, conversation, id, goal, locale, true, voiceSession))
+  }
+
+  proposeScheduleTurn(owner: string, conversation: string, id: string, goal: string, locale: Locale, draft: ScheduleDraft, voiceSession?: string) {
+    this.#transaction(() => {
+      this.writeAgentTurn(owner, conversation, id, goal, locale, true, voiceSession)
+      this.#db.prepare('UPDATE turns SET agent_proposal=0,schedule_draft=? WHERE conversation_id=? AND id=?')
+        .run(JSON.stringify(draft), conversation, id)
+    })
   }
 
   // AgentStore holds the same connection transaction when starting a task.

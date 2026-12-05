@@ -1,4 +1,5 @@
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
+import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
@@ -48,6 +49,16 @@ export async function login(password: string) {
 
 export function conversationApi(token: string) {
   return {
+    autonomy: {
+      view: async () => (await request('/autonomy', token)).json() as Promise<AutonomyView>,
+      details: async (id: string) => (await request('/autonomy/runs/' + encodeURIComponent(id), token)).json() as Promise<ScheduleDetails>,
+      control: async (action: 'pause' | 'delete' | 'cancel' | 'read', id?: string) =>
+        (await request('/autonomy', token, { method: 'POST', body: JSON.stringify({ action, id, confirmed: true }) })).json() as Promise<AutonomyView>,
+      save: async (config: ScheduleConfig & { id?: string; revision?: number }, approvals: ScheduleApprovals) =>
+        (await request('/autonomy', token, { method: 'PUT', body: JSON.stringify({ ...config, ...approvals }) })).json() as Promise<AutonomyView>,
+      resume: async (id: string, revision: number, approvals: ScheduleApprovals) =>
+        (await request('/autonomy/resume', token, { method: 'POST', body: JSON.stringify({ id, revision, ...approvals }) })).json() as Promise<AutonomyView>,
+    },
     agents: {
       preferences: async (settings: AgentPreferences, confirmed: boolean) => (await request('/agents/preferences', token, {
         method: 'PUT', body: JSON.stringify({ ...settings, confirmed }),
@@ -181,3 +192,5 @@ export function conversationApi(token: string) {
     },
   }
 }
+
+export type ScheduleApprovals = { confirmed: boolean; confirmCloud: boolean; confirmInternet: boolean; confirmPaid: boolean }

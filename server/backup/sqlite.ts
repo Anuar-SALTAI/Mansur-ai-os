@@ -1,4 +1,5 @@
 import { suspendRestoredAgents } from '../agents/store.ts'
+import { suspendRestoredSchedules } from '../autonomy/store.ts'
 import { lstat } from 'node:fs/promises'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { dirname } from 'node:path'
@@ -119,5 +120,6 @@ export function markRestored(path: string, archivedAt: number) {
   db.prepare('INSERT OR REPLACE INTO recovery_finance VALUES (1, ?, ?)').run(archivedAt, Date.now())
   db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
   suspendRestoredAgents(db, 'local-owner')
+  suspendRestoredSchedules(db)
   db.exec('COMMIT')
 }

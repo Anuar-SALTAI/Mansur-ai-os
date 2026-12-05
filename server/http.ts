@@ -201,6 +201,15 @@ export function integrationApi(options: {
     }
     const agentTask = agentTaskPath.exec(url.pathname)
     if (agentTask && method === 'GET') return json(res, 200, options.core().agents.detail(principal, agentTask[1]))
+    if (url.pathname === API + '/autonomy') {
+      if (method === 'GET') return json(res, 200, options.core().autonomy.view(principal))
+      if (method === 'PUT') return json(res, 200, options.core().autonomy.save(principal, await body(req)))
+      if (method === 'POST') return json(res, 200, options.core().autonomy.control(principal, await body(req)))
+    }
+    if (url.pathname === API + '/autonomy/resume' && method === 'POST')
+      return json(res, 200, options.core().autonomy.resume(principal, await body(req)))
+    if (url.pathname.startsWith(API + '/autonomy/runs/') && method === 'GET')
+      return json(res, 200, options.core().autonomy.detail(principal, url.pathname.slice((API + '/autonomy/runs/').length)))
     if (url.pathname === API + '/backup/finance' && method === 'POST') {
       return json(res, 200, { finance: options.core().recoveryFinance(principal, await body(req)) })
     }

@@ -25,6 +25,8 @@ import { collectEvidence, localResearch, researchData, researchInstructions, sou
 import { braveChargeModel, braveTariffVersion } from './internet/tariffs.ts'
 import type { Evidence } from './internet/sources.ts'
 import { systemClock } from './clock.ts'
+import { Autonomy } from './autonomy/service.ts'
+import { scheduleDraft } from './autonomy/calendar.ts'
 
 type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput; direct?: boolean }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
@@ -62,6 +64,7 @@ function check(principal: Principal, operation: Operation) {
 
 export class MansurCore {
   readonly agents: MasterAgent
+  readonly autonomy: Autonomy
   readonly #memory: Memory
   readonly #router: ModelRouter
   readonly #timeoutMs: number | undefined
@@ -73,6 +76,7 @@ export class MansurCore {
   constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available'], internet?: InternetTools) {
     this.#memory = memory
     this.agents = new MasterAgent(memory, router, internet)
+    this.autonomy = new Autonomy(memory, this.agents, internet)
     this.#router = router
     this.#timeoutMs = timeoutMs
     this.#voiceAvailability = voiceAvailability
@@ -357,9 +361,11 @@ export class MansurCore {
   }
 
   async stop() {
+    this.autonomy.stop()
     const active = this.#active
     active?.controller.abort()
     await Promise.all([active?.finished, this.agents.stop()])
+    this.autonomy.finalize()
   }
 
   async #quote(owner: string, route: CloudRoute, request: ModelRequest, group: string | undefined, handsFree: boolean) {
@@ -588,6 +594,14 @@ export class MansurCore {
     if (input.research && (!canResearch || input.handsFree)) throw new CoreError('invalid_request')
     if (canResearch && !input.research && !input.direct) {
       transportSignal.throwIfAborted()
+      const draft = scheduleDraft(text)
+      if (draft) {
+        assertNoMemorySecrets(text)
+        this.#memory.proposeScheduleTurn(principal.userId, conversationId, turnId, text, locale, draft, voiceSession)
+        await emit({ type: 'started', conversationId, turnId, memoryIsolated: true, scheduleDraft: draft })
+        await emit({ type: 'finished', conversationId, turnId, status: 'completed', error: null })
+        return
+      }
       const route = this.agents.routeDialogue(principal, { id: turnId, conversation: conversationId, goal: text, locale,
         voiceSession, cloudConsent: !input.handsFree && input.cloudConsent })
       if (route) {
