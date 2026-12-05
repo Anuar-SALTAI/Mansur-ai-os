@@ -8,6 +8,7 @@ import { integrationApi, staticFiles, HOST } from '../../server/http.ts'
 import { InternetTools } from '../../server/internet/tools.ts'
 import { PublicWebTransport } from '../../server/internet/transport.ts'
 import { MockProvider } from '../../server/providers/mock.ts'
+import { OpenAIProvider } from '../../server/providers/openai.ts'
 import { ModelRouter } from '../../server/providers/router.ts'
 import { TestMemory, closeTestServer, tempDirectory } from '../fixtures/resources.ts'
 
@@ -31,7 +32,30 @@ const transport = new PublicWebTransport(async () => [{ address: '93.184.215.14'
   return { status: 200, headers: { 'content-type': search ? 'application/json' : 'text/html' },
     body: (async function* () { yield Buffer.from(content) })(), close() {} }
 })
-const core = new MansurCore(storage, new ModelRouter(new MockProvider()), undefined, undefined, new InternetTools(transport))
+const lunarModel = 'gpt-6-luna'
+let faultyPlan = false
+let generations = 0
+const cloud = new OpenAIProvider('synthetic-agent-browser-transport', lunarModel, async (url, options) => {
+  if (String(url).endsWith('/input_tokens')) return Response.json({ input_tokens: 100 })
+  const { instructions } = JSON.parse(String(options?.body))
+  const phase = /^MANSUR_AGENT_STAGE=(\w+)/u.exec(instructions)?.[1]
+  const stages = {
+    plan: { summary: 'Сопоставить открытые данные.', web: true, memory: false, needsOwner: false, newRole: null },
+    research: { claims: [{ id: 1, quote: 'География Казахстана, участок площадью 412 гектаров.' }] },
+    review: { reject: [], concerns: '', disputed: false, insufficient: false },
+    report: { order: [1], findings: [{ heading: 'Вывод по площади', detail: 'Сведения относятся к одному участку.', refs: [1] }],
+      steps: ['Сравнить участок с аналогами из другого источника.'], risks: ['Не обобщать результат на весь регион.'],
+      needsOwner: false, recommendation: null },
+  }
+  const text = faultyPlan && phase === 'plan' ? '{' : JSON.stringify(stages[phase])
+  return Response.json({ model: lunarModel, service_tier: 'default', status: 'completed',
+    output: [{ type: 'message', content: [{ type: 'output_text', text }] }],
+    usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 85,
+      output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 185 },
+  }, { headers: { 'x-request-id': 'req_browser_fixture_' + (++generations) } })
+})
+const models = new ModelRouter(new MockProvider(), [{ id: lunarModel, provider: 'openai', client: cloud }])
+const core = new MansurCore(storage, models, undefined, undefined, new InternetTools(transport))
 const password = 'synthetic-agent-browser-fixture'
 const server = integrationApi({ core: () => core, password, files: staticFiles(fileURLToPath(new URL('../../dist', import.meta.url))) })
 let browser
@@ -89,9 +113,45 @@ try {
   await ru.getByText('Операции агентов заблокированы.').waitFor()
   await ru.getByRole('button', { name: 'Снять аварийную остановку' }).click()
   await ru.getByText('Операции агентов заблокированы.').waitFor({ state: 'hidden' })
+  await ru.getByRole('button', { name: 'Закрыть', exact: true }).click()
+  const owner = { userId: 'local-owner', deviceId: 'loopback', channel: 'local-web' }
+  core.create(owner, lunarModel, true)
+  await page.reload()
+  await page.locator('#local-password').fill(password)
+  await button('Войти').click()
+  await page.locator('.mansur-workspace').waitFor()
+  await button('Агенты').click()
+  await ru.getByRole('heading', { name: 'Уточнить состояние открытого архива' }).waitFor()
+  const preferences = async (goal) => {
+    if (!await ru.getByLabel('Цель задачи').isVisible()) {
+      await ru.locator('summary').filter({ hasText: 'Новая задача' }).click()
+    }
+    await ru.getByLabel('Цель задачи').fill(goal)
+    await ru.getByLabel('Разрешённые публичные поисковые слова').fill('Қазақстан географиясы')
+    await ru.getByLabel('Максимальный расход задачи, центы USD').fill('5')
+    if (!await ru.getByRole('combobox', { name: 'MANSUR · Координатор', exact: true }).isVisible()) {
+      await ru.locator('summary').filter({ hasText: 'Модели ролей' }).click()
+    }
+    for (const name of ['MANSUR · Координатор', 'RESEARCHER · Исследователь', 'REVIEWER · Рецензент']) {
+      await ru.getByRole('combobox', { name, exact: true }).selectOption(lunarModel)
+    }
+    await ru.getByLabel(/Разрешаю передачу цели/).check()
+    await ru.getByRole('button', { name: 'Запустить задачу' }).click()
+  }
+  await preferences('Сопоставить публичные данные по площади')
+  await ru.getByText('Вывод по площади').waitFor()
+  await ru.getByText('План действий', { exact: true }).waitFor()
+  await ru.getByText('Риски и вопросы для проверки', { exact: true }).waitFor()
+  assert.equal(generations, 4)
+  faultyPlan = true
+  await preferences('Проверить формат ответа')
+  await ru.getByText('Ответ провайдера содержит некорректный JSON.', { exact: true }).waitFor()
+  await ru.getByText('req_browser_fixture_5', { exact: true }).waitFor()
+  await ru.getByText(/Статус провайдера · Завершено/).waitFor()
+  assert.equal(generations, 5)
   assert.deepEqual(external, [])
   assert.deepEqual(errors, [])
-  console.log('Chromium 1366×768: Russian and Kazakh agent panel, explicit chat task, real roles and sources, cancel and stop passed.')
+  console.log('Chromium 1366×768: explicit Kazakh/Russian tasks, cancel/stop, structured cloud report and safe failure diagnostics passed.')
 } finally {
   await browser?.close()
   await core.stop()

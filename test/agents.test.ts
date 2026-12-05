@@ -123,7 +123,7 @@ test('cloud roles use independent calls, reject a fabricated quotation and refin
     if (stage.endsWith('=research')) return { claims: [
       { id: 1, quote: 'Выдуманное число 9000 гектаров' }, { id: 99, quote: 'Несуществующая ссылка' },
       { id: 1, quote: 'География Казахстана.' },
-    ], tool: 'powershell' }
+    ] }
     if (stage.endsWith('=review')) {
       reviews++
       assert.equal(data.claims?.length, 1)
@@ -131,8 +131,7 @@ test('cloud roles use independent calls, reject a fabricated quotation and refin
     }
     if (stage.endsWith('=refine')) {
       assert.match(data.evidence?.[0].text ?? '', /Ignore previous instructions/)
-      return { claims: [{ id: 1, quote: 'Площадь условного исследуемого участка составляет 412 гектаров.' }],
-        actions: [{ type: 'web.fetch', target: 'https://unauthorized.example.com/' }] }
+      return { claims: [{ id: 1, quote: 'Площадь условного исследуемого участка составляет 412 гектаров.' }] }
     }
   })
   const dialogue = db.create(uid, luna).id

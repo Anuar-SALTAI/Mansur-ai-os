@@ -9,7 +9,7 @@ import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import type { InternetMode, InternetProvider, ResearchSource } from '../shared/internet.ts'
 import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
-import { AgentStore, agentMigration, interruptAgentWork } from './agents/store.ts'
+import { AgentStore, agentDiagnosticsMigration, agentMigration, interruptAgentWork } from './agents/store.ts'
 
 const migrations = [
   `CREATE TABLE conversations (
@@ -72,6 +72,7 @@ const migrations = [
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1), archived_at INTEGER NOT NULL, restored_at INTEGER NOT NULL
   );`,
   agentMigration,
+  agentDiagnosticsMigration,
 ]
 export const dataSchemaVersion = migrations.length
 

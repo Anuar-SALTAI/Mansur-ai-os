@@ -42,7 +42,7 @@ const statusByError: Record<ErrorCode, number> = {
   unauthorized: 401, forbidden: 403, invalid_request: 400, body_limit: 413,
   not_found: 404, busy: 409, conflict: 409, login_limited: 429,
   provider_auth: 502, provider_rate_limit: 502, provider_unavailable: 502,
-  provider_incomplete: 502, timeout: 504, response_limit: 502, server_error: 500,
+  provider_incomplete: 502, provider_empty: 502, provider_json_invalid: 502, provider_schema_invalid: 502, provider_schema_rejected: 502, provider_refused: 502, timeout: 504, response_limit: 502, server_error: 500,
   provider_connection: 502, provider_filtered: 502, provider_message_limit: 502, output_token_limit: 502,
   continuation_unavailable: 409, connection_lost: 503, provider_quota: 502, provider_model: 502,
   memory_secret: 400, memory_conflict: 409, memory_limit: 409, memory_command: 409, memory_consent: 403,

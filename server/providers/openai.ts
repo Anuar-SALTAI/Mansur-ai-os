@@ -1,5 +1,6 @@
 import OpenAI from 'openai'
-import type { Response, ResponseUsage } from 'openai/resources/responses/responses'
+import type { Response, ResponseFormatTextJSONSchemaConfig, ResponseUsage } from 'openai/resources/responses/responses'
+import type { ProviderCompletion } from '../../shared/agents.ts'
 import type { TurnError, Usage } from '../../shared/protocol.ts'
 import { ProviderError, type MeteredProvider, type ModelRequest, type RequestAccounting } from './model.ts'
 
@@ -10,19 +11,33 @@ function upstreamError(error: unknown): never {
     throw new ProviderError('provider_connection')
   }
   if (error instanceof OpenAI.APIError) {
-    if (error.status === 408 || error.status === 504) throw new ProviderError('timeout')
-    if (error.status === 404 || (error.status === 400 && error.code === 'model_not_found')) throw new ProviderError('provider_model', true)
-    if (error.status === 401 || error.status === 403) throw new ProviderError('provider_auth', true)
-    if (error.status === 429) {
-      throw new ProviderError(error.code === 'insufficient_quota' ? 'provider_quota' : 'provider_rate_limit', true)
+    const requestId = error.requestID ?? undefined
+    if (error.status === 400 && (error.code === 'invalid_json_schema' || error.param?.startsWith('text.format'))) {
+      throw new ProviderError('provider_schema_rejected', true, requestId)
     }
-    if (error.status === 400 || error.status === 422) throw new ProviderError('provider_unavailable', true)
+    if (error.status === 408 || error.status === 504) throw new ProviderError('timeout', false, requestId)
+    if (error.status === 404 || (error.status === 400 && error.code === 'model_not_found')) throw new ProviderError('provider_model', true, requestId)
+    if (error.status === 401 || error.status === 403) throw new ProviderError('provider_auth', true, requestId)
+    if (error.status === 429) {
+      throw new ProviderError(error.code === 'insufficient_quota' ? 'provider_quota' : 'provider_rate_limit', true, requestId)
+    }
+    if (error.status === 400 || error.status === 422) throw new ProviderError('provider_unavailable', true, requestId)
+    throw new ProviderError('provider_unavailable', false, requestId)
   }
   throw new ProviderError('provider_unavailable')
 }
 
-function incompleteError(reason: Response['incomplete_details']): TurnError {
-  switch (reason?.reason) {
+function incompleteReason(details: Response['incomplete_details']): NonNullable<ProviderCompletion['reason']> {
+  switch (details?.reason) {
+    case 'max_output_tokens':
+    case 'max_messages':
+    case 'content_filter': return details.reason
+    default: return 'other'
+  }
+}
+
+function incompleteError(reason: ProviderCompletion['reason']): TurnError {
+  switch (reason) {
     case 'max_output_tokens': return 'output_token_limit'
     case 'max_messages': return 'provider_message_limit'
     case 'content_filter': return 'provider_filtered'
@@ -73,9 +88,16 @@ export class OpenAIProvider implements MeteredProvider {
     })
   }
 
-  #input({ messages, instructions }: ModelRequest) {
+  #input({ messages, instructions, structured }: ModelRequest) {
+    const format: ResponseFormatTextJSONSchemaConfig | undefined = structured &&
+      { type: 'json_schema', name: structured.name, schema: structured.schema, strict: true }
     return { model: this.#model, instructions, input: messages.map(({ role, content }) => ({ role, content })),
-      reasoning: { effort: 'none' as const } }
+      reasoning: { effort: 'none' as const }, ...(format && { text: { format } }) }
+  }
+
+  #generation(request: ModelRequest) {
+    return { ...this.#input(request), store: false, background: false, service_tier: 'default' as const,
+      prompt_cache_options: { ttl: '30m' as const }, max_output_tokens: request.maxOutputTokens }
   }
 
   async countInput(request: ModelRequest) {
@@ -93,35 +115,73 @@ export class OpenAIProvider implements MeteredProvider {
     if (usage) onUsage?.(usage)
   }
 
+  #terminal(response: Response, accounting?: RequestAccounting) {
+    this.#usage(response, accounting?.onUsage)
+    const parts = Array.isArray(response?.output) ? response.output.flatMap((item) => item.type === 'message' && Array.isArray(item.content)
+      ? item.content : []) : []
+    switch (response?.status) {
+      case 'completed':
+        if (parts.some((part) => part.type === 'refusal')) {
+          accounting?.onCompletion?.({ state: 'refused' })
+          throw new ProviderError('provider_refused')
+        }
+        accounting?.onCompletion?.({ state: 'completed' })
+        return parts.flatMap((part) => part.type === 'output_text' ? [part.text] : []).join('')
+      case 'incomplete': {
+        const reason = incompleteReason(response.incomplete_details)
+        accounting?.onCompletion?.({ state: 'incomplete', reason })
+        throw new ProviderError(incompleteError(reason))
+      }
+      case 'failed':
+        accounting?.onCompletion?.({ state: 'failed' })
+        throw new ProviderError(failedError(response.error?.code))
+      case 'cancelled':
+        accounting?.onCompletion?.({ state: 'cancelled' })
+        throw new ProviderError('provider_incomplete')
+      default:
+        accounting?.onCompletion?.({ state: 'incomplete', reason: 'other' })
+        throw new ProviderError('provider_incomplete')
+    }
+  }
+
   async *stream(request: ModelRequest, accounting?: RequestAccounting) {
+    const headers = accounting ? { 'X-Client-Request-Id': accounting.clientRequestId } : undefined
     try {
+      if (request.structured) {
+        const { data, request_id: requestId } = await this.#client.responses.create({
+          ...this.#generation(request), stream: false,
+        }, { signal: request.signal, headers }).withResponse()
+        if (requestId) accounting?.onRequestId(requestId)
+        yield this.#terminal(data, accounting)
+        return
+      }
       const { data: events, request_id: requestId } = await this.#client.responses.create({
-        ...this.#input(request),
-        stream: true,
-        store: false,
-        background: false,
-        service_tier: 'default',
-        prompt_cache_options: { ttl: '30m' },
-        max_output_tokens: request.maxOutputTokens,
-      }, { signal: request.signal, headers: accounting ? { 'X-Client-Request-Id': accounting.clientRequestId } : undefined })
-        .withResponse()
+        ...this.#generation(request), stream: true,
+      }, { signal: request.signal, headers }).withResponse()
       if (requestId) accounting?.onRequestId(requestId)
       for await (const event of events) {
         if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') yield event.delta
         if (event.type === 'response.completed') {
           this.#usage(event.response, accounting?.onUsage)
+          accounting?.onCompletion?.({ state: 'completed' })
           return
         }
         if (event.type === 'response.incomplete' || event.type === 'response.failed') {
           this.#usage(event.response, accounting?.onUsage)
-          throw new ProviderError(event.type === 'response.incomplete'
-            ? incompleteError(event.response?.incomplete_details) : failedError(event.response?.error?.code))
+          if (event.type === 'response.incomplete') {
+            const reason = incompleteReason(event.response?.incomplete_details)
+            accounting?.onCompletion?.({ state: 'incomplete', reason })
+            throw new ProviderError(incompleteError(reason))
+          }
+          accounting?.onCompletion?.({ state: 'failed' })
+          throw new ProviderError(failedError(event.response?.error?.code))
         }
         if (event.type === 'error') throw new ProviderError(failedError(event.code))
       }
       throw new ProviderError('provider_connection')
     } catch (error) {
       if (request.signal.aborted) throw error
+      if (error instanceof OpenAI.APIError && error.requestID) accounting?.onRequestId(error.requestID)
       upstreamError(error)
     }
   }

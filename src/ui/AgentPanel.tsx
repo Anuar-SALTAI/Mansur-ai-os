@@ -62,6 +62,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const control = (next: AgentControl) => void run(async () => { setView(await client.control(next)) })
   const number = new Intl.NumberFormat(locale === 'kk' ? 'kk-KZ' : 'ru-RU', { maximumFractionDigits: 9 })
   const money = ({ spent, held }: AgentCost) => t.costs + ' ' + number.format(spent / 1e9) + ' USD · ' + t.held + ' ' + number.format(held / 1e9) + ' USD'
+  const taskError = (code: ErrorCode) => code === 'output_token_limit' ? t.agentTokenLimit :
+    code === 'response_limit' ? t.agentTextLimit : errors[locale][code]
   const enabled = Boolean(view && !view.halted && !view.active && !busy && conversation && goal.trim() &&
     (!hasCloud || cloud && cents > 0 && cloudDialogue) && Number.isInteger(cents) && cents >= 0 && cents <= limitCents &&
     view.roles.every((role) => role.state === 'active'))
@@ -140,14 +142,30 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       {task && <section aria-label={t.report}>
         <h3>{task.goal}</h3>
         <p role="status">{t[task.state]} · {money(task.cost)}</p>
-        {task.error && <p className="mansur-error">{errors[locale][task.error]}</p>}
+        {task.error && <p className="mansur-error">{taskError(task.error)}</p>}
         {task.plan?.summary && <p>{t.plan} · {task.plan.summary}</p>}
-        <details><summary>{t.stages}</summary>
+        <details open={task.state === 'failed' || undefined}><summary>{t.stages}</summary>
           <ol>{task.assignments.map((step) => <li key={step.id}>
             {t[step.phase]} · {t[step.role]} · {step.model} · {t[step.state]} · {money(step.cost)}
           </li>)}</ol>
-          <details><summary>{t.operation}</summary>
-            <ul>{task.operations.map((item) => <li key={item.id}>{item.kind} · {t[item.state]} · {money(item.cost)}</li>)}</ul>
+          <details open={task.state === 'failed' || undefined}><summary>{t.operation}</summary>
+            <ul>{task.operations.map((item) => {
+              const stage = task.assignments.find(({ id }) => id === item.assignment)
+              const d = item.diagnostics
+              return <li key={item.id}>{item.kind} · {t[item.state]} · {money(item.cost)}
+                {d && <details open={Boolean(d.error) || undefined}>
+                  <summary>{t.diagnostics}{stage && <> · {t[stage.phase]} · {stage.model}</>}</summary>
+                  <p>{t.providerState} · {t[d.completion]}{d.reason && <> · {t[d.reason]}</>}</p>
+                  <p>{t.tokenLimit} {d.maxOutputTokens}
+                    {d.countedInputTokens !== undefined && <> · {t.countedInput} {d.countedInputTokens}</>}
+                    {d.inputTokens !== undefined && <> · {t.inputTokens} {d.inputTokens}</>}
+                    {d.outputTokens !== undefined && <> · {t.outputTokens} {d.outputTokens}</>}
+                    {d.reasoningTokens !== undefined && <> · {t.reasoningTokens} {d.reasoningTokens}</>}</p>
+                  {d.error && <p>{t.modelError} · <code>{d.error}</code></p>}
+                  {d.requestId && <p>{t.requestId} · <code>{d.requestId}</code></p>}
+                </details>}
+              </li>
+            })}</ul>
           </details>
         </details>
         {task.review && <div><h3>{t.review}</h3>
@@ -160,6 +178,17 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           {task.report.needsOwner && <p>{t.decision}</p>}
           {task.report.recommendation && <p>{t.recommendation} · {task.report.recommendation}</p>}
           {task.report.newRole && <p>{t.newRole} · {task.report.newRole}</p>}
+          {Boolean(task.report.findings?.length) && <section aria-label={t.findings}><h3>{t.findings}</h3>
+            <ul>{task.report.findings?.map(({ heading, detail, refs }, index) => <li key={index}>
+              <strong>{heading}</strong> · {detail} {refs.map((ref) => '[' + ref + ']').join(' ')}
+            </li>)}</ul>
+          </section>}
+          {Boolean(task.report.steps?.length) && <section aria-label={t.actionPlan}><h3>{t.actionPlan}</h3>
+            <ol>{task.report.steps?.map((step, index) => <li key={index}>{step}</li>)}</ol>
+          </section>}
+          {Boolean(task.report.risks?.length) && <section aria-label={t.risks}><h3>{t.risks}</h3>
+            <ul>{task.report.risks?.map((risk, index) => <li key={index}>{risk}</li>)}</ul>
+          </section>}
           <ul>{task.report.claims.map(({ id, quote }) => <li key={id + ':' + quote}>[{id}] {quote}</li>)}</ul>
         </div>}
         {task.evidence.length > 0 && <div><h3>{t.sources}</h3>

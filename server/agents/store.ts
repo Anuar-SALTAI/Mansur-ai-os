@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { agentRoles, agentVersions, type AgentAssignment, type AgentCard, type AgentControl, type AgentCost,
-  type AgentEvidence, type AgentOperation, type AgentPhase, type AgentPlan, type AgentReport, type AgentRequest,
+  type AgentEvidence, type AgentModelDiagnostics, type AgentOperation, type AgentPhase, type AgentPlan, type AgentReport, type AgentRequest,
   type AgentReview, type AgentRole, type AgentTask, type TaskState } from '../../shared/agents.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import type { ErrorCode } from '../../shared/protocol.ts'
@@ -30,6 +30,8 @@ export const agentMigration = `
     task_id TEXT REFERENCES agent_tasks(id) ON DELETE CASCADE, role TEXT, subject TEXT NOT NULL, event TEXT NOT NULL, at INTEGER NOT NULL);
   CREATE INDEX agent_audit_task ON agent_audit(task_id, sequence);
 `
+
+export const agentDiagnosticsMigration = 'ALTER TABLE agent_operations ADD COLUMN diagnostics TEXT;'
 
 type ControlRow = { state: 'active' | 'paused' | 'revoked'; until_at: number | null; revision: number }
 type TaskRow = Pick<AgentTask, 'id' | 'goal' | 'state' | 'createdAt' | 'budgetCents' | 'conversation'> &
@@ -152,10 +154,11 @@ export class AgentStore {
   }
 
   operation(owner: string, task: string, assignment: string, role: AgentRole, id: string, kind: string,
-    state: AgentOperation['state'], settlement?: Settlement) {
+    state: AgentOperation['state'], settlement?: Settlement, diagnostics?: AgentModelDiagnostics) {
     this.#atomic(() => {
-      this.#db.prepare(`INSERT INTO agent_operations VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET state = excluded.state`).run(id, assignment, kind, state)
+      this.#db.prepare(`INSERT INTO agent_operations (id, assignment_id, kind, state, diagnostics) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET state = excluded.state, diagnostics = excluded.diagnostics`)
+        .run(id, assignment, kind, state, diagnostics ? JSON.stringify(diagnostics) : null)
       if (settlement !== undefined) this.#billing.finish(agentChargeGroup(task), id, settlement)
       this.audit(owner, task, role, kind, state)
     })
@@ -218,17 +221,18 @@ export class AgentStore {
       FROM agent_assignments a LEFT JOIN agent_operations o ON o.assignment_id = a.id
       LEFT JOIN model_charges c ON ${matchingTaskCharge} AND c.turn_id = o.id AND c.owner_id = ?
       WHERE a.task_id = ? GROUP BY a.id ORDER BY a.rowid`).all(owner, id) as (Omit<AgentAssignment, 'cost'> & AgentCost)[]
-    const operations = this.#db.prepare(`SELECT o.id, o.assignment_id AS assignment, o.kind, o.state, ${chargeColumns}
+    const operations = this.#db.prepare(`SELECT o.id, o.assignment_id AS assignment, o.kind, o.state, o.diagnostics, ${chargeColumns}
       FROM agent_operations o JOIN agent_assignments a ON a.id = o.assignment_id
       LEFT JOIN model_charges c ON ${matchingTaskCharge} AND c.turn_id = o.id AND c.owner_id = ?
-      WHERE a.task_id = ? GROUP BY o.id ORDER BY o.rowid`).all(owner, id) as (Omit<AgentOperation, 'cost'> & AgentCost)[]
+      WHERE a.task_id = ? GROUP BY o.id ORDER BY o.rowid`).all(owner, id) as (Omit<AgentOperation, 'cost' | 'diagnostics'> & AgentCost & { diagnostics: string | null })[]
     const evidence = this.#db.prepare('SELECT number AS id, source, excerpt AS text FROM agent_evidence WHERE task_id = ? ORDER BY number')
       .all(id) as { id: number; source: string; text: string }[]
     const { plan, review, report, error, roleBudgets: _roleBudgets, ...summary } = row
     return { ...summary, error: error ?? undefined,
       plan: unpack<AgentPlan>(plan), review: unpack<AgentReview>(review), report: unpack<AgentReport>(report),
       assignments: assignments.map(({ spent, held, ...item }) => ({ ...item, cost: { spent, held } })),
-      operations: operations.map(({ spent, held, ...item }) => ({ ...item, cost: { spent, held } })),
+      operations: operations.map(({ spent, held, diagnostics, ...item }) => ({ ...item, cost: { spent, held },
+        diagnostics: unpack<AgentModelDiagnostics>(diagnostics) })),
       evidence: evidence.map(({ source, ...item }) => ({ ...item, source: JSON.parse(source) as AgentEvidence['source'] })),
       memories: [], cost: this.cost(owner, id) }
   }

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { agentRoles, type AgentClaim, type AgentEvidence, type AgentPhase, type AgentPlan,
+import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan,
   type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
 import { researchLink, type InternetProvider } from '../../shared/internet.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
@@ -13,20 +13,20 @@ import { braveChargeModel, braveTariffVersion } from '../internet/tariffs.ts'
 import { collectEvidence, InternetTools, type ToolName, type ToolOutcome } from '../internet/tools.ts'
 import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
-import { ProviderError, type ModelRequest } from '../providers/model.ts'
+import { isProviderRequestId, ProviderError, type ModelRequest } from '../providers/model.ts'
 import type { ModelRouter } from '../providers/router.ts'
 import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from '../tariffs.ts'
 import { readAgentControl, readAgentRequest, taskId } from './request.ts'
 import { agentChargeGroup } from './store.ts'
-import { roleInstructions, usableText, verifiedClaims } from './roles.ts'
+import { analysisText, roleInstructions, usableText, verifiedClaims } from './roles.ts'
+
+import { phaseOutputTokens, readStage, stageFormat } from './schema.ts'
 
 const limit = 24
-const outputTokens = 768
 const maxProviderText = 14_000
-type Result = Record<string, unknown>
 type Job = { owner: string; request: AgentRequest; generation: Record<AgentRole, number>; controller: AbortController;
   signal: AbortSignal; deadline: AbortSignal; provider?: InternetProvider; operations: number; finished: Promise<void> }
-type Assignment = { role: AgentRole; phase: AgentPhase; id: string }
+type Assignment<P extends AgentPhase = AgentPhase> = { role: AgentRole; phase: P; id: string }
 
 async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
   signal.throwIfAborted()
@@ -39,14 +39,6 @@ async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
 
 function failure(error: unknown): ErrorCode {
   return error instanceof CoreError || error instanceof ProviderError ? error.code : 'server_error'
-}
-
-function object(text: string): Result {
-  try {
-    const value: unknown = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/giu, ''))
-    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Result
-  } catch { /* The role must produce the declared structure. */ }
-  throw new CoreError('provider_incomplete')
 }
 
 export class MasterAgent {
@@ -197,7 +189,7 @@ export class MasterAgent {
     return id
   }
 
-  async #model(job: Job, assignment: Assignment, data: object) {
+  async #model<P extends AgentPhase>(job: Job, assignment: Assignment<P>, data: object) {
     const { owner, request, signal } = job
     const { role, phase, id } = assignment
     const store = this.#memory.agents
@@ -205,6 +197,9 @@ export class MasterAgent {
     if (!route?.client) throw new CoreError('cloud_disabled')
     this.#check(job, role)
     const operation = this.#openOperation(job, assignment, 'model')
+    const maxOutputTokens = phaseOutputTokens[phase]
+    const diagnostics: AgentModelDiagnostics | undefined = route.provider === 'mock' ? undefined :
+      { completion: 'not_dispatched', maxOutputTokens }
     let settlement: Settlement | undefined
     let status: 'done' | 'failed' | 'cancelled' | 'blocked' = 'failed'
     let accounting: Parameters<NonNullable<typeof route.client>['stream']>[1]
@@ -212,16 +207,17 @@ export class MasterAgent {
     let usage: Usage | undefined
     let iterator: AsyncIterator<string> | undefined
     const messages = [{ role: 'user' as const, content: JSON.stringify(data) }]
-    const modelRequest: ModelRequest = { locale: request.locale, maxOutputTokens: outputTokens, signal, messages,
+    const modelRequest: ModelRequest = { locale: request.locale, maxOutputTokens, signal, messages,
+      ...(diagnostics && { structured: stageFormat(phase) }),
       instructions: roleInstructions(role, phase, request.locale) + '\n' + systemClock() }
     try {
-      if (route.provider !== 'mock') {
+      if (route.provider !== 'mock' && diagnostics) {
         this.#cloud(job, role)
         assertNoMemorySecrets(messages[0].content)
         const now = Date.now()
         const tariff = currentTariff(route.id, now)
         if (!tariff) throw new CoreError('price_unknown')
-        const floor = maximumCost(tariff, 0, outputTokens)
+        const floor = maximumCost(tariff, 0, maxOutputTokens)
         this.#memory.billing.check(owner, floor, now, agentChargeGroup(request.id))
         const task = store.row(owner, request.id)
         if (!task) throw new CoreError('not_found')
@@ -229,18 +225,25 @@ export class MasterAgent {
         const count = await abortable(() => route.client!.countInput(modelRequest), signal)
         this.#cloud(job, role)
         if (!Number.isSafeInteger(count) || count < 1 || count > MAX_CLOUD_INPUT_TOKENS) throw new CoreError('invalid_request')
-        const output = outputTokenLimit(tariff, count, outputTokens)
+        diagnostics.countedInputTokens = count
+        const output = outputTokenLimit(tariff, count, maxOutputTokens)
+        diagnostics.maxOutputTokens = output
         if (output < 16) throw new CoreError('invalid_request')
         quote = { tariff, count, output }
         const charge = store.reserve(owner, request.id, id, role, operation, 'model',
           { model: route.id, tariffVersion: tariff.version, maxNanos: maximumCost(tariff, count, output), openedAt: Date.now() })
         settlement = 'unconfirmed'
         accounting = { clientRequestId: charge, onRequestId: (key) => {
-          if (!signal.aborted) this.#memory.billing.noteRequest(charge, key)
-        }, onUsage: (value) => { usage = value } }
+          if (!signal.aborted && isProviderRequestId(key)) {
+            diagnostics.requestId = key
+            this.#memory.billing.noteRequest(charge, key)
+          }
+        }, onUsage: (value) => { usage = value },
+        onCompletion: ({ state, reason }) => { diagnostics.completion = state; diagnostics.reason = reason } }
       }
       this.#check(job, role)
-      iterator = route.client.stream({ ...modelRequest, maxOutputTokens: quote?.output ?? outputTokens }, accounting)[Symbol.asyncIterator]()
+      if (diagnostics) diagnostics.completion = 'unknown'
+      iterator = route.client.stream({ ...modelRequest, maxOutputTokens: quote?.output ?? maxOutputTokens }, accounting)[Symbol.asyncIterator]()
       let text = ''
       for (;;) {
         const step = await abortable(() => iterator!.next(), signal)
@@ -249,25 +252,40 @@ export class MasterAgent {
         if (text.length > maxProviderText) throw new CoreError('response_limit')
       }
       this.#check(job, role)
-      const parsed = object(text)
+      if (diagnostics?.completion === 'unknown') diagnostics.completion = 'completed'
+      const parsed = readStage(phase, text)
       status = 'done'
       return parsed
     } catch (error) {
       if (settlement && error instanceof ProviderError && error.rejected) settlement = 'released'
       if (signal.aborted) status = 'cancelled'
-      else if (error instanceof CoreError && ['forbidden', 'budget_limit', 'cloud_consent', 'backup_finance', 'price_unknown'].includes(error.code)) status = 'blocked'
+      if (diagnostics) {
+        if (error instanceof ProviderError) diagnostics.requestId ??= error.requestId
+        diagnostics.error = job.deadline.aborted ? 'timeout' : job.controller.signal.aborted ? undefined : failure(error)
+        if (diagnostics.completion === 'unknown') {
+          if (job.controller.signal.aborted) diagnostics.completion = 'cancelled'
+          else if (error instanceof ProviderError && error.rejected) diagnostics.completion = 'failed'
+        }
+      }
+      if (!signal.aborted && error instanceof CoreError && ['forbidden', 'budget_limit', 'cloud_consent', 'backup_finance', 'price_unknown'].includes(error.code)) status = 'blocked'
       throw error
     } finally {
       if (status !== 'done' && iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       if (quote && usage) {
         const costNanos = usageCost(quote.tariff, usage, quote.count, quote.output)
         if (costNanos !== undefined) settlement = { costNanos, usage }
+        if (diagnostics) {
+          const safe = (value: number) => Number.isSafeInteger(value) && value >= 0 ? value : undefined
+          diagnostics.inputTokens = safe(usage.input)
+          diagnostics.outputTokens = safe(usage.output)
+          diagnostics.reasoningTokens = safe(usage.reasoning)
+        }
       }
-      store.operation(owner, request.id, id, role, operation, 'model', status, settlement)
+      store.operation(owner, request.id, id, role, operation, 'model', status, settlement, diagnostics)
     }
   }
 
-  async #assignment<T>(job: Job, role: AgentRole, phase: AgentPhase, work: (assignment: Assignment) => Promise<T>) {
+  async #assignment<P extends AgentPhase, T>(job: Job, role: AgentRole, phase: P, work: (assignment: Assignment<P>) => Promise<T>) {
     this.#check(job, role)
     const store = this.#memory.agents
     const { owner, request } = job
@@ -356,8 +374,7 @@ export class MasterAgent {
   async #review(job: Job, candidates: { accepted: AgentClaim[]; rejected: number }, evidence: AgentEvidence[], gaps: boolean) {
     return this.#assignment(job, 'reviewer', 'review', async (assignment): Promise<AgentReview> => {
       const answer = await this.#model(job, assignment, { goal: job.request.goal, evidence, claims: candidates.accepted, gaps })
-      if (!Array.isArray(answer.reject)) throw new CoreError('provider_incomplete')
-      const accepted = candidates.accepted.filter((_, index) => !(answer.reject as unknown[]).includes(index))
+      const accepted = candidates.accepted.filter((_, index) => !answer.reject.includes(index))
       return { accepted, rejected: candidates.rejected + candidates.accepted.length - accepted.length,
         concerns: usableText(answer.concerns, 600), disputed: answer.disputed === true,
         insufficient: gaps || !accepted.length || answer.insufficient === true }
@@ -374,7 +391,6 @@ export class MasterAgent {
       const plan = await this.#assignment(job, 'master', 'plan', async (assignment): Promise<AgentPlan> => {
         const web = Boolean(job.provider)
         const data = await this.#model(job, assignment, { goal: request.goal, web, memory: request.memory })
-        if (typeof data.web !== 'boolean' || typeof data.memory !== 'boolean') throw new CoreError('provider_incomplete')
         return { summary: usableText(data.summary, 500), web: web && data.web, memory: request.memory && data.memory,
           needsOwner: data.needsOwner === true, newRole: usableText(data.newRole, 300) || undefined }
       })
@@ -391,22 +407,23 @@ export class MasterAgent {
       const candidates = await this.#assignment(job, 'researcher', 'research', async (assignment) => {
         ({ evidence, gaps, hasMemory } = await this.#evidence(job, assignment, plan))
         const data = await this.#model(job, assignment, { goal: request.goal, evidence, gaps })
-        if (!Array.isArray(data.claims)) throw new CoreError('provider_incomplete')
         return verifiedClaims(data.claims, evidence)
       })
       let review = await this.#review(job, candidates, evidence, gaps)
       if ((review.rejected || review.disputed || review.insufficient) && evidence.some(({ source }) => source.read)) {
         const refined = await this.#assignment(job, 'researcher', 'refine', async (assignment) => {
           const data = await this.#model(job, assignment, { goal: request.goal, evidence, review, gaps })
-          if (!Array.isArray(data.claims)) throw new CoreError('provider_incomplete')
           return verifiedClaims(data.claims, evidence)
         })
         review = await this.#review(job, { ...refined, rejected: refined.rejected + review.rejected }, evidence, gaps)
       }
       await this.#assignment(job, 'master', 'report', async (assignment): Promise<AgentReport> => {
-        const model = await this.#model(job, assignment, { goal: request.goal, evidence, claims: review.accepted,
+        const model = await this.#model(job, assignment, { goal: request.goal,
+          claims: review.accepted.map(({ id, quote }, index) => ({ ref: index + 1, id, quote })),
+          sources: evidence.filter(({ id }) => review.accepted.some((claim) => claim.id === id))
+            .map(({ id, source: { title, official, publishedAt, retrievedAt } }) => ({ id, title, official, publishedAt, retrievedAt })),
           gaps: review.insufficient, disputed: review.disputed, review: review.concerns })
-        const order = Array.isArray(model.order) ? model.order : []
+        const { order } = model
         const rank = (claim: AgentClaim) => order.includes(claim.id) ? order.indexOf(claim.id) : order.length
         const claims = [...review.accepted].sort((a, b) => rank(a) - rank(b))
         const summary = claims.length
@@ -414,8 +431,19 @@ export class MasterAgent {
           : hasMemory
             ? kk ? 'Жергілікті жадтан ұқсас жазбалар табылды. Сыртқы деректер жеткіліксіз.' : 'Найдены связанные записи локальной памяти. Внешних свидетельств недостаточно.'
             : kk ? 'Қорытынды жасауға тексерілетін дерек жеткіліксіз.' : 'Проверяемых сведений для вывода недостаточно.'
-        return { summary, claims, insufficient: review.insufficient, needsOwner: model.needsOwner === true || review.disputed,
-          recommendation: usableText(model.recommendation, 600) || undefined, newRole: plan.newRole }
+        const findings = model.findings.flatMap(({ heading, detail, refs }) => {
+          if (!refs.length || refs.some((ref) => !review.accepted[ref - 1])) return []
+          const title = analysisText(heading, 100)
+          const reasoning = analysisText(detail, 320)
+          return title && reasoning ? [{ heading: title, detail: reasoning,
+            refs: [...new Set(refs.map((ref) => review.accepted[ref - 1].id))] }] : []
+        })
+        const risks = model.risks.map((risk) => analysisText(risk, 200)).filter(Boolean)
+        const steps = model.steps.map((step) => analysisText(step, 200)).filter(Boolean)
+        return { summary, claims, findings, risks, steps,
+          insufficient: review.insufficient || (request.models.master !== MOCK_MODEL && !findings.length),
+          needsOwner: model.needsOwner || review.disputed,
+          recommendation: analysisText(model.recommendation, 450) || undefined, newRole: plan.newRole }
       })
     } catch (problem) {
       state = job.controller.signal.aborted ? 'cancelled' : 'failed'

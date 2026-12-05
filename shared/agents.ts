@@ -12,11 +12,27 @@ export type AgentPlan = { summary: string; web: boolean; memory: boolean; needsO
 export type AgentEvidence = { id: number; source: ResearchSource; text: string }
 export type AgentClaim = { id: number; quote: string }
 export type AgentReview = { accepted: AgentClaim[]; rejected: number; concerns: string; disputed: boolean; insufficient: boolean }
-export type AgentReport = { summary: string; claims: AgentClaim[]; insufficient: boolean; needsOwner: boolean; recommendation?: string; newRole?: string }
+export type AgentFinding = { heading: string; detail: string; refs: number[] }
+export type AgentReport = { summary: string; claims: AgentClaim[]; insufficient: boolean; needsOwner: boolean; recommendation?: string; newRole?: string; findings?: AgentFinding[]; steps?: string[]; risks?: string[] }
 export type AgentCost = { spent: number; held: number }
 export type AgentAssignment = { id: string; role: AgentRole; phase: AgentPhase; version: string; model: string; state: TaskState;
   error?: ErrorCode; cost: AgentCost }
-export type AgentOperation = { id: string; assignment: string; kind: string; state: 'started' | 'done' | 'blocked' | 'failed' | 'cancelled' | 'interrupted'; cost: AgentCost }
+export type ProviderCompletion = {
+  state: 'completed' | 'incomplete' | 'failed' | 'refused' | 'cancelled'
+  reason?: 'max_output_tokens' | 'max_messages' | 'content_filter' | 'other'
+}
+export type AgentModelDiagnostics = {
+  completion: ProviderCompletion['state'] | 'not_dispatched' | 'unknown'
+  reason?: ProviderCompletion['reason']
+  error?: ErrorCode
+  requestId?: string
+  maxOutputTokens: number
+  countedInputTokens?: number
+  inputTokens?: number
+  outputTokens?: number
+  reasoningTokens?: number
+}
+export type AgentOperation = { id: string; assignment: string; kind: string; state: 'started' | 'done' | 'blocked' | 'failed' | 'cancelled' | 'interrupted'; cost: AgentCost; diagnostics?: AgentModelDiagnostics }
 export type AgentTask = { id: string; conversation: string; goal: string; state: TaskState; createdAt: number; error?: ErrorCode;
   budgetCents: number; plan?: AgentPlan; review?: AgentReview; report?: AgentReport; cost: AgentCost;
   assignments: AgentAssignment[]; operations: AgentOperation[]; evidence: AgentEvidence[];

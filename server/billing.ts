@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isProviderRequestId } from './providers/model.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { MAX_BUDGET_CENTS, type BudgetLimit, type Limits, type PendingCharge, type Spending, type Usage, type UsageReport } from '../shared/protocol.ts'
 import type { ChargeStage, VoiceReport } from '../shared/voice.ts'
@@ -160,7 +161,7 @@ export class Billing {
   }
 
   noteRequest(id: string, providerRequestId: string) {
-    if (!/^req_[a-zA-Z0-9_-]{1,120}$/.test(providerRequestId)) return
+    if (!isProviderRequestId(providerRequestId)) return
     this.#db.prepare("UPDATE model_charges SET provider_request_id = ? WHERE id = ? AND state = 'reserved'")
       .run(providerRequestId, id)
   }
