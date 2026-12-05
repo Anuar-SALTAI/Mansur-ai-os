@@ -13,6 +13,7 @@ import { publicResearchPlan } from '../../shared/research-plan.ts'
 import { privateTelegram, type ChannelAdapter, type RemoteGateway } from './gateway.ts'
 import { telegramVoiceLimit, telegramWav } from './telegram-audio.ts'
 import type { TelegramTransport, TelegramUpdate, TelegramVoice } from './telegram-api.ts'
+import { TelegramVoiceFailure, telegramVoiceMessage, voiceStage, type TelegramVoiceAudit } from './telegram-voice-diagnostics.ts'
 
 const notices: Record<string, string> = {
   report: 'Отчёт готов / Есеп дайын', change: 'Источник изменился / Дереккөз өзгерді',
@@ -36,7 +37,7 @@ const labels = {
 
 type Bound = NonNullable<ReturnType<RemoteGateway['telegramPrincipal']>>
 const language = (text: string, fallback?: string): Locale =>
-  /[ӘәҒғҚқҢңӨөҰұҮүҺһІі]/u.test(text) || fallback?.toLowerCase() === 'kk' ? 'kk' : 'ru'
+  /[ӘәҒғҚқҢңӨөҰұҮүҺһІі]/u.test(text) || /^kk(?:[-_]|$)/iu.test(fallback ?? '') ? 'kk' : 'ru'
 const group = (signal: AbortSignal, other?: AbortSignal) => other ? AbortSignal.any([signal, other]) : signal
 const errorCode = (error: unknown): ErrorCode => error instanceof CoreError ? error.code : 'server_error'
 function safeOutput(text: string) {
@@ -51,12 +52,13 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
   readonly #wire: TelegramTransport
   readonly #now: () => number
   readonly #decode: typeof telegramWav
+  readonly #auditVoice?: TelegramVoiceAudit
   #startedAt: number
   #runner?: { abort: AbortController; finished: Promise<void> }
   #active?: { abort: AbortController; finished: Promise<void> }
 
   constructor(options: { gateway: RemoteGateway; memory: Memory; core: MansurCore; voice: VoiceSessionManager; wire: TelegramTransport;
-    now?: () => number; decode?: typeof telegramWav }) {
+    now?: () => number; decode?: typeof telegramWav; auditVoice?: TelegramVoiceAudit }) {
     this.#gateway = options.gateway
     this.#memory = options.memory
     this.#core = options.core
@@ -65,6 +67,7 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
     this.#now = options.now ?? Date.now
     this.#startedAt = this.#now()
     this.#decode = options.decode ?? telegramWav
+    this.#auditVoice = options.auditVoice
   }
 
   start() {
@@ -173,8 +176,14 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
     if (this.#active) { await this.#send(bound, t.busy, signal); return }
     const abort = new AbortController()
     const linked = AbortSignal.any([signal, abort.signal, bound.principal.signal])
-    const finished = this.#answer(bound, text, msg.voice, locale, linked).catch(async (error) => {
+    const configuredLanguage = msg.voice ? this.#memory.voiceSettings(bound.principal.userId).language : 'auto'
+    let replyLocale = configuredLanguage === 'auto' ? locale : configuredLanguage
+    const finished = this.#answer(bound, text, msg.voice, replyLocale, linked, (changed) => { replyLocale = changed }).catch(async (error) => {
       if (linked.aborted) return
+      if (error instanceof TelegramVoiceFailure) {
+        await this.#send(bound, telegramVoiceMessage(error, replyLocale), linked).catch(() => {})
+        return
+      }
       const code = errorCode(error)
       const response = code === 'budget_limit' || code === 'backup_finance' ? t.budget :
         code === 'cloud_consent' || code === 'voice_consent' || code === 'internet_consent' || code === 'forbidden' ? t.consent : t.fail
@@ -183,29 +192,38 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
     this.#active = { abort, finished }
   }
 
-  async #answer(bound: Bound, text: string, voice: TelegramVoice | undefined, locale: Locale, signal: AbortSignal) {
+  async #answer(bound: Bound, text: string, voice: TelegramVoice | undefined, locale: Locale, signal: AbortSignal, onLanguage: (value: Locale) => void) {
     const { principal, conversation, device } = bound
     const { userId } = principal
     if (!this.#memory.find(userId, conversation)) throw new CoreError('not_found')
     let voiceSession: string | undefined
     if (voice) {
-      if (!channelAllows(principal, 'voice') || !Number.isSafeInteger(voice.duration) || voice.duration < 1 ||
-        voice.duration > MAX_RECORD_SECONDS || (voice.file_size !== undefined &&
-          (!Number.isSafeInteger(voice.file_size) || voice.file_size <= 0 || voice.file_size > telegramVoiceLimit))) throw new CoreError('voice_consent')
-      if (!this.#voice.report(principal).settings.enabled) throw new CoreError('voice_disabled')
-      if (typeof voice.file_id !== 'string') throw new CoreError('voice_audio')
-      const bytes = await this.#wire.download(voice.file_id, signal)
+      await voiceStage('metadata', signal, this.#auditVoice, () => {
+        if (!channelAllows(principal, 'voice')) throw new CoreError('voice_consent')
+        if (!this.#voice.report(principal).settings.enabled) throw new CoreError('voice_disabled')
+        if (!Number.isSafeInteger(voice.duration) || voice.duration < 1 || voice.duration > MAX_RECORD_SECONDS ||
+          (voice.file_size !== undefined && (!Number.isSafeInteger(voice.file_size) || voice.file_size <= 0 ||
+            voice.file_size > telegramVoiceLimit))) throw new CoreError('voice_length')
+      })
+      const bytes = await this.#wire.download(voice.file_id, signal, this.#auditVoice)
       try {
-        const wav = await this.#decode(bytes, signal)
-        const spoken = await this.#voice.transcribe(principal, conversation, randomUUID(), wav, signal)
-        voiceSession = spoken.session
-        text = spoken.text
-        locale = spoken.languages.length === 1 ? spoken.languages[0] : language(text, locale)
+        const wav = await this.#decode(bytes, signal, this.#auditVoice)
+        try {
+          const spoken = await voiceStage('stt', signal, this.#auditVoice, () =>
+            this.#voice.transcribe(principal, conversation, randomUUID(), wav, signal))
+          voiceSession = spoken.session
+          text = spoken.text
+          locale = spoken.languages.length === 1 ? spoken.languages[0] : language(text, locale)
+          onLanguage(locale)
+        } finally { wav.fill(0) }
       } finally { bytes.fill(0) }
     }
-    if (!text || text.includes('\0')) throw new CoreError('invalid_request')
-    assertNoMemorySecrets(text)
+    const validateText = () => {
+      if (!text || text.includes('\0')) throw new CoreError('invalid_request')
+      assertNoMemorySecrets(text)
+    }
     if (!voiceSession && text.startsWith('/agent ')) {
+      validateText()
       const goal = text.slice(7).trim()
       const prefs = this.#core.agents.preferences(principal)
       const wantsCloud = Object.values(prefs.models).some((id) => id !== MOCK_MODEL)
@@ -218,22 +236,33 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
       return this.#completedTask(bound, id, locale, signal)
     }
     const turnId = randomUUID()
-    let issue: ErrorCode | undefined
-    await this.#core.run(principal, { conversationId: conversation, turnId, text, locale, voiceSession, cloudConsent: false }, signal, (event) => {
-      if (event.type === 'finished' && event.error) issue = event.error
-    })
-    signal.throwIfAborted()
-    if (issue) throw new CoreError(issue)
-    const turn = this.#memory.getTurn(conversation, turnId)
+    const reply = async () => {
+      validateText()
+      let issue: ErrorCode | undefined
+      await this.#core.run(principal, { conversationId: conversation, turnId, text, locale, voiceSession, cloudConsent: false }, signal, (event) => {
+        if (event.type === 'finished' && event.error) issue = event.error
+      })
+      signal.throwIfAborted()
+      if (issue) throw new CoreError(issue)
+      const turn = this.#memory.getTurn(conversation, turnId)
+      if (!turn || turn.status !== 'completed' && !turn.agentTaskId) throw new CoreError('provider_incomplete')
+      return turn
+    }
+    const turn = voice ? await voiceStage('dialogue', signal, this.#auditVoice, reply) : await reply()
     const t = labels[locale]
-    if (turn?.scheduleDraft) { await this.#send(bound, t.draft, signal); return }
-    if (turn?.agentTaskId) return this.#completedTask(bound, turn.agentTaskId, locale, signal)
-    if (turn?.agentProposal) { await this.#send(bound, t.propose, signal); return }
-    const result = turn?.status === 'completed' && channelAllows(principal, 'shareResults') ? safeOutput(turn.output) : ''
-    await this.#send(bound, result || t.saved, signal)
+    if (turn.agentTaskId) return this.#completedTask(bound, turn.agentTaskId, locale, signal)
+    const result = turn.status === 'completed' && channelAllows(principal, 'shareResults') ? safeOutput(turn.output) : ''
+    const message = turn.scheduleDraft ? t.draft : turn.agentProposal ? t.propose : result || t.saved
+    if (voice) await voiceStage('text_delivery', signal, this.#auditVoice, () => this.#send(bound, message, signal))
+    else await this.#send(bound, message, signal)
+    if (turn.scheduleDraft || turn.agentProposal) return
     if (result && voiceSession && channelAllows(principal, 'voice') && device.chat && this.#voice.report(principal).settings.autoplay) {
-      const audio = await this.#voice.speak(principal, randomUUID(), { conversation, turn: turnId, automatic: true }, locale, signal)
-      try { await this.#wire.speak(device.chat, audio, signal) } finally { audio.audio.fill(0) }
+      const chat = device.chat
+      const audio = await voiceStage('tts', signal, this.#auditVoice, () =>
+        this.#voice.speak(principal, randomUUID(), { conversation, turn: turnId, automatic: true }, locale, signal))
+      try {
+        await voiceStage('audio_delivery', signal, this.#auditVoice, () => this.#wire.speak(chat, audio, signal))
+      } finally { audio.audio.fill(0) }
     }
   }
 

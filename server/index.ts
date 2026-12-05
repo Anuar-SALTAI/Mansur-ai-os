@@ -4,7 +4,7 @@ import { MansurCore } from './core.ts'
 import { HOST, integrationApi, staticFiles } from './http.ts'
 import { Memory } from './memory.ts'
 import { MockProvider } from './providers/mock.ts'
-import { readServiceKeys } from './credentials.ts'
+import { readLaunchCredentials, readServiceKeys, validLocalPassword } from './credentials.ts'
 import { ModelRouter } from './providers/router.ts'
 import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
@@ -20,7 +20,7 @@ import { azureRate, hourlyRate, elevenCharacterRate } from './voice/tariffs.ts'
 import { AzureTranscription } from './voice/azure-stt.ts'
 import { ElevenLabsVoice } from './voice/elevenlabs.ts'
 
-const password = process.env.MANSUR_LOCAL_PASSWORD
+const passwordFromStdin = process.env.MANSUR_PASSWORD_FROM_STDIN ?? '0'
 const enableCloud = process.env.MANSUR_ENABLE_OPENAI ?? '0'
 const enableTranscription = process.env.MANSUR_ENABLE_OPENAI_STT ?? '0'
 const enableSynthesis = process.env.MANSUR_ENABLE_AZURE_TTS ?? '0'
@@ -39,12 +39,7 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if (!password || password.trim().length < 16 || password.length > 256) {
-    console.error('MANSUR_LOCAL_PASSWORD: use a passphrase of 16–256 characters.')
-    process.exitCode = 1
-    return
-  }
-  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts, enableBrave, enableTelegram].some((setting) => setting !== '0' && setting !== '1')) {
+  if ([passwordFromStdin, enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts, enableBrave, enableTelegram].some((setting) => setting !== '0' && setting !== '1')) {
     console.error('Provider switches accept only 0 or 1.')
     process.exitCode = 1
     return
@@ -70,25 +65,35 @@ async function main() {
     process.exitCode = 1
     return
   }
+  let password = passwordFromStdin === '1' ? undefined : process.env.MANSUR_LOCAL_PASSWORD
+  if (passwordFromStdin !== '1' && !validLocalPassword(password)) {
+    console.error('MANSUR_LOCAL_PASSWORD: use a passphrase of 16–256 characters.')
+    process.exitCode = 1
+    return
+  }
   let openAIKey: string | undefined
   let azureKey: string | undefined
   let elevenKey: string | undefined
   let braveKey: string | undefined
   let telegramKey: string | undefined
-  if (useOpenAI || useAzure || useEleven || useBrave || useTelegram) {
+  const count = Number(useOpenAI) + Number(useAzure) + Number(useEleven) + Number(useBrave) + Number(useTelegram)
+  if (count || passwordFromStdin === '1') {
     try {
-      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven) + Number(useBrave) + Number(useTelegram), useTelegram)
+      const credentials = passwordFromStdin === '1' ? await readLaunchCredentials(process.stdin, count, useTelegram) : undefined
+      if (credentials) password = credentials.password
+      const keys = credentials?.keys ?? await readServiceKeys(process.stdin, count, useTelegram)
       openAIKey = useOpenAI ? keys.shift() : undefined
       azureKey = useAzure ? keys.shift() : undefined
       elevenKey = useEleven ? keys.shift() : undefined
       braveKey = useBrave ? keys.shift() : undefined
       telegramKey = useTelegram ? keys.shift() : undefined
     } catch {
-      console.error('Supply enabled provider credentials on stdin from the trusted host secret store.')
+      console.error('The credential input was missing or invalid. Check the enabled providers and the launcher.')
       process.exitCode = 1
       return
     }
   }
+  if (!validLocalPassword(password)) return
   const router = new ModelRouter(new MockProvider(), Object.keys(tariffs).map((id) => ({
     id, provider: 'openai', client: openAIKey && enableCloud === '1' ? new OpenAIProvider(openAIKey, id) : null,
   })))
@@ -145,7 +150,9 @@ async function main() {
       })
     }
     if (telegramKey) {
-      telegram = new TelegramChannel({ gateway, memory, core, voice, wire: new TelegramBotApi(telegramKey) })
+      telegram = new TelegramChannel({ gateway, memory, core, voice, wire: new TelegramBotApi(telegramKey),
+        auditVoice: (stage, code) => console.info('[mansur] telegram_voice', stage, code),
+      })
       telegram.start()
     }
     core.autonomy.start()

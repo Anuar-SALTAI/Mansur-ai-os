@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { request as httpRequest } from 'node:http'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -289,10 +290,48 @@ test('official Telegram transport pins origin, rejects redirect or foreign file 
   assert.deepEqual(await wire.poll(500, signal(1000)), [])
   await assert.rejects(wire.download('test-id', signal(1000)), { code: 'voice_audio' })
   const failing = new TelegramBotApi(credential, async () => { throw new Error(credential) })
-  await assert.rejects(failing.poll(undefined, signal(1000)), { message: 'provider_unavailable' })
+  await assert.rejects(failing.poll(undefined, signal(1000)), { message: 'provider_connection' })
   whatsappAdapter.start()
   await assert.rejects(whatsappAdapter.accept({ synthetic: true }, signal(1000)), { code: 'forbidden' })
   await whatsappAdapter.stop()
+})
+
+test('ordinary update reopens existing schema 15 with Telegram linkage, permissions, history and polling offset intact', async () => {
+  using temp = tempDirectory('mansur-telegram-update-')
+  const database = join(temp.path, 'mansur.sqlite')
+  { using sqlite = new DatabaseSync(database); initializeSchema(sqlite, 0, 15) }
+  const flags = { ...remoteDefaults, voice: true, shareResults: true, notify: true }
+  let conversation: string
+  let user: number
+  let device: string | undefined
+  {
+    using old = new TestMemory(database)
+    const f = telegramFixture(old, createCore(old), flags)
+    await f.bind()
+    await f.send(2, 'Сохранённый диалог')
+    await f.channel.idle()
+    conversation = f.conversation
+    user = f.user
+    device = f.gateway.telegramPrincipal(user, user)?.device.id
+    assert.ok(device)
+  }
+  using reopened = new TestMemory(database)
+  const gateway = new RemoteGateway(reopened, localPassphrase, site, true, () => now)
+  const bound = gateway.telegramPrincipal(user, user)
+  assert.equal(bound?.device.id, device)
+  assert.deepEqual(bound?.device.flags, flags)
+  assert.equal(bound?.conversation, conversation)
+  assert.equal(gateway.view().candidate, undefined)
+  assert.equal(reopened.remote.offset(now), 3)
+  assert.equal(reopened.detail(uid, conversation)?.turns[0].input, 'Сохранённый диалог')
+  const sent: string[] = []
+  const wire: TelegramTransport = {
+    async poll() { return [] }, async send(chat, message) { assert.equal(chat, user); sent.push(message) },
+    async download() { assert.fail('Unexpected download') }, async speak() { assert.fail('Unexpected audio') },
+  }
+  const channel = new TelegramChannel({ gateway, memory: reopened, core: createCore(reopened), voice: new VoiceSessionManager(reopened), wire, now: () => now })
+  await channel.accept({ update_id: 3, message: { date: now / 1000, from: { id: user }, chat: { id: user, type: 'private' }, text: '/status' } }, signal(1000))
+  assert.match(sent[0], /Агенты · доступны/u)
 })
 
 test('schema 14 upgrades and encrypted archives omit trust, sessions, bindings and delivery offsets', async () => {
