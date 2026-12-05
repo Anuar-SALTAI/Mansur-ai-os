@@ -1,5 +1,6 @@
 import type { AgentPreferences, AgentTurnProgress } from './agents.ts'
 import type { ScheduleDraft } from './autonomy.ts'
+import type { RemoteFlags } from './remote.ts'
 import type { MemoryActivity } from './persistent-memory.ts'
 import type { InternetSettings, ResearchProgress, ResearchSource } from './internet.ts'
 export const API = '/api/v1'
@@ -141,6 +142,7 @@ export type Settings = {
   models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; replyProfile: ReplyProfile; billing: UsageReport
   internet?: InternetSettings
   agentPreferences?: AgentPreferences
+  remoteFlags?: RemoteFlags
 }
 
 export type TurnEvent = (

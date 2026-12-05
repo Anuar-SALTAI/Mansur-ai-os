@@ -97,6 +97,7 @@ export class Autonomy {
     if (request.budgetCents > totalCents || request.budgetCents > this.#memory.billing.report(owner).limits.requestCents) throw new CoreError('budget_limit')
     const policy = this.#memory.internetPolicy(owner)
     const paid = cloud || !!request.publicQuery && policy.provider === 'brave'
+    if (user.channel !== 'local-web' && (network || paid || request.budgetCents || totalCents)) throw new CoreError('forbidden')
     if (paid && (confirmPaid !== true || !request.budgetCents || !totalCents)) throw new CoreError('budget_limit')
     const models = this.#agents.view(user).models
     if (Object.values(request.models).some((model) => !models.some((entry) => entry.id === model && entry.available))) throw new CoreError('model_not_allowed')
@@ -221,6 +222,7 @@ export class Autonomy {
     if (input.confirmed !== true || input.revision !== schedule.revision) throw new CoreError('conflict')
     const { id, revision, state: _state, nextAt: _nextAt, grant: _grant, zone, problem: _problem, expiresAt, ...config } = schedule
     const grant = this.#grant(owner, config)
+    if (user.channel !== 'local-web' && (config.cloud || grant.internet || config.budgetCents || config.totalCents)) throw new CoreError('forbidden')
     if ((config.cloud && input.confirmCloud !== true) || (grant.internet && input.confirmInternet !== true) ||
       ((config.cloud || (config.publicQuery && grant.internet?.provider === 'brave')) && input.confirmPaid !== true)) throw new CoreError('forbidden')
     this.#store.save(owner, id, config, grant, next, expiresAt, zone, now, revision)

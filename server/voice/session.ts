@@ -147,6 +147,7 @@ export class VoiceSessionManager {
 
   async transcribe(principal: Principal, conversation: string, id: string, audio: Buffer, disconnect: AbortSignal) {
     const owner = this.#owner(principal)
+    if (principal.channel !== 'local-web') disconnect = AbortSignal.any([disconnect, principal.signal])
     try {
       const settings = this.#enabled(owner)
       const seconds = duration(audio)
@@ -175,6 +176,7 @@ export class VoiceSessionManager {
   speak(principal: Principal, id: string, target: { conversation: string; turn: string; automatic: boolean } | undefined,
     locale: Locale, disconnect: AbortSignal) {
     const owner = this.#owner(principal)
+    if (principal.channel !== 'local-web') disconnect = AbortSignal.any([disconnect, principal.signal])
     const settings = this.#enabled(owner)
     const reply = target ? this.#store.voiceReply(owner, target.conversation, target.turn) : undefined
     const inferred = reply && /[ӘәҒғҚқҢңӨөҰұҮүҺһІі]/u.test(reply.output) ? 'kk' : reply?.locale ?? locale

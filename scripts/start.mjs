@@ -39,7 +39,7 @@ async function start() {
       'MANSUR_ENABLE_OPENAI_STT', 'MANSUR_ENABLE_AZURE_TTS', 'MANSUR_AZURE_MAX_USD_PER_MILLION',
       'MANSUR_ENABLE_AZURE_STT', 'MANSUR_ENABLE_ELEVEN_STT', 'MANSUR_ENABLE_ELEVEN_TTS',
       'MANSUR_AZURE_STT_MAX_USD_PER_HOUR', 'MANSUR_ELEVEN_STT_MAX_USD_PER_HOUR', 'MANSUR_ELEVEN_TTS_MAX_USD_PER_MILLION',
-      'MANSUR_ENABLE_BRAVE_SEARCH', 'MANSUR_BRAVE_MAX_USD_PER_1000'].includes(key.toUpperCase())) env[key] = value
+      'MANSUR_ENABLE_BRAVE_SEARCH', 'MANSUR_BRAVE_MAX_USD_PER_1000', 'MANSUR_REMOTE_ORIGIN', 'MANSUR_ENABLE_TELEGRAM'].includes(key.toUpperCase())) env[key] = value
   }
   const child = spawn(process.execPath, ['--permission', ...read, ...allowed, join(root, 'server', 'index.ts')], {
     cwd: root, env, stdio: ['inherit', 'inherit', 'inherit', 'ipc'],

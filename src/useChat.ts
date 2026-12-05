@@ -24,6 +24,7 @@ export function useChat(locale: Locale) {
   const [agents, setAgents] = useState<Client['agents']>()
   const [autonomy, setAutonomy] = useState<Client['autonomy']>()
   const [backup, setBackup] = useState<Client['backup']>()
+  const [remote, setRemote] = useState<Client['remote']>()
   const [settings, setSettings] = useState<Settings | null>(null)
   const [history, setHistory] = useState(emptyHistory)
   const [detail, setDetail] = useState<ConversationDetail | null>(null)
@@ -55,6 +56,7 @@ export function useChat(locale: Locale) {
         setVoice(undefined)
         setMemory(undefined)
         setBackup(undefined)
+        setRemote(undefined)
         setAgents(undefined)
         setAutonomy(undefined)
         setSettings(null)
@@ -90,9 +92,10 @@ export function useChat(locale: Locale) {
     const selected = page.conversations.at(0)
     const thread = selected ? await api.detail(selected.id) : null
     client.current = api
-    setVoice(api.voice)
-    setMemory(api.memory)
-    setBackup(api.backup)
+    setVoice(!configuration.remoteFlags || configuration.remoteFlags.voice ? api.voice : undefined)
+    setMemory(configuration.remoteFlags ? undefined : api.memory)
+    setBackup(configuration.remoteFlags ? undefined : api.backup)
+    setRemote(api.remote)
     setAgents(api.agents)
     setAutonomy(api.autonomy)
     setPhase('boot')
@@ -291,6 +294,8 @@ export function useChat(locale: Locale) {
     if (client.current) setSettings(await client.current.reconcile(id, costNanos))
   })
 
-  return { settings, voice, memory, backup, agents, autonomy, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  const disconnect = () => run(async () => { if (client.current) { await client.current.remote.disconnect(); window.location.reload() } })
+
+  return { settings, voice, memory, backup, remote, disconnect, agents, autonomy, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, refreshAgentTurns, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

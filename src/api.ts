@@ -1,5 +1,6 @@
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
 import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
+import type { RemoteCommand, RemoteView } from '../shared/remote'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
@@ -23,7 +24,7 @@ async function request(path: string, token?: string, init?: RequestInit) {
   let response: Response
   try {
     response = await fetch(API + path, {
-      ...init, credentials: 'omit', redirect: 'error', cache: 'no-store',
+      ...init, credentials: init?.credentials ?? 'omit', redirect: 'error', cache: 'no-store',
       headers: {
         ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
         ...init?.headers,
@@ -43,12 +44,20 @@ async function request(path: string, token?: string, init?: RequestInit) {
 const beforeQuery = (before?: string) => before ? `?before=${encodeURIComponent(before)}` : ''
 
 export async function login(password: string) {
-  const response = await request('/session', undefined, { method: 'POST', body: JSON.stringify({ password }) })
+  const response = await request('/session', undefined, { method: 'POST', body: JSON.stringify({ password }),
+    ...(window.location.protocol === 'https:' && { credentials: 'same-origin' }) })
   return (await response.json() as { token: string }).token
 }
 
 export function conversationApi(token: string) {
   return {
+    remote: {
+      view: async () => (await request('/remote', token)).json() as Promise<RemoteView>,
+      manage: async (command: RemoteCommand) => (await request('/remote', token, {
+        method: 'POST', body: JSON.stringify(command),
+      })).json() as Promise<{ view: RemoteView; code?: string; expires?: number }>,
+      disconnect: async () => { await request('/remote/logout', token, { method: 'POST', credentials: 'same-origin' }) },
+    },
     autonomy: {
       view: async () => (await request('/autonomy', token)).json() as Promise<AutonomyView>,
       details: async (id: string) => (await request('/autonomy/runs/' + encodeURIComponent(id), token)).json() as Promise<ScheduleDetails>,

@@ -1,5 +1,7 @@
 import { AgentTurn } from './ui/AgentTurn'
 import { AutonomyPanel } from './ui/AutonomyPanel'
+import { RemotePanel } from './ui/RemotePanel'
+import { remoteCopy } from './remote-copy'
 import { autonomyCopy } from './autonomy-copy'
 import type { ScheduleDraft } from '../shared/autonomy'
 import { agentCopy } from './agent-copy'
@@ -71,6 +73,8 @@ export default function App() {
   const [selectedAgent, setSelectedAgent] = useState<string>()
   const [directGoal, setDirectGoal] = useState<string>()
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [remoteOpen, setRemoteOpen] = useState(false)
+  const [mobileHistory, setMobileHistory] = useState(false)
   const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview; batchId?: string } | null>(null)
   const [memoryError, setMemoryError] = useState<ErrorCode>()
   const [memoryPending, setMemoryPending] = useState(false)
@@ -89,6 +93,8 @@ export default function App() {
   const phase = useStore((s) => s.phase)
   const chat = useChat(locale)
   const t = copy[locale]
+  const r = remoteCopy[locale]
+  const remote = window.location.protocol === 'https:'
   const id = chat.detail?.conversation.id
   const hasActiveAgent = chat.detail?.turns.some((turn) => turn.agentTaskId && turn.status === 'running')
   const refreshAgentTurns = chat.refreshAgentTurns
@@ -279,7 +285,7 @@ export default function App() {
 
   function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!password) return
+    if (!remote && !password) return
     clearVoiceDraft()
     voice.reset()
     void chat.authenticate(password)
@@ -358,7 +364,7 @@ export default function App() {
     <>
       <Scene />
       <Hud locale={locale} onLocale={(next) => { stopHandsFree(); setLocale(next) }} provider={provider}
-        onVoiceSettings={voice.report && phase !== 'boot' ? () => { if (!session.current) voice.reset(); setVoiceOpen(true) } : undefined}
+        onVoiceSettings={!remote && voice.report && phase !== 'boot' ? () => { if (!session.current) voice.reset(); setVoiceOpen(true) } : undefined}
         onSettings={chat.settings && phase !== 'boot' ? () => {
           stopHandsFree()
           if (chat.researchStage) { setSettingsOpen(true); return }
@@ -368,20 +374,20 @@ export default function App() {
           <form className="bl bl-front mansur-login" onSubmit={signIn}>
             <header className="bl-head"><h2 className="bl-title">{t.loginTitle}</h2></header>
             <div className="mansur-login-body">
-              <p>{t.loginHint}</p>
-              <label htmlFor="local-password">{t.password}</label>
+              <p>{remote ? r.remoteLogin : t.loginHint}</p>
+              <label htmlFor="local-password">{remote ? r.ticket : t.password}</label>
               <input id="local-password" type="password" autoComplete="off" autoFocus value={password}
-                maxLength={256} required disabled={chat.busy} onChange={(event) => setPassword(event.target.value)} />
+                maxLength={256} required={!remote} disabled={chat.busy} onChange={(event) => setPassword(event.target.value)} />
               {memoryError && <p className="mansur-error" role="alert">{errors[locale][memoryError]}</p>}
               {chat.error && <p className="mansur-error" role="alert">{chat.error === 'budget_limit' ? budgetMessage(locale, chat.budget) : errors[locale][chat.error] ?? errors[locale].server_error}</p>}
-              <button className="mansur-primary" disabled={chat.busy || !password} type="submit">
+              <button className="mansur-primary" disabled={chat.busy || !remote && !password} type="submit">
                 {chat.busy ? t.authenticating : t.login}
               </button>
             </div>
           </form>
         )}
         {chat.settings && phase !== 'boot' && phase !== 'offline' && (
-          <main className="mansur-workspace">
+          <main className={`mansur-workspace${mobileHistory ? ' mansur-show-history' : ''}`}>
             <Blade area="history" title={t.history} actions={
               <button className="bl-btn" disabled={chat.busy || handsFree} onClick={createDialogue}>{t.newChat}</button>
             }>
@@ -390,6 +396,7 @@ export default function App() {
                 {chat.history.conversations.map((entry) => (
                   <button className="mansur-thread" type="button" key={entry.id} disabled={chat.busy || handsFree}
                     aria-current={entry.id === id ? 'true' : undefined} onClick={() => {
+                      setMobileHistory(false)
                       setDeleting(false)
                       setCloudConsent(false)
                       if (entry.id === id) return
@@ -411,9 +418,11 @@ export default function App() {
               </nav>
             </Blade>
             <Blade area="chat" title={t.dialog} actions={<>
+              <button type="button" className="bl-btn mansur-mobile-history" aria-expanded={mobileHistory}
+                onClick={() => setMobileHistory((shown) => !shown)}>{t.history}</button>
               {chat.autonomy && <button type="button" className="bl-btn" onClick={() => { stopHandsFree(); setTasksOpen({}) }}>{autonomyCopy[locale].title}</button>}
               {chat.agents && <button className="bl-btn" onClick={() => { stopHandsFree(); setSelectedAgent(undefined); setAgentOpen(true) }}>{agentCopy[locale].title}</button>}
-              {id && <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>}
+              {id && !remote && <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>}
             </>}>
               {deleting && id && (
                 <div className="mansur-delete" role="alertdialog" aria-label={t.deletePrompt}>
@@ -518,6 +527,7 @@ export default function App() {
         )}
       </Hud>
       {phase === 'boot' && <Boot locale={locale} />}
+      {remoteOpen && chat.remote && !remote && <RemotePanel client={chat.remote} locale={locale} conversation={id} onClose={() => setRemoteOpen(false)} />}
       {voiceOpen && voice.report && <VoicePanel locale={locale} voice={voice} micLocked={micLocked} handsFree={handsFree} paused={paused}
         onToggleMic={() => lockMic(!micLocked)} onTogglePause={togglePause} onBeforeSave={() => stopHandsFree()}
         close={() => setVoiceOpen(false)} />}
@@ -538,15 +548,18 @@ export default function App() {
           void chat.open(target)
         }} />}
       {tasksOpen && chat.autonomy && chat.settings && <AutonomyPanel locale={locale} client={chat.autonomy} conversation={id}
-        draft={tasksOpen.draft} limit={chat.settings.billing.limits.requestCents} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
+        draft={tasksOpen.draft} limit={remote ? 0 : chat.settings.billing.limits.requestCents} remote={remote} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
+        remote={chat.settings.remoteFlags}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
-        canUseMemory={chat.detail?.conversation.memoryEnabled === true} limitCents={chat.settings.billing.limits.requestCents}
+        canUseMemory={chat.detail?.conversation.memoryEnabled === true && (!chat.settings.remoteFlags || chat.settings.remoteFlags.memory)} limitCents={chat.settings.billing.limits.requestCents}
         preferences={chat.settings.agentPreferences} initialTask={selectedAgent}
         onStarted={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setAgentOpen(false); if (id) void refreshAgentTurns(id); void chat.refreshSettings() }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
+        onRemote={chat.remote && !remote ? () => { setSettingsOpen(false); setRemoteOpen(true) } : undefined}
+        onDisconnect={remote ? () => { stopHandsFree(); void chat.disconnect() } : undefined}
         backup={chat.backup} onBackupChange={() => { void chat.refreshSettings() }}
         onInternet={chat.saveInternet}
         busy={chat.busy} error={chat.error} onClose={() => setSettingsOpen(false)}

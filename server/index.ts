@@ -10,6 +10,9 @@ import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
 import { InternetTools } from './internet/tools.ts'
 import { connectedBackup } from './backup/ipc.ts'
+import { RemoteGateway, remoteOrigin } from './remote/gateway.ts'
+import { TelegramBotApi } from './remote/telegram-api.ts'
+import { TelegramChannel } from './remote/telegram.ts'
 
 import { AzureSpeech, OpenAITranscription } from './voice/providers.ts'
 import { VoiceSessionManager } from './voice/session.ts'
@@ -25,6 +28,7 @@ const enableAzureStt = process.env.MANSUR_ENABLE_AZURE_STT ?? '0'
 const enableElevenStt = process.env.MANSUR_ENABLE_ELEVEN_STT ?? '0'
 const enableElevenTts = process.env.MANSUR_ENABLE_ELEVEN_TTS ?? '0'
 const enableBrave = process.env.MANSUR_ENABLE_BRAVE_SEARCH ?? '0'
+const enableTelegram = process.env.MANSUR_ENABLE_TELEGRAM ?? '0'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const port = 8787
 
@@ -40,7 +44,7 @@ async function main() {
     process.exitCode = 1
     return
   }
-  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts, enableBrave].some((setting) => setting !== '0' && setting !== '1')) {
+  if ([enableCloud, enableTranscription, enableSynthesis, enableAzureStt, enableElevenStt, enableElevenTts, enableBrave, enableTelegram].some((setting) => setting !== '0' && setting !== '1')) {
     console.error('Provider switches accept only 0 or 1.')
     process.exitCode = 1
     return
@@ -49,6 +53,7 @@ async function main() {
   const useAzure = enableSynthesis === '1' || enableAzureStt === '1'
   const useEleven = enableElevenStt === '1' || enableElevenTts === '1'
   const useBrave = enableBrave === '1'
+  const useTelegram = enableTelegram === '1'
   const braveCeiling = process.env.MANSUR_BRAVE_MAX_USD_PER_1000 ?? ''
   const braveRate = /^\d{1,4}(?:\.\d{1,3})?$/u.test(braveCeiling) ? Math.round(Number(braveCeiling) * 1_000_000) : 0
   const rate = enableSynthesis === '1' ? azureRate(process.env.MANSUR_AZURE_MAX_USD_PER_MILLION) : undefined
@@ -69,13 +74,15 @@ async function main() {
   let azureKey: string | undefined
   let elevenKey: string | undefined
   let braveKey: string | undefined
-  if (useOpenAI || useAzure || useEleven || useBrave) {
+  let telegramKey: string | undefined
+  if (useOpenAI || useAzure || useEleven || useBrave || useTelegram) {
     try {
-      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven) + Number(useBrave))
+      const keys = await readServiceKeys(process.stdin, Number(useOpenAI) + Number(useAzure) + Number(useEleven) + Number(useBrave) + Number(useTelegram), useTelegram)
       openAIKey = useOpenAI ? keys.shift() : undefined
       azureKey = useAzure ? keys.shift() : undefined
       elevenKey = useEleven ? keys.shift() : undefined
       braveKey = useBrave ? keys.shift() : undefined
+      telegramKey = useTelegram ? keys.shift() : undefined
     } catch {
       console.error('Supply enabled provider credentials on stdin from the trusted host secret store.')
       process.exitCode = 1
@@ -98,10 +105,13 @@ async function main() {
   let core: MansurCore
   let voice: VoiceSessionManager
   let memory: Memory | undefined
+  let gateway: RemoteGateway | undefined
+  let remoteServer: ReturnType<typeof integrationApi> | undefined
+  let telegram: TelegramChannel | undefined
   let stopping = false
   const backup = connectedBackup(stop)
   const server = integrationApi({
-    core: () => core, voice: () => voice, password, files, backup,
+    core: () => core, voice: () => voice, password, files, backup, gateway: () => gateway,
     audit: (event) => console.info('[mansur]', event),
   })
   try {
@@ -124,14 +134,29 @@ async function main() {
     })
     core = new MansurCore(memory, router, undefined, () => voice.availability(),
       new InternetTools(undefined, braveKey ? { token: braveKey, rateNanos: braveRate } : undefined))
+    const origin = remoteOrigin(process.env.MANSUR_REMOTE_ORIGIN)
+    gateway = new RemoteGateway(memory, password, origin, useTelegram)
+    if (origin) {
+      const listener = integrationApi({ core: () => core, voice: () => voice, password, files, gateway: () => gateway, remote: true })
+      remoteServer = listener
+      await new Promise<void>((done, reject) => {
+        listener.once('error', reject)
+        listener.listen(8788, HOST, done)
+      })
+    }
+    if (telegramKey) {
+      telegram = new TelegramChannel({ gateway, memory, core, voice, wire: new TelegramBotApi(telegramKey) })
+      telegram.start()
+    }
     core.autonomy.start()
     console.info(`MANSUR AI OS · http://${HOST}:${port} · ${enableCloud === '1' ? 'OpenAI enabled' : 'mock'}`)
   } catch (error) {
     memory?.close()
     if (process.connected) process.disconnect()
     server.close()
+    remoteServer?.close()
     const taken = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
-    console.error(taken ? 'Port 8787 is already in use.' : 'MANSUR startup failed. Check the build and data directory.')
+    console.error(taken ? 'Loopback port 8787 or 8788 is already in use.' : 'MANSUR startup failed. Check the build, gateway configuration and data directory.')
     process.exitCode = 1
     return
   }
@@ -139,7 +164,9 @@ async function main() {
   function stop() {
     if (stopping) return
     stopping = true
-    server.close(() => void Promise.all([core?.stop(), voice?.stop()]).then(() => memory?.close()).catch(() => {
+    remoteServer?.close()
+    remoteServer?.closeAllConnections()
+    server.close(() => void Promise.all([core?.stop(), voice?.stop(), telegram?.stop()]).then(() => memory?.close()).catch(() => {
       process.exitCode = 1
     }).finally(() => { if (process.connected) process.disconnect() }))
     server.closeAllConnections()

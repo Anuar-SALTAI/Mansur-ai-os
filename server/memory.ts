@@ -11,6 +11,7 @@ import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
 import { AgentStore, agentChargeGroup, agentDiagnosticsMigration, agentMigration, coordinationMigration, interruptAgentWork } from './agents/store.ts'
 import { AutonomyStore, autonomyMigration } from './autonomy/store.ts'
+import { RemoteStore, remoteMigration } from './remote/store.ts'
 import type { ScheduleDraft } from '../shared/autonomy.ts'
 
 const migrations = [
@@ -77,6 +78,7 @@ const migrations = [
   agentDiagnosticsMigration,
   coordinationMigration,
   autonomyMigration,
+  remoteMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -107,6 +109,7 @@ export class Memory {
   readonly billing: Billing
   readonly agents: AgentStore
   readonly autonomy: AutonomyStore
+  readonly remote: RemoteStore
   readonly persistent: PersistentMemory
   readonly #voiceDrafts = new Map<string, { conversation: string; transcript: string; expires: number }>()
 
@@ -115,6 +118,7 @@ export class Memory {
     this.billing = new Billing(this.#db)
     this.agents = new AgentStore(this.#db, this.billing)
     this.autonomy = new AutonomyStore(this.#db)
+    this.remote = new RemoteStore(this.#db)
     this.persistent = new PersistentMemory(this.#db)
     try {
       this.#db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;')

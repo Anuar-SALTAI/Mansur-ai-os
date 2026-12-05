@@ -1,5 +1,6 @@
 import { suspendRestoredAgents } from '../agents/store.ts'
 import { suspendRestoredSchedules } from '../autonomy/store.ts'
+import { stripRemoteTrust } from '../remote/store.ts'
 import { lstat } from 'node:fs/promises'
 import { backup, DatabaseSync } from 'node:sqlite'
 import { dirname } from 'node:path'
@@ -100,6 +101,12 @@ export async function snapshot(database: string, target: string, phrase: Uint8Ar
   } finally { copy.close() }
   signal?.throwIfAborted()
   if ((await lstat(target)).size > maxDatabaseBytes) throw new BackupError('space')
+  {
+    using db = new DatabaseSync(target)
+    db.exec('PRAGMA secure_delete = ON; BEGIN IMMEDIATE;')
+    stripRemoteTrust(db)
+    db.exec('COMMIT;')
+  }
   const version = await inspectSnapshot(target, undefined, true, phrase)
   // Rebuild the private snapshot to discard freelist bytes. Credential scanning
   // above reads live values and never edits the owner's working database.
@@ -121,5 +128,6 @@ export function markRestored(path: string, archivedAt: number) {
   db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
   suspendRestoredAgents(db, 'local-owner')
   suspendRestoredSchedules(db)
+  stripRemoteTrust(db)
   db.exec('COMMIT')
 }

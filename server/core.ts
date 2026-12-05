@@ -7,7 +7,7 @@ import type { VoiceReport } from '../shared/voice.ts'
 import { sttConsent, ttsConsent, readVoiceTiming, type VoiceTiming } from '../shared/voice.ts'
 import { VOICE_REPLY_MAX_TOKENS, VOICE_REPLY_MIN_TOKENS, cloudConsentModes, continuationText, isReplyProfile, MOCK_MODEL, replyProfiles, type ReplyProfile, type CloudState, type Locale, type ProviderStatus, type Settings, type BudgetLimit,
   type TurnError, type TurnEvent, type TurnStatus, type Usage } from '../shared/protocol.ts'
-import { permits, type Operation, type Principal } from './access.ts'
+import { channelAllows, permits, type Operation, type Principal } from './access.ts'
 import { validLimits, type Reservation, type Settlement } from './billing.ts'
 import { buildContext } from './context.ts'
 import { CoreError } from './errors.ts'
@@ -228,10 +228,13 @@ export class MansurCore {
   settings(principal: Principal): Settings {
     check(principal, 'settings:read')
     const internet = this.#internetSettings(principal.userId)
-    return { models: this.#router.options(), cloud: this.#cloud, agentPreferences: this.agents.preferences(principal),
+    const billing = this.#memory.billing.report(principal.userId)
+    return { models: this.#router.options().filter(({ provider }) => provider === 'mock' || channelAllows(principal, 'cloud')),
+      cloud: channelAllows(principal, 'cloud') ? this.#cloud : 'disabled', agentPreferences: this.agents.preferences(principal),
+      ...(principal.channel !== 'local-web' && { remoteFlags: principal.flags }),
       cloudConsentMode: this.#memory.cloudConsentMode(principal.userId),
-      replyProfile: this.#memory.replyProfile(principal.userId), billing: this.#memory.billing.report(principal.userId),
-      ...(internet && { internet }) }
+      replyProfile: this.#memory.replyProfile(principal.userId), billing: principal.channel === 'local-web' ? billing : { ...billing, pending: [] },
+      ...(internet && channelAllows(principal, 'internet') && { internet }) }
   }
 
   #internetSettings(owner: string) {
@@ -327,6 +330,7 @@ export class MansurCore {
 
   create(principal: Principal, model: string = MOCK_MODEL, consent = false) {
     check(principal, 'conversation:create')
+    if (model !== MOCK_MODEL && !channelAllows(principal, 'cloud')) throw new CoreError('cloud_consent')
     const route = this.#route(model)
     if (route.provider !== 'mock' && !consent) throw new CoreError('cloud_consent')
     return this.#memory.create(principal.userId, model)
@@ -444,7 +448,8 @@ export class MansurCore {
     const progress = (stage: ResearchProgress) => { void emit({ type: 'research', stage, conversationId, turnId }) }
     const memoryAllowed = () => {
       const settings = this.#memory.persistent.policy(owner)
-      return !voiceSession && settings.enabled && Boolean(this.#memory.find(owner, conversationId)?.memoryEnabled) && (!cloud || settings.cloudAllowed)
+      return channelAllows(principal, 'memory') && !voiceSession && settings.enabled &&
+        Boolean(this.#memory.find(owner, conversationId)?.memoryEnabled) && (!cloud || settings.cloudAllowed)
     }
     const stillAllowed = () => {
       const current = this.#memory.internetPolicy(owner)
@@ -580,6 +585,7 @@ export class MansurCore {
     emit: (event: TurnEvent) => void | Promise<void>,
   ) {
     check(principal, 'turn:start')
+    if (principal.channel !== 'local-web') transportSignal = AbortSignal.any([transportSignal, principal.signal])
     const { conversationId, turnId, locale, continuedFrom, voiceSession } = input
     if ((input.handsFree || input.voiceTiming !== undefined) && !voiceSession) throw new CoreError('invalid_request')
     const text = continuedFrom ? continuationText[locale] : input.text
@@ -610,17 +616,19 @@ export class MansurCore {
         return
       }
     }
-    const internetMode = this.#internet && canResearch ? this.#memory.internetPolicy(principal.userId).mode : 'off'
+    if (input.research && !channelAllows(principal, 'internet')) throw new CoreError('internet_consent')
+    const internetMode = this.#internet && canResearch && channelAllows(principal, 'internet') ? this.#memory.internetPolicy(principal.userId).mode : 'off'
     const plan = internetMode !== 'off' ? publicResearchPlan(text, input.research?.language ?? researchLanguage(text, locale)) : undefined
     const first = plan?.queries[0]
     const research = input.research ?? (internetMode === 'auto' && first ? { kind: 'search', confirmed: false, ...first } as const : undefined)
     if (research) {
+      if (conversation.model !== MOCK_MODEL && !channelAllows(principal, 'cloud')) throw new CoreError('cloud_consent')
       const selected = research.kind === 'fetch' ? undefined : first?.target === research.target ? plan :
         reviewedResearchPlan(research.target, research.language, text)
       return this.#runResearch(principal, conversation.model, input, research, selected, transportSignal, emit)
     }
     const memoryPolicy = this.#memory.persistent.policy(principal.userId)
-    const memoryEnabled = conversation.memoryEnabled && memoryPolicy.enabled && !continuedFrom
+    const memoryEnabled = channelAllows(principal, 'memory') && conversation.memoryEnabled && memoryPolicy.enabled && !continuedFrom
     const matches = question && memoryEnabled ? this.#memory.persistent.recall(principal.userId, question) : []
     const confirmed = !input.handsFree && input.cloudConsent === true
     let model = question ? MOCK_MODEL : conversation.model
@@ -635,6 +643,7 @@ export class MansurCore {
       }
     }
     const route = this.#route(model)
+    if (route.provider !== 'mock' && !channelAllows(principal, 'cloud')) throw new CoreError('cloud_consent')
     if (!question && route.provider !== 'mock') this.#memory.requireCloudConsent(principal.userId, conversationId, confirmed)
     if (input.memoryReview && route.provider !== 'mock') assertNoMemorySecrets(text)
     transportSignal.throwIfAborted()

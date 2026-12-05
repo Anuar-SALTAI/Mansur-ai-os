@@ -2236,3 +2236,14 @@ kbd {
 .mansur-autonomy fieldset { min-width: 0; margin: 0 0 .4rem; border: 0; padding: 0; }
 .mansur-autonomy section article { padding: .5rem 0; border-top: 1px solid rgba(126, 193, 215, .25); }
 .mansur-autonomy section article p { margin: .25rem 0; }
+.mansur-remote-code { display: block; overflow-wrap: anywhere; user-select: all; }
+.mansur-mobile-history { display: none; }
+@media (max-width: 580px) {
+  .mansur-mobile-history { display: inline-flex; }
+  .mansur-workspace:not(.mansur-show-history) { grid-template-rows: minmax(0, 1fr); }
+  .mansur-workspace:not(.mansur-show-history) .mansur-history { display: none; }
+  .mansur-workspace:not(.mansur-show-history) .mansur-chat { grid-row: 1; }
+  .mansur-chat > .bl-head { flex-wrap: wrap; gap: 4px; }
+  .mansur-chat .bl-btn, .mansur-model-panel .bl-btn { min-height: 36px; }
+  .mansur-compose textarea { font-size: 16px; }
+}

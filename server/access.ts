@@ -1,10 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { RemoteFlags } from '../shared/remote.ts'
 
-export type Principal = Readonly<{
+type Identity = Readonly<{
   userId: string
-  channel: 'local-web'
   deviceId: string
 }>
+export type Principal = Identity & ({ channel: 'local-web' } |
+  { channel: 'remote-web' | 'telegram'; flags: RemoteFlags; signal: AbortSignal })
 
 export type Operation = 'conversation:list' | 'conversation:create' | 'conversation:read'
   | 'conversation:delete' | 'conversation:consent' | 'turn:start' | 'turn:cancel' | 'provider:status'
@@ -18,7 +20,19 @@ const operations = new Set<Operation>([
 ])
 
 export function permits(principal: Principal, operation: Operation) {
-  return principal.channel === 'local-web' && principal.userId === 'local-owner' && operations.has(operation)
+  if (principal.userId !== 'local-owner' || !operations.has(operation)) return false
+  if (principal.channel === 'local-web') return true
+  if (principal.signal.aborted) return false
+  if (operation === 'voice:manage') return principal.flags.voice
+  if (operation === 'memory:read' || operation === 'memory:write') return principal.channel === 'remote-web' && principal.flags.memory
+  return remoteOperations.has(operation)
+}
+
+const remoteOperations = new Set<Operation>(['conversation:list', 'conversation:create', 'conversation:read',
+  'turn:start', 'turn:cancel', 'provider:status', 'settings:read', 'agents:read', 'agents:manage'])
+
+export function channelAllows(principal: Principal, scope: keyof RemoteFlags) {
+  return principal.channel === 'local-web' || (!principal.signal.aborted && principal.flags[scope])
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest()

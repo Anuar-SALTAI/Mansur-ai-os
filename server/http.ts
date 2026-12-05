@@ -13,6 +13,7 @@ import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess, permits } from './access.ts'
 import type { MansurCore } from './core.ts'
 import { CoreError } from './errors.ts'
+import { deviceCookie, type RemoteGateway } from './remote/gateway.ts'
 
 export const HOST = '127.0.0.1'
 const SOCKET_IDLE_MS = 70_000
@@ -114,6 +115,24 @@ export function staticFiles(dist: string) {
 
 type AuditEvent = 'login_ok' | 'unexpected_error'
 
+function allowedRemote(path: string, method: string | undefined) {
+  const name = path.slice(API.length)
+  if (method === 'GET') return ['/settings', '/provider', '/conversations', '/agents', '/autonomy', '/voice/settings', '/memory', '/memory/policy'].includes(name) ||
+    detailPath.test(path) || consentPath.test(path) || agentTaskPath.test(path) || /^\/autonomy\/runs\/[0-9a-f-]{36}$/u.test(name)
+  if (method === 'PUT') return name === '/autonomy'
+  if (method !== 'POST') return false
+  return ['/conversations', '/agents/control', '/agents/proposals', '/agents/tasks', '/autonomy', '/autonomy/resume',
+    '/voice/transcribe', '/voice/speak'].includes(name) || turnsPath.test(path) || cancelPath.test(path)
+}
+
+function readDeviceCookie(value?: string) {
+  if (!value) return
+  const cookies = value.split(';').map((part) => part.trim()).filter((part) => part.startsWith(deviceCookie + '='))
+  return cookies.length === 1 ? cookies[0].slice(deviceCookie.length + 1) : undefined
+}
+
+const writeDeviceCookie = (value: string, age: number) => `${deviceCookie}=${value}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}`
+
 export function integrationApi(options: {
   core: () => MansurCore
   password: string
@@ -121,6 +140,8 @@ export function integrationApi(options: {
   backup?: BackupClient
   files?: ReturnType<typeof staticFiles>
   audit?: (event: AuditEvent) => void
+  gateway?: () => RemoteGateway | undefined
+  remote?: true
 }) {
   const access = localAccess(options.password)
   const server = createServer({
@@ -149,8 +170,11 @@ export function integrationApi(options: {
   async function route(req: IncomingMessage, res: ServerResponse) {
     const address = server.address()
     if (!address || typeof address === 'string' || address.address !== HOST) throw new CoreError('forbidden')
-    const host = `${HOST}:${address.port}`
-    const origin = `http://${host}`
+    const gateway = options.gateway?.()
+    const remote = options.remote ? gateway?.origin : undefined
+    if (options.remote && (!remote || req.socket.remoteAddress !== HOST || req.headers['x-forwarded-proto'] !== 'https')) throw new CoreError('forbidden')
+    const host = remote?.host ?? `${HOST}:${address.port}`
+    const origin = remote?.origin ?? `http://${host}`
     if (req.headers.host !== host || (req.headers.origin !== undefined && req.headers.origin !== origin)) {
       throw new CoreError('forbidden')
     }
@@ -177,6 +201,11 @@ export function integrationApi(options: {
     if (method === 'POST' && url.pathname === API + '/session') {
       const { password } = await body(req)
       if (typeof password !== 'string' || password.length > 256) throw new CoreError('invalid_request')
+      if (remote && gateway) {
+        const result = gateway.login(password, readDeviceCookie(req.headers.cookie))
+        if (result.credential) res.setHeader('Set-Cookie', writeDeviceCookie(result.credential, 30 * 86_400))
+        return json(res, 201, { token: result.token })
+      }
       const result = access.login(password)
       if ('error' in result) throw new CoreError(result.error)
       options.audit?.('login_ok')
@@ -184,8 +213,19 @@ export function integrationApi(options: {
       return
     }
 
-    const principal = access.authenticate(req.headers.authorization)
+    if (remote && gateway && url.pathname === API + '/remote/logout' && method === 'POST') {
+      gateway.logout(req.headers.authorization, readDeviceCookie(req.headers.cookie))
+      res.setHeader('Set-Cookie', writeDeviceCookie('', 0))
+      res.writeHead(204).end()
+      return
+    }
+    const principal = remote ? gateway?.authenticate(req.headers.authorization) : access.authenticate(req.headers.authorization)
     if (!principal) throw new CoreError('unauthorized')
+    if (remote && !allowedRemote(url.pathname, method)) throw new CoreError('forbidden')
+    if (!remote && gateway && url.pathname === API + '/remote') {
+      if (method === 'GET') return json(res, 200, gateway.view())
+      if (method === 'POST') return json(res, 200, gateway.manage(await body(req)))
+    }
     if (url.pathname === API + '/agents' && method === 'GET') return json(res, 200, options.core().agents.view(principal))
     if (url.pathname === API + '/agents/control' && method === 'POST') {
       return json(res, 200, options.core().agents.control(principal, await body(req)))

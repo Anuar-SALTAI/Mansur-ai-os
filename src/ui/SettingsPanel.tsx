@@ -6,6 +6,7 @@ import type { InternetMode, InternetProvider } from '../../shared/internet'
 import type { conversationApi } from '../api'
 import { BackupPanel } from './BackupPanel'
 import { backupLabels } from '../backup-copy'
+import { remoteCopy } from '../remote-copy'
 
 function units(value: string, decimals: number) {
   const match = /^(\d+)(?:[.,](\d+))?$/.exec(value.trim())
@@ -15,7 +16,7 @@ function units(value: string, decimals: number) {
 }
 
 export function SettingsPanel({ locale, model, settings, busy, error, onClose, onCreate, dialogueConsent, onConsentMode,
-  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory, onInternet, backup, onBackupChange }: {
+  onDialogueConsent, onReplyProfile, onLimits, onReconcile, onMemory, onInternet, backup, onBackupChange, onRemote, onDisconnect }: {
   locale: Locale
   model: string
   settings: Settings
@@ -23,6 +24,8 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   error: ErrorCode | null
   onClose: () => void
   onMemory?: () => void
+  onRemote?: () => void
+  onDisconnect?: () => void
   backup?: ReturnType<typeof conversationApi>['backup']
   onBackupChange: () => void
   onInternet: (mode: InternetMode, provider: InternetProvider, confirmed: boolean) => Promise<boolean>
@@ -35,6 +38,8 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
   onReconcile: (id: string, costNanos: number) => Promise<boolean>
 }) {
   const t = copy[locale]
+  const r = remoteCopy[locale]
+  const remote = Boolean(settings.remoteFlags)
   const dialog = useRef<HTMLDialogElement>(null)
   const [chosen, setChosen] = useState<string>(() => settings.models.some(option => option.id === model) ? model : MOCK_MODEL)
   const [profile, setProfile] = useState(settings.replyProfile)
@@ -97,12 +102,14 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
         <button type="button" className="bl-btn" onClick={() => dialog.current?.close()}>{t.closeSettings}</button>
       </header>
       <div className="mansur-model-content">
+        {onRemote && <button className="bl-btn" type="button" onClick={onRemote}>{r.title}</button>}
+        {onDisconnect && <button className="bl-btn" type="button" onClick={onDisconnect}>{r.disconnect}</button>}
         {onMemory && <button className="bl-btn" type="button" onClick={onMemory}>{t.memorySettings}</button>}
         {backup && <details onToggle={(event) => setShowBackup(event.currentTarget.open)}>
           <summary>{backupLabels[locale].title}</summary>
           {showBackup && <BackupPanel locale={locale} client={backup} refreshBudget={onBackupChange} />}
         </details>}
-        {settings.internet && <InternetSettingsPanel locale={locale} value={settings.internet} busy={busy} save={onInternet} />}
+        {!remote && settings.internet && <InternetSettingsPanel locale={locale} value={settings.internet} busy={busy} save={onInternet} />}
         <dl className="mansur-model-grid">
           <dt>{t.currentProvider}</dt><dd>{model === MOCK_MODEL ? 'MockProvider' : 'OpenAI'}</dd>
           <dt>{t.currentModel}</dt><dd>{model}</dd>
@@ -126,7 +133,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
           </button>
         </form>
 
-        <form onSubmit={async (event) => {
+        {!remote && <form onSubmit={async (event) => {
           event.preventDefault()
           if (!modeChanged || (needsStandingConsent && !standingConsent)) return
           if (await onConsentMode(consentMode, standingConsent)) setStandingConsent(false)
@@ -158,9 +165,9 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
             disabled={busy} onClick={() => void onDialogueConsent(!dialogueConsent)}>
             {dialogueConsent ? t.revokeDialogueConsent : t.allowDialogueConsent}
           </button>}
-        </form>
+        </form>}
 
-        <form onSubmit={async (event) => {
+        {!remote && <form onSubmit={async (event) => {
           event.preventDefault()
           if (profile !== settings.replyProfile) setSaved(await onReplyProfile(profile))
         }}>
@@ -175,7 +182,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
           </select>
           <p>{t.answerLengthHint}</p>
           <button type="submit" className="bl-btn" disabled={busy || profile === settings.replyProfile}>{t.saveAnswerLength}</button>
-        </form>
+        </form>}
 
         <section aria-label={t.usage}>
           <h3>{t.usage}</h3>
@@ -194,7 +201,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
           </dl>
         </section>
 
-        <form onSubmit={saveLimits}>
+        {!remote && <form onSubmit={saveLimits}>
           <h3>{t.budgetLimits}</h3>
           <div className="mansur-model-limits">
             <label>{t.requestLimit}<input inputMode="decimal" maxLength={8} required disabled={busy}
@@ -205,9 +212,9 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
               value={month} onChange={(event) => setMonth(event.target.value)} /></label>
           </div>
           <button type="submit" className="bl-btn" disabled={busy}>{t.saveLimits}</button>
-        </form>
+        </form>}
 
-        {billing.pending.length > 0 && <form onSubmit={reconcile}>
+        {!remote && billing.pending.length > 0 && <form onSubmit={reconcile}>
           <h3>{t.reconcile}</h3>
           <label htmlFor="pending-charge">{t.pendingRequest}</label>
           <select id="pending-charge" value={chargeId} disabled={busy} required onChange={(event) => {

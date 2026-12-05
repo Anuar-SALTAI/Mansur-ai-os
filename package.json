@@ -1,7 +1,7 @@
 {
   "name": "mansur-ai-os",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "MANSUR AI OS local text assistant",
   "license": "MIT",
   "type": "module",
@@ -23,6 +23,7 @@
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm": "3.1.0",
     "micromark-extension-gfm": "3.0.0",
+    "ogg-opus-decoder": "1.7.5",
     "openai": "7.65.0",
     "parse5": "8.0.0",
     "postprocessing": "6.39.4",

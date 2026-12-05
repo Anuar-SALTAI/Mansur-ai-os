@@ -6,12 +6,14 @@ import { MOCK_MODEL, type ErrorCode, type Locale } from '../../shared/protocol'
 import { agentCopy } from '../agent-copy'
 import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
+import type { RemoteFlags } from '../../shared/remote'
 
 type Client = ReturnType<typeof conversationApi>['agents']
 
-export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose }: {
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, remote }: {
   locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
   canUseMemory: boolean; limitCents: number; preferences?: AgentPreferences; initialTask?: string; onStarted?: () => void; onClose: () => void
+  remote?: RemoteFlags
 }) {
   const t = agentCopy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
@@ -25,7 +27,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const [cloud, setCloud] = useState(false)
   const [policy, setPolicy] = useState(preferences ?? defaultAgentPreferences)
   const [approved, setApproved] = useState(false)
-  const [models, setModels] = useState<AgentRequest['models']>(preferences?.models ?? defaultAgentPreferences.models)
+  const [models, setModels] = useState<AgentRequest['models']>(!remote || remote.cloud ? preferences?.models ?? defaultAgentPreferences.models : defaultAgentPreferences.models)
   const [cents, setCents] = useState(preferences?.budgetCents ?? 0)
   const [hours, setHours] = useState('')
   const [busy, setBusy] = useState(false)
@@ -85,7 +87,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       <section aria-label={t.controls}>
         {view?.roles.map((role) => <p key={role.id}>{t[role.id]} · {role.version} · {t[role.state]}
           {role.until && <> · {new Date(role.until).toLocaleString(locale === 'kk' ? 'kk-KZ' : 'ru-RU')}</>}</p>)}
-        <details>
+        {!remote && <details>
           <summary>{t.controls}</summary>
           <label>{t.hours}<select aria-label={t.hours} value={hours} onChange={(event) => setHours(event.target.value)}>
             <option value="">{t.perpetual}</option><option value="24">{t.oneDay}</option><option value="168">{t.oneWeek}</option>
@@ -99,13 +101,13 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
             <button type="button" className="bl-btn" disabled={busy || state === 'revoked'}
               onClick={() => control({ action: 'revoke', role: id })}>{t.revoke}</button>
           </div>)}
-        </details>
-        {view && <button type="button" className="bl-btn" disabled={busy}
+        </details>}
+        {view && (!remote || !view.halted) && <button type="button" className="bl-btn" disabled={busy}
           onClick={() => control({ action: view.halted ? 'resume' : 'stop' })}>{view.halted ? t.resume : t.stop}</button>}
         {view?.active && <button type="button" className="bl-btn" disabled={busy}
           onClick={() => { if (view.active) control({ action: 'cancel', id: view.active }) }}>{t.cancel}</button>}
       </section>
-      <details><summary>{t.preferences}</summary>
+      {!remote && <details><summary>{t.preferences}</summary>
       {agentRoles.map((role) => <label key={role}>{t[role]}
         <select aria-label={t.preferences + ' · ' + t[role]} value={models[role]}
           onChange={(event) => setModels({ ...models, [role]: event.target.value })}>
@@ -130,7 +132,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       </>}
       <label className="mansur-check"><input type="checkbox" checked={approved} onChange={(event) => setApproved(event.target.checked)} /> {t.approvePrefs}</label>
       <button className="bl-btn" type="button" onClick={savePolicy} disabled={busy || !approved}>{t.savePreferences}</button>
-    </details>
+    </details>}
       <details open={!task}>
         <summary>{t.newTask}</summary>
         {!conversation ? <p>{t.openDialogue}</p> : <form onSubmit={(event) => {
@@ -153,7 +155,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
             {suggested && <button className="bl-btn" type="button" onClick={() => setQuery(suggested)}>{t.suggest}</button>}
             <p>{t.webHint}</p></> : <p>{t.webOff}</p>}
           {canUseMemory && <label className="mansur-check"><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
-          {cloudDialogue && <details>
+          {cloudDialogue && (!remote || remote.cloud) && <details>
             <summary>{t.model}</summary>
             {agentRoles.map((role) => <label key={role}>{t[role]}
               <select aria-label={t[role]} value={models[role]} onChange={(event) => setModels({ ...models, [role]: event.target.value })}>

@@ -42,9 +42,10 @@ function initial(view: AutonomyView, conversation: string, locale: Locale, draft
     priority: 1, budgetCents: 0, totalCents: 0 }
 }
 
-export function AutonomyPanel({ client, locale, conversation, draft, limit, onClose, onUpdate }: {
+export function AutonomyPanel({ client, locale, conversation, draft, limit, onClose, onUpdate, remote }: {
   client: Client; locale: Locale; conversation?: string; draft?: ScheduleDraft; limit: number
   onClose: () => void; onUpdate: () => void
+  remote?: boolean
 }) {
   const t = autonomyCopy[locale]
   const agents = agentCopy[locale]
@@ -159,14 +160,14 @@ export function AutonomyPanel({ client, locale, conversation, draft, limit, onCl
             <label>{t.priority}<select value={editor.priority} onChange={(e) => patch({ priority: Number(e.target.value) as Editor['priority'] })}>
               {t.priorities.map((text, index) => <option key={text} value={index}>{text}</option>)}</select></label>
             <label>{t.budget}<input type="number" min={0} max={limit} required value={editor.budgetCents} onChange={(e) => patch({ budgetCents: Number(e.target.value) })} /></label>
-            <label>{t.total}<input type="number" min={editor.budgetCents} max={100000} required value={editor.totalCents} onChange={(e) => patch({ totalCents: Number(e.target.value) })} /></label>
+            <label>{t.total}<input type="number" min={editor.budgetCents} max={remote ? 0 : 100000} required value={editor.totalCents} onChange={(e) => patch({ totalCents: Number(e.target.value) })} /></label>
           </div>
-          <details><summary>{t.models}</summary>
+          {!remote && <details><summary>{t.models}</summary>
             {agentRoles.map((role) => <label key={role}>{agents[role]}<select value={editor.models[role]}
               onChange={(e) => patch({ models: { ...editor.models, [role]: e.target.value } })}>
               {view?.models.map(({ id, available }) => <option key={id} value={id} disabled={!available}>{id}</option>)}</select></label>)}
-          </details>
-          {(view?.internet.mode !== 'off' || web) && <details open={web || !!projection || undefined}><summary>{t.tools}</summary>
+          </details>}
+          {!remote && (view?.internet.mode !== 'off' || web) && <details open={web || !!projection || undefined}><summary>{t.tools}</summary>
             <label>{t.publicQuery}<input value={editor.publicQuery ?? ''} maxLength={140} disabled={!!editor.sourceText.trim()}
               onChange={(e) => patch({ publicQuery: e.target.value })} /></label>
             {projection && <button type="button" className="bl-btn" onClick={() => patch({ publicQuery: projection })}>{agents.suggest} · {projection}</button>}
@@ -193,8 +194,10 @@ export function AutonomyPanel({ client, locale, conversation, draft, limit, onCl
           <p>{money(item.cost)}</p>
           {item.problem && <p>{errors[locale][item.problem]}</p>}
           <div className="mansur-voice-controls">
-            <button type="button" className="bl-btn" disabled={pending} onClick={() => edit(item)}>{t.edit}</button>
-            {item.state === 'paused' && item.nextAt !== null && <button type="button" className="bl-btn" disabled={pending} onClick={() => edit(item, true)}>{t.resume}</button>}
+            {(!remote || !item.cloud && !item.sources.length && !item.publicQuery && !item.totalCents) && <>
+              <button type="button" className="bl-btn" disabled={pending} onClick={() => edit(item)}>{t.edit}</button>
+              {item.state === 'paused' && item.nextAt !== null && <button type="button" className="bl-btn" disabled={pending} onClick={() => edit(item, true)}>{t.resume}</button>}
+            </>}
             {item.state === 'active' && <button type="button" className="bl-btn" disabled={pending} onClick={() => void apply(() => client.control('pause', item.id))}>{t.pause}</button>}
             <button type="button" className="bl-btn" disabled={pending} onClick={() => setRemove(item.id)}>{t.remove}</button>
           </div>

@@ -6,7 +6,7 @@ import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import { coordinationIntent } from '../../shared/coordination.ts'
 import { MOCK_MODEL, type ErrorCode, type Usage } from '../../shared/protocol.ts'
 import { followupFocus, followupPublicPlan, publicResearchPlan, researchLanguage, reviewedResearchPlan, type PublicSearchPlan } from '../../shared/research-plan.ts'
-import { permits, type Principal } from '../access.ts'
+import { channelAllows, permits, type Principal } from '../access.ts'
 import type { Settlement } from '../billing.ts'
 import { systemClock } from '../clock.ts'
 import { CoreError } from '../errors.ts'
@@ -29,7 +29,7 @@ const terra = 'gpt-6.1-terra'
 const maxProviderText = 14_000
 type Job = { owner: string; request: AgentRequest; generation: Record<AgentRole, number>; controller: AbortController;
   signal: AbortSignal; deadline: AbortSignal; group: string; provider?: InternetProvider; operations: number; finished: Promise<void>;
-  schedule?: ScheduledAuthority }
+  schedule?: ScheduledAuthority; principal: Principal }
 export type ScheduledAuthority = { sources: readonly string[]; check(): void; budget(amount: number, stage: 'text' | 'search'): void }
 type Assignment<P extends AgentPhase = AgentPhase> = { role: AgentRole; phase: P; id: string }
 
@@ -81,6 +81,7 @@ export class MasterAgent {
   }
 
   savePreferences(principal: Principal, values: Record<string, unknown>) {
+    if (principal.channel !== 'local-web') throw new CoreError('forbidden')
     const owner = this.#principal(principal, true)
     const settings = readAgentPreferences(values)
     if (Object.values(settings.models).some((id) => !this.#models.get(id))) throw new CoreError('model_not_allowed')
@@ -118,7 +119,8 @@ export class MasterAgent {
     const intent = coordinationIntent(input.goal)
     if (intent !== 'agents' && intent !== 'analysis') return
     if (prefs.mode === 'auto' && intent === 'agents') {
-      const automatic = this.#fromChat(owner, input, prefs, prefs.autoCloud, prefs.autoWeb && this.#memory.internetPolicy(owner).mode === 'auto')
+      const automatic = this.#fromChat(owner, input, prefs, prefs.autoCloud,
+        prefs.autoWeb && channelAllows(principal, 'internet') && this.#memory.internetPolicy(owner).mode === 'auto')
       try {
         if (Object.values(automatic.models).some((model) => model !== MOCK_MODEL)) {
           if (!prefs.autoCloud) throw new CoreError('cloud_consent')
@@ -184,6 +186,7 @@ export class MasterAgent {
     assertNoMemorySecrets(request.goal)
     const cloud = Object.values(request.models).some((model) => model !== MOCK_MODEL)
     if (cloud) {
+      if (!channelAllows(principal, 'cloud')) throw new CoreError('cloud_consent')
       if (!request.cloud || conversation.model === MOCK_MODEL) throw new CoreError('cloud_consent')
       this.#memory.requireCloudConsent(owner, request.conversation, true)
     }
@@ -193,9 +196,13 @@ export class MasterAgent {
       if (!route.client) throw new CoreError('cloud_disabled')
     }
     if (request.budgetCents > this.#memory.billing.report(owner).limits.requestCents) throw new CoreError('budget_limit')
-    if (request.memory) this.#memory.requireMemoryAccess(owner, request.conversation, [], false)
+    if (request.memory) {
+      if (!channelAllows(principal, 'memory')) throw new CoreError('memory_consent')
+      this.#memory.requireMemoryAccess(owner, request.conversation, [], false)
+    }
     const policy = this.#memory.internetPolicy(owner)
     if (request.publicQuery) {
+      if (!channelAllows(principal, 'internet')) throw new CoreError('internet_consent')
       if (policy.mode === 'off') throw new CoreError('internet_off')
       this.#tools.validate({ kind: 'search', target: request.publicQuery, language: request.locale, confirmed: true })
     }
@@ -208,7 +215,8 @@ export class MasterAgent {
       this.#memory.writeAgentTurn(owner, request.conversation, request.id, request.goal, request.locale, false, voiceSession))
     const controller = new AbortController()
     const deadline = AbortSignal.timeout(this.#timeout)
-    const job: Job = { owner, request, generation, controller, deadline, signal: AbortSignal.any([controller.signal, deadline]),
+    const signal = AbortSignal.any([controller.signal, deadline, ...(principal.channel === 'local-web' ? [] : [principal.signal])])
+    const job: Job = { owner, request, generation, controller, deadline, signal, principal,
       group,
       provider: request.publicQuery || schedule?.sources.length ? policy.provider : undefined, operations: 0, finished: Promise.resolve(), schedule }
     this.#active = job
@@ -221,6 +229,7 @@ export class MasterAgent {
   control(principal: Principal, input: Record<string, unknown>) {
     const owner = this.#principal(principal, true)
     const command = readAgentControl(input)
+    if (principal.channel !== 'local-web' && command.action !== 'cancel' && command.action !== 'stop') throw new CoreError('forbidden')
     const store = this.#memory.agents
     if (command.action === 'cancel') {
       if (!store.row(owner, command.id)) throw new CoreError('not_found')
@@ -266,6 +275,7 @@ export class MasterAgent {
 
   #check(job: Job, role: AgentRole) {
     job.signal.throwIfAborted()
+    if (!permits(job.principal, 'agents:manage')) throw new CoreError('forbidden')
     job.schedule?.check()
     const store = this.#memory.agents
     if (!store.allowed(job.owner, 'master', job.generation.master) || !store.allowed(job.owner, role, job.generation[role])) {
@@ -398,7 +408,7 @@ export class MasterAgent {
       store.closeAssignment(owner, request.id, id, role, phase, 'completed', result)
       return result
     } catch (error) {
-      store.closeAssignment(owner, request.id, id, role, phase, job.controller.signal.aborted ? 'cancelled' : 'failed',
+      store.closeAssignment(owner, request.id, id, role, phase, job.signal.aborted && !job.deadline.aborted ? 'cancelled' : 'failed',
         undefined, job.deadline.aborted ? 'timeout' : failure(error))
       throw error
     }
@@ -598,7 +608,7 @@ export class MasterAgent {
           recommendation: analysisText(model.recommendation, 450) || undefined, newRole: plan.newRole }
       })
     } catch (problem) {
-      state = job.controller.signal.aborted ? 'cancelled' : 'failed'
+      state = job.signal.aborted && !job.deadline.aborted ? 'cancelled' : 'failed'
       error = job.deadline.aborted ? 'timeout' : state === 'cancelled' ? undefined : failure(problem)
     } finally {
       const task = store.detail(owner, request.id)

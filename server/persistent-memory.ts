@@ -96,7 +96,7 @@ const stopWords = new Set('что как мне для про этот это т
 
 const recognizableSecret = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bssh-(?:rsa|ed25519)\s+AAAA/iu,
-  /\b(?:sk-(?:proj-|ant-|svcacct-)?[a-z\d_-]{16,}|gh[pousr]_[a-z\d_]{20,}|github_pat_[a-z\d_]{20,}|xox[baprs]-[a-z\d-]{12,}|AIza[a-z\d_-]{25,}|(?:AKIA|ASIA)[A-Z\d]{16}|hf_[a-z\d]{20,}|glpat-[a-z\d_-]{15,}|[0-9]{8,12}:AA[a-z\d_-]{25,})\b/iu,
+  /\b(?:sk-(?:proj-|ant-|svcacct-)?[a-z\d_-]{16,}|gh[pousr]_[a-z\d_]{20,}|github_pat_[a-z\d_]{20,}|xox[baprs]-[a-z\d-]{12,}|AIza[a-z\d_-]{25,}|(?:AKIA|ASIA)[A-Z\d]{16}|hf_[a-z\d]{20,}|glpat-[a-z\d_-]{15,}|[0-9]{4,20}:[a-z\d_-]{30,80})\b/iu,
   /\b(?:bearer\s+[a-z\d._~+/-]{8,}|eyJ[a-z\d_-]{8,}\.[a-z\d_-]{8,}\.[a-z\d_-]{8,})|\b\w+:\/\/[^\s/@:]+:[^\s/@]+@/iu,
   /(?:^|[^\p{L}\p{N}])(?:api[\s_-]*key|access[\s_-]*token|refresh[\s_-]*token|secret|password|passphrase|парол[ьяюе]|токен\p{L}*|(?:api[ -]?ключ|ключ\s+(?:доступа|api))|құпия\s?сөз\p{L}*|кіру кілті)\s*(?:[:=]|\s+[-–—]|\s+is\s+|\s+это\s+)\s*\S/iu,
   /(?:^|[^\p{L}\p{N}])(?:пароль|password|құпия\s?сөз)\s+[^\s,.!?]{4,}\s*(?:$|[,\n.!?])/iu,
