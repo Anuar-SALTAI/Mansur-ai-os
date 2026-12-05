@@ -72,6 +72,12 @@ export function kazakhstanSources(plan: PublicSearchPlan) {
       title: 'Қазақстан · Демографиялық статистика · Kazakhstan demographic statistics',
     })
   }
+  if (areas.includes('procurement')) {
+    sources.push({ url: 'https://www.goszakup.gov.kz' + (language === 'kk' ? '/kz' : '/ru') + '/',
+      title: 'Қазақстан мемлекеттік сатып алу · Государственные закупки Казахстана' })
+    sources.push({ url: 'https://adilet.zan.kz/' + (language === 'kk' ? 'kaz' : 'rus') + '/docs/Z2400000106',
+      title: 'Қазақстан мемлекеттік сатып алу заңы · Закон Казахстана о государственных закупках' })
+  }
   if (areas.includes('law')) sources.push({
     url: 'https://adilet.zan.kz/' + (language === 'kk' ? 'kaz' : language === 'ru' ? 'rus' : 'eng'),
     title: 'Әділет · Қазақстан заңнамасы · Kazakhstan legislation',

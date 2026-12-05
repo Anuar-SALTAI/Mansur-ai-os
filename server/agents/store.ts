@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { agentRoles, agentVersions, type AgentAssignment, type AgentCard, type AgentControl, type AgentCost,
-  type AgentEvidence, type AgentModelDiagnostics, type AgentOperation, type AgentPhase, type AgentPlan, type AgentReport, type AgentRequest,
-  type AgentReview, type AgentRole, type AgentTask, type TaskState } from '../../shared/agents.ts'
+import { agentRoles, agentVersions, defaultAgentPreferences, type AgentAssignment, type AgentCard, type AgentControl, type AgentCost,
+  type AgentEvidence, type AgentModelDiagnostics, type AgentOperation, type AgentPhase, type AgentPlan, type AgentPreferences, type AgentReport, type AgentRequest,
+  type AgentReview, type AgentRole, type AgentTask, type AgentTurnProgress, type TaskState } from '../../shared/agents.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import type { ErrorCode } from '../../shared/protocol.ts'
 import type { Billing, Reservation, Settlement } from '../billing.ts'
@@ -32,6 +32,12 @@ export const agentMigration = `
 `
 
 export const agentDiagnosticsMigration = 'ALTER TABLE agent_operations ADD COLUMN diagnostics TEXT;'
+
+export const coordinationMigration = `
+  CREATE TABLE agent_preferences (owner_id TEXT PRIMARY KEY, config TEXT NOT NULL);
+  ALTER TABLE turns ADD COLUMN agent_task_id TEXT;
+  ALTER TABLE turns ADD COLUMN agent_proposal INTEGER NOT NULL DEFAULT 0;
+`
 
 type ControlRow = { state: 'active' | 'paused' | 'revoked'; until_at: number | null; revision: number }
 type TaskRow = Pick<AgentTask, 'id' | 'goal' | 'state' | 'createdAt' | 'budgetCents' | 'conversation'> &
@@ -115,11 +121,34 @@ export class AgentStore {
 
   active(owner: string) { return this.#db.prepare("SELECT id FROM agent_tasks WHERE owner_id = ? AND state = 'running'").get(owner)?.id as string | undefined }
 
-  create(owner: string, request: AgentRequest) {
+  preferences(owner: string): AgentPreferences {
+    const stored = this.#db.prepare('SELECT config FROM agent_preferences WHERE owner_id = ?').get(owner)
+    return stored ? JSON.parse(String(stored.config)) as AgentPreferences : defaultAgentPreferences
+  }
+
+  setPreferences(owner: string, settings: AgentPreferences) {
+    this.#atomic(() => {
+      this.#db.prepare(`INSERT INTO agent_preferences VALUES (?, ?)
+        ON CONFLICT(owner_id) DO UPDATE SET config = excluded.config`).run(owner, JSON.stringify(settings))
+      this.audit(owner, null, null, 'preferences', 'changed')
+    })
+    return settings
+  }
+
+  progress(owner: string, id: string): AgentTurnProgress | undefined {
+    const task = this.#db.prepare('SELECT error FROM agent_tasks WHERE owner_id = ? AND id = ?').get(owner, id)
+    if (!task) return
+    const step = this.#db.prepare('SELECT role, phase FROM agent_assignments WHERE task_id = ? ORDER BY rowid DESC LIMIT 1')
+      .get(id) as Pick<AgentTurnProgress, 'role' | 'phase'> | undefined
+    return { ...step, cost: this.cost(owner, id), error: (task.error ?? undefined) as ErrorCode | undefined }
+  }
+
+  create(owner: string, request: AgentRequest, writeTurn?: () => void) {
     this.#atomic(() => {
       if (this.active(owner) !== undefined) throw new CoreError('busy')
       this.#db.prepare("INSERT INTO agent_tasks (id, owner_id, conversation_id, goal, state, budget_cents, created_at, role_budgets) VALUES (?, ?, ?, ?, 'running', ?, ?, ?)")
         .run(request.id, owner, request.conversation, request.goal, request.budgetCents, Date.now(), JSON.stringify(request.roleBudgets ?? {}))
+      writeTurn?.()
       this.audit(owner, request.id, null, 'owner', 'started')
     })
   }
@@ -145,10 +174,11 @@ export class AgentStore {
     })
   }
 
-  end(owner: string, id: string, state: TaskState, error?: ErrorCode) {
+  end(owner: string, id: string, state: TaskState, error?: ErrorCode, writeTurn?: () => void) {
     this.#atomic(() => {
       this.#db.prepare("UPDATE agent_tasks SET state = ?, error = ? WHERE owner_id = ? AND id = ? AND state = 'running'")
         .run(state, error ?? null, owner, id)
+      writeTurn?.()
       this.audit(owner, id, 'master', 'task', state)
     })
   }
@@ -170,7 +200,7 @@ export class AgentStore {
       if (!current || current.state !== 'running') throw new CoreError('conflict')
       this.checkBudget(owner, current, role, kind, reservation.maxNanos)
       const group = agentChargeGroup(task)
-      const charge = this.#billing.reserve(owner, group, id, { ...reservation, group })
+      const charge = this.#billing.reserve(owner, group, id, { ...reservation, group: reservation.group ?? group })
       this.#db.prepare("UPDATE agent_operations SET state = 'started' WHERE id = ? AND assignment_id = ?").run(id, assignment)
       this.audit(owner, task, role, kind, 'reserved')
       return charge
@@ -247,6 +277,7 @@ export function interruptAgentWork(db: DatabaseSync) {
     UPDATE agent_operations SET state = 'interrupted' WHERE state = 'started';
     UPDATE agent_assignments SET state = 'interrupted' WHERE state = 'running';
     UPDATE agent_tasks SET state = 'interrupted' WHERE state = 'running';
+    UPDATE turns SET status = 'interrupted' WHERE agent_task_id IS NOT NULL AND status = 'running';
   `)
 }
 
@@ -256,4 +287,6 @@ export function suspendRestoredAgents(db: DatabaseSync, owner: string) {
     ON CONFLICT(owner_id, role) DO UPDATE SET state = excluded.state, until_at = NULL, revision = revision + 1`)
   for (const role of agentRoles) change.run(owner, role, 'revoked')
   change.run(owner, 'system', 'paused')
+  db.prepare(`UPDATE agent_preferences SET config = json_set(config, '$.mode', 'suggest', '$.autoCloud', json('false'), '$.autoWeb', json('false'))
+    WHERE owner_id = ?`).run(owner)
 }

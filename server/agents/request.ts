@@ -1,4 +1,4 @@
-import { agentRoles, type AgentControl, type AgentRequest } from '../../shared/agents.ts'
+import { agentRoles, type AgentControl, type AgentPreferences, type AgentRequest } from '../../shared/agents.ts'
 import { locales, MAX_BUDGET_CENTS, MOCK_MODEL, type Locale } from '../../shared/protocol.ts'
 import { archiveId } from '../../shared/backup.ts'
 import { CoreError } from '../errors.ts'
@@ -6,11 +6,11 @@ import { CoreError } from '../errors.ts'
 export const taskId = (value: unknown): value is string => typeof value === 'string' && archiveId.test(value)
 
 export function readAgentRequest(data: Record<string, unknown>): AgentRequest {
-  const { id, conversation, locale, goal, budgetCents, publicQuery, memory, cloud, models, roleBudgets } = data
+  const { id, conversation, locale, goal, budgetCents, publicQuery, memory, cloud, models, roleBudgets, adaptive } = data
   if (!taskId(id) || !taskId(conversation) || !locales.includes(locale as Locale) ||
     typeof goal !== 'string' || !goal.trim() || goal.length > 3000 || typeof budgetCents !== 'number' ||
     !Number.isInteger(budgetCents) || budgetCents < 0 || budgetCents > MAX_BUDGET_CENTS ||
-    typeof memory !== 'boolean' || typeof cloud !== 'boolean' ||
+    typeof memory !== 'boolean' || typeof cloud !== 'boolean' || (adaptive !== undefined && adaptive !== true) ||
     (publicQuery !== undefined && (typeof publicQuery !== 'string' || !publicQuery.trim() || publicQuery.length > 140)) ||
     (models !== undefined && (!models || typeof models !== 'object' || Array.isArray(models)))) throw new CoreError('invalid_request')
   if (roleBudgets !== undefined && (!roleBudgets || typeof roleBudgets !== 'object' || Array.isArray(roleBudgets))) throw new CoreError('invalid_request')
@@ -26,7 +26,7 @@ export function readAgentRequest(data: Record<string, unknown>): AgentRequest {
     if (typeof model !== 'string' || model.length > 80) throw new CoreError('invalid_request')
     return [role, model]
   })) as AgentRequest['models']
-  return { id, conversation, locale: locale as Locale, goal: goal.trim(), memory, cloud, models: checked, budgetCents, roleBudgets: caps,
+  return { id, conversation, locale: locale as Locale, goal: goal.trim(), memory, cloud, models: checked, budgetCents, roleBudgets: caps, adaptive: adaptive === true ? true : undefined,
     publicQuery: typeof publicQuery === 'string' ? publicQuery.trim() : undefined }
 }
 
@@ -40,4 +40,21 @@ export function readAgentControl(data: Record<string, unknown>): AgentControl {
     return { action, role, hours: typeof hours === 'number' ? hours : undefined }
   }
   throw new CoreError('invalid_request')
+}
+
+export function readAgentPreferences(data: Record<string, unknown>): AgentPreferences {
+  const { mode, strategy, allowTerra, autoCloud, autoWeb, budgetCents, models } = data
+  if ((mode !== 'manual' && mode !== 'suggest' && mode !== 'auto') ||
+    (strategy !== 'manual' && strategy !== 'adaptive') ||
+    typeof allowTerra !== 'boolean' || typeof autoCloud !== 'boolean' || typeof autoWeb !== 'boolean' ||
+    typeof budgetCents !== 'number' || !Number.isInteger(budgetCents) || budgetCents < 0 || budgetCents > MAX_BUDGET_CENTS ||
+    !models || typeof models !== 'object' || Array.isArray(models) ||
+    ((mode === 'auto' || allowTerra || autoCloud || autoWeb) && data.confirmed !== true)) throw new CoreError('invalid_request')
+  const choices = models as Record<string, unknown>
+  const chosen = Object.fromEntries(agentRoles.map((role) => {
+    if (typeof choices[role] !== 'string') throw new CoreError('invalid_request')
+    return [role, choices[role]]
+  })) as AgentPreferences['models']
+  return { mode, strategy, allowTerra, autoCloud: mode === 'auto' && autoCloud,
+    autoWeb: mode === 'auto' && autoWeb, budgetCents, models: chosen }
 }

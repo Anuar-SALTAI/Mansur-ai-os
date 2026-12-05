@@ -1,3 +1,4 @@
+import { AgentTurn } from './ui/AgentTurn'
 import { agentCopy } from './agent-copy'
 import { AgentPanel } from './ui/AgentPanel'
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
@@ -5,7 +6,7 @@ import type { ResearchInput, ResearchSource } from '../shared/internet'
 import { publicResearchPlan, researchIntent, researchLanguage } from '../shared/research-plan'
 import { ApiError } from './api'
 import { MemoryPanel } from './ui/MemoryPanel'
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { canContinue, continuationText, MAX_MESSAGE, MOCK_MODEL, type ErrorCode, type Locale, type Turn } from '../shared/protocol'
 import { copy, errors, statusText } from './i18n'
 import { Scene } from './scene/Scene'
@@ -28,7 +29,7 @@ import type { Transcribed } from '../shared/voice'
 const ReplyMarkdown = lazy(() => import('./ui/ReplyMarkdown'))
 const historyDate = new Intl.DateTimeFormat('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' })
 
-function TurnPair({ turn, locale, onSpeak, onRemember }: { turn: Turn; locale: Locale; onSpeak?: () => void; onRemember?: (source: ResearchSource) => void }) {
+function TurnPair({ turn, locale, onSpeak, onRemember, agent }: { turn: Turn; locale: Locale; onSpeak?: () => void; onRemember?: (source: ResearchSource) => void; agent?: ReactNode }) {
   const t = copy[locale]
   return (
     <div className="mansur-turn">
@@ -45,7 +46,8 @@ function TurnPair({ turn, locale, onSpeak, onRemember }: { turn: Turn; locale: L
         {Boolean(turn.researchSources?.length) && <ResearchSources locale={locale} sources={turn.researchSources ?? []} remember={onRemember} />}
         {turn.status === 'completed' && turn.output && onSpeak && <button className="bl-btn mansur-read-answer"
           type="button" onClick={onSpeak}>{voiceLabels[locale].speak}</button>}
-        {turn.status !== 'completed' && (
+        {agent}
+        {turn.status !== 'completed' && !turn.agentTaskId && (
           <div className="mansur-turn-state">
             {turn.error ? errors[locale][turn.error] : statusText[locale][turn.status]}
           </div>
@@ -62,6 +64,8 @@ export default function App() {
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
+  const [selectedAgent, setSelectedAgent] = useState<string>()
+  const [directGoal, setDirectGoal] = useState<string>()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [memoryPanel, setMemoryPanel] = useState<{ preview?: MemoryPreview; batchId?: string } | null>(null)
   const [memoryError, setMemoryError] = useState<ErrorCode>()
@@ -82,6 +86,19 @@ export default function App() {
   const chat = useChat(locale)
   const t = copy[locale]
   const id = chat.detail?.conversation.id
+  const hasActiveAgent = chat.detail?.turns.some((turn) => turn.agentTaskId && turn.status === 'running')
+  const refreshAgentTurns = chat.refreshAgentTurns
+  useEffect(() => {
+    if (!id || !hasActiveAgent) return
+    let pending = false
+    const check = async () => {
+      if (pending) return
+      pending = true
+      try { await refreshAgentTurns(id) } finally { pending = false }
+    }
+    const timer = setInterval(() => { void check() }, 1000)
+    return () => clearInterval(timer)
+  }, [id, hasActiveAgent, refreshAgentTurns])
   const voice = useVoice(chat.voice, locale, id, chat.newReply, (result) => {
     setDraft(result.text.slice(0, MAX_MESSAGE))
     setVoiceDraft({ session: result.session, originalTranscript: result.text, language: result.languages.length === 1 ? result.languages[0] : undefined })
@@ -296,10 +313,12 @@ export default function App() {
     setCloudConsent(false)
     void chat.send(text, cloud && consentMode === 'per-message' && cloudConsent,
       { voiceSession: voiceDraft?.session, language: voiceDraft?.language, originalTranscript: voiceDraft?.originalTranscript,
+        direct: directGoal === text ? true : undefined,
         memoryReview: id && memoryStoryConversation === id && !voiceDraft ? true : undefined }).then((ok) => {
       if (ok) {
         setVoiceDraft(null)
         setMemoryStoryConversation(undefined)
+        setDirectGoal(undefined)
       }
       else setDraft((current) => current || text)
     })
@@ -388,7 +407,7 @@ export default function App() {
               </nav>
             </Blade>
             <Blade area="chat" title={t.dialog} actions={<>
-              {chat.agents && <button className="bl-btn" onClick={() => { stopHandsFree(); setAgentOpen(true) }}>{agentCopy[locale].title}</button>}
+              {chat.agents && <button className="bl-btn" onClick={() => { stopHandsFree(); setSelectedAgent(undefined); setAgentOpen(true) }}>{agentCopy[locale].title}</button>}
               {id && <button className="bl-btn" disabled={chat.busy || handsFree} onClick={() => setDeleting(true)}>{t.deleteChat}</button>}
             </>}>
               {deleting && id && (
@@ -416,7 +435,12 @@ export default function App() {
                     command: 'remember', title: source.title.slice(0, 100), source: { kind: 'research', url: source.url,
                       retrievedAt: source.retrievedAt, conversationId: turn.conversationId, turnId: turn.id },
                   } }) : undefined}
-                  onSpeak={!turn.memoryIsolated && !handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
+                  agent={(turn.agentProposal || turn.agentTaskId) && chat.agents && chat.settings ? <AgentTurn turn={turn}
+                    locale={locale} settings={chat.settings} client={chat.agents} cloudDialogue={cloud} disabled={chat.busy || Boolean(hasActiveAgent) || handsFree}
+                    onChange={() => void refreshAgentTurns(turn.conversationId)}
+                    details={(task) => { stopHandsFree(); setSelectedAgent(task); setAgentOpen(true) }}
+                    onDirect={(goal) => { setDraft(goal); setDirectGoal(goal); setCloudConsent(false) }} /> : undefined}
+                  onSpeak={(!turn.memoryIsolated || Boolean(turn.agentTaskId)) && !handsFree && voice.canSpeak && !capturing && voice.phase !== 'preparing'
                     ? () => void voice.speak({ conversation: turn.conversationId, turn: turn.id }) : undefined} />)}
                 {active && <TurnPair turn={active} locale={locale} />}
               </div>
@@ -509,7 +533,9 @@ export default function App() {
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
         canUseMemory={chat.detail?.conversation.memoryEnabled === true} limitCents={chat.settings.billing.limits.requestCents}
-        onClose={() => setAgentOpen(false)} />}
+        preferences={chat.settings.agentPreferences} initialTask={selectedAgent}
+        onStarted={() => { if (id) void refreshAgentTurns(id) }}
+        onClose={() => { setAgentOpen(false); if (id) void refreshAgentTurns(id); void chat.refreshSettings() }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         backup={chat.backup} onBackupChange={() => { void chat.refreshSettings() }}
         onInternet={chat.saveInternet}

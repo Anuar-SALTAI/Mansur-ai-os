@@ -26,7 +26,7 @@ import { braveChargeModel, braveTariffVersion } from './internet/tariffs.ts'
 import type { Evidence } from './internet/sources.ts'
 import { systemClock } from './clock.ts'
 
-type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput }
+type TurnInput = { conversationId: string; turnId: string; text: string; locale: Locale; cloudConsent?: boolean; continuedFrom?: string; voiceSession?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput; direct?: boolean }
 type ActiveTurn = Pick<TurnInput, 'conversationId' | 'turnId'> & {
   userId: string
   controller: AbortController
@@ -224,7 +224,7 @@ export class MansurCore {
   settings(principal: Principal): Settings {
     check(principal, 'settings:read')
     const internet = this.#internetSettings(principal.userId)
-    return { models: this.#router.options(), cloud: this.#cloud,
+    return { models: this.#router.options(), cloud: this.#cloud, agentPreferences: this.agents.preferences(principal),
       cloudConsentMode: this.#memory.cloudConsentMode(principal.userId),
       replyProfile: this.#memory.replyProfile(principal.userId), billing: this.#memory.billing.report(principal.userId),
       ...(internet && { internet }) }
@@ -351,7 +351,9 @@ export class MansurCore {
       active.controller.abort()
       return
     }
-    if (!this.#memory.getTurn(conversationId, turnId)) throw new CoreError('not_found')
+    const turn = this.#memory.getTurn(conversationId, turnId)
+    if (!turn) throw new CoreError('not_found')
+    if (turn.agentTaskId && turn.status === 'running') this.agents.control(principal, { action: 'cancel', id: turn.agentTaskId })
   }
 
   async stop() {
@@ -578,12 +580,22 @@ export class MansurCore {
     const conversation = this.#memory.find(principal.userId, conversationId)
     if (!conversation) throw new CoreError('not_found')
     if (this.#memory.getTurn(conversationId, turnId)) throw new CoreError('conflict')
-    if (this.#active) throw new CoreError('busy')
+    if (this.#active || this.agents.isUsing(principal.userId, conversationId)) throw new CoreError('busy')
     const question = continuedFrom ? undefined : memoryQuestion(text)
     const memoryCommand = continuedFrom ? undefined : parseMemoryCommand(text)
     if (!question && !input.handsFree && memoryCommand) throw new CoreError('memory_command')
     const canResearch = !continuedFrom && !input.memoryReview && !question && !memoryCommand
     if (input.research && (!canResearch || input.handsFree)) throw new CoreError('invalid_request')
+    if (canResearch && !input.research && !input.direct) {
+      transportSignal.throwIfAborted()
+      const route = this.agents.routeDialogue(principal, { id: turnId, conversation: conversationId, goal: text, locale,
+        voiceSession, cloudConsent: !input.handsFree && input.cloudConsent })
+      if (route) {
+        await emit({ type: 'started', conversationId, turnId, memoryIsolated: true, ...route })
+        await emit({ type: 'finished', conversationId, turnId, status: 'completed', error: null })
+        return
+      }
+    }
     const internetMode = this.#internet && canResearch ? this.#memory.internetPolicy(principal.userId).mode : 'off'
     const plan = internetMode !== 'off' ? publicResearchPlan(text, input.research?.language ?? researchLanguage(text, locale)) : undefined
     const first = plan?.queries[0]

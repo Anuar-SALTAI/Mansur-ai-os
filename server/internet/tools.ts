@@ -129,7 +129,8 @@ type ResearchResult = { evidence: Evidence[]; budget?: BudgetLimit; gaps: boolea
 
 export async function collectEvidence(input: ResearchInput, provider: InternetProvider, router: ToolRouter,
   authority: Authority, signal: AbortSignal, progress: (value: ResearchProgress) => void,
-  plan?: PublicSearchPlan): Promise<ResearchResult> {
+  plan?: PublicSearchPlan, options: { exclude?: ReadonlySet<string>; searchLimit?: number; readLimit?: number;
+    preferOfficial?: boolean; followup?: boolean } = {}): Promise<ResearchResult> {
   if (input.kind === 'fetch') {
     progress('read')
     const page = await router.run('web.fetch', { target: input.target }, authority, signal)
@@ -137,34 +138,41 @@ export async function collectEvidence(input: ResearchInput, provider: InternetPr
   }
   if (!plan) throw new CoreError('invalid_request')
 
+  const maxReads = options.readLimit ?? readLimit
+  const maxSearches = options.searchLimit ?? 2
   const cached = new Map<string, Evidence>()
-  const pending = new Map<string, { candidate: Evidence; score: number }>()
+  const pending = new Map<string, { candidate: Evidence; score: number; gapSearch: boolean }>()
   const visited = new Set<string>()
   let budget: BudgetLimit | undefined
   let searches = 0
-  const add = (items: readonly Evidence[], curated = false) => {
+  const add = (items: readonly Evidence[], curated = false, gapSearch = false) => {
     for (const candidate of items) {
-      if (visited.has(candidate.source.url)) continue
+      if (visited.has(candidate.source.url) || options.exclude?.has(candidate.source.url)) continue
       const score = relevance(candidate, plan, curated)
-      if (!score || (pending.get(candidate.source.url)?.score ?? 0) >= score) continue
-      pending.set(candidate.source.url, { candidate, score })
+      const current = pending.get(candidate.source.url)
+      if (!score || (current && ((current.gapSearch && !gapSearch) || (current.gapSearch === gapSearch && current.score >= score)))) continue
+      pending.set(candidate.source.url, { candidate, score, gapSearch })
     }
   }
   const chosen = () => [...cached.values()].sort((left, right) =>
-    Number(right.source.read) - Number(left.source.read) || relevance(right, plan) - relevance(left, plan)).slice(0, sourceLimit)
+    Number(right.source.read) - Number(left.source.read) ||
+    (options.preferOfficial ? Number(right.source.official) - Number(left.source.official) : 0) || relevance(right, plan) - relevance(left, plan)).slice(0, sourceLimit)
   const follow = async (maxReads: number) => {
     if (!pending.size || sufficientEvidence(chosen(), plan)) return
     progress('read')
     while (pending.size && visited.size < maxReads) {
       signal.throwIfAborted()
-      const next = [...pending.values()].sort((left, right) => right.score - left.score)[0].candidate
+      const next = [...pending.values()].sort((left, right) =>
+        Number(right.gapSearch) - Number(left.gapSearch) || right.score - left.score)[0].candidate
       pending.delete(next.source.url)
       visited.add(next.source.url)
       try {
         const page = await router.run('web.fetch', { target: next.source.url, hint: next, plan }, authority, signal)
         if (page?.links) add(page.links)
         const result = page ?? next
-        if (relevance(result, plan)) cached.set(result.source.url, result)
+        const bodyRelevant = !options.preferOfficial || !result.source.read ||
+          Boolean(relevance({ source: { ...result.source, title: '' }, text: result.text }, plan))
+        if (bodyRelevant && !options.exclude?.has(result.source.url) && relevance(result, plan)) cached.set(result.source.url, result)
       } catch (error) {
         signal.throwIfAborted()
         if (error instanceof CoreError && error.code === 'internet_consent') throw error
@@ -180,10 +188,10 @@ export async function collectEvidence(input: ResearchInput, provider: InternetPr
   add(preferred, true)
   // Recognized subjects can be answered directly from public publishers,
   // including the free tier. Uncovered terms continue to the chosen index.
-  if (preferred.length && (plan.scoped || plan.official)) await follow(3)
+  if (!options.followup && preferred.length && (plan.scoped || plan.official || options.preferOfficial)) await follow(Math.min(3, maxReads))
   for (const query of plan.queries) {
-    if (sufficientEvidence(chosen(), plan) || visited.size >= readLimit) break
-    if (searches >= 2) break
+    if (sufficientEvidence(chosen(), plan) || visited.size >= maxReads) break
+    if (searches >= maxSearches) break
     if (visited.size || searches > 0) progress('search')
     const iteration = searches++
     const target = iteration && plan.scoped
@@ -203,10 +211,10 @@ export async function collectEvidence(input: ResearchInput, provider: InternetPr
       if (!cached.size && !pending.size && searches === plan.queries.length) throw error
       hits = []
     }
-    add(hits)
-    await follow(searches === 1 && plan.queries.length > 1 ? readLimit - 2 : readLimit)
+    add(hits, false, options.followup === true)
+    await follow(searches === 1 && plan.queries.length > 1 && maxSearches > 1 ? maxReads - 2 : maxReads)
   }
-  await follow(readLimit)
+  await follow(maxReads)
   const evidence = chosen()
   return { evidence, budget, gaps: !sufficientEvidence(evidence, plan) }
 }

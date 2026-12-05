@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan,
+import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan, type AgentPreferences,
   type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
-import { researchLink, type InternetProvider } from '../../shared/internet.ts'
+import { researchLink, searchLanguages, type InternetProvider } from '../../shared/internet.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
+import { coordinationIntent } from '../../shared/coordination.ts'
 import { MOCK_MODEL, type ErrorCode, type Usage } from '../../shared/protocol.ts'
-import { researchLanguage, reviewedResearchPlan } from '../../shared/research-plan.ts'
+import { followupFocus, followupPublicPlan, publicResearchPlan, researchLanguage, reviewedResearchPlan, type PublicSearchPlan } from '../../shared/research-plan.ts'
 import { permits, type Principal } from '../access.ts'
 import type { Settlement } from '../billing.ts'
 import { systemClock } from '../clock.ts'
@@ -15,17 +16,19 @@ import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { isProviderRequestId, ProviderError, type ModelRequest } from '../providers/model.ts'
 import type { ModelRouter } from '../providers/router.ts'
-import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from '../tariffs.ts'
-import { readAgentControl, readAgentRequest, taskId } from './request.ts'
+import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, NANOS_PER_CENT, outputTokenLimit, usageCost } from '../tariffs.ts'
+import { readAgentControl, readAgentPreferences, readAgentRequest, taskId } from './request.ts'
 import { agentChargeGroup } from './store.ts'
-import { analysisText, roleInstructions, usableText, verifiedClaims } from './roles.ts'
+import { analysisText, checkArithmetic, reportText, roleInstructions, usableText, verifiedClaims } from './roles.ts'
 
 import { phaseOutputTokens, readStage, stageFormat } from './schema.ts'
 
 const limit = 24
+const luna = 'gpt-6-luna'
+const terra = 'gpt-6.1-terra'
 const maxProviderText = 14_000
 type Job = { owner: string; request: AgentRequest; generation: Record<AgentRole, number>; controller: AbortController;
-  signal: AbortSignal; deadline: AbortSignal; provider?: InternetProvider; operations: number; finished: Promise<void> }
+  signal: AbortSignal; deadline: AbortSignal; group: string; provider?: InternetProvider; operations: number; finished: Promise<void> }
 type Assignment<P extends AgentPhase = AgentPhase> = { role: AgentRole; phase: P; id: string }
 
 async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
@@ -40,6 +43,8 @@ async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
 function failure(error: unknown): ErrorCode {
   return error instanceof CoreError || error instanceof ProviderError ? error.code : 'server_error'
 }
+
+type ChatTask = Pick<AgentRequest, 'id' | 'conversation' | 'locale' | 'goal'> & { voiceSession?: string; cloudConsent?: boolean }
 
 export class MasterAgent {
   readonly #memory: Memory
@@ -69,6 +74,77 @@ export class MasterAgent {
       active: store.active(owner), tasks: store.recent(owner) }
   }
 
+  preferences(principal: Principal) {
+    return this.#memory.agents.preferences(this.#principal(principal))
+  }
+
+  savePreferences(principal: Principal, values: Record<string, unknown>) {
+    const owner = this.#principal(principal, true)
+    const settings = readAgentPreferences(values)
+    if (Object.values(settings.models).some((id) => !this.#models.get(id))) throw new CoreError('model_not_allowed')
+    if (settings.budgetCents > this.#memory.billing.report(owner).limits.requestCents) throw new CoreError('budget_limit')
+    if (this.#active?.owner === owner) this.#active.controller.abort()
+    return this.#memory.agents.setPreferences(owner, settings)
+  }
+
+  #modelsFor(owner: string, settings: AgentPreferences, goal: string, group?: string) {
+    const models = { ...settings.models }
+    const rate = currentTariff(terra, Date.now())
+    if (settings.strategy === 'adaptive' && settings.allowTerra && models.master === luna &&
+      coordinationIntent(goal) === 'agents' && rate && this.#models.get(terra)?.client) {
+      // Reserve room for one heavier synthesis plus the bounded Luna stages.
+      // The exact token count is still checked atomically before each call.
+      const other = currentTariff(luna, Date.now())
+      const allowance = this.#memory.billing.allowances(owner, Date.now(), group)
+      const estimated = maximumCost(rate, 4000, phaseOutputTokens.plan + phaseOutputTokens.report) +
+        (other ? maximumCost(other, 8000, phaseOutputTokens.plan + 2 * (phaseOutputTokens.research + phaseOutputTokens.review)) : Infinity)
+      if (estimated <= Math.min(settings.budgetCents * NANOS_PER_CENT, allowance.request, allowance.day, allowance.month)) models.master = terra
+    }
+    return models
+  }
+
+  #fromChat(owner: string, input: ChatTask, settings: AgentPreferences, cloud: boolean, web: boolean) {
+    const plan = web && this.#memory.internetPolicy(owner).mode !== 'off' ?
+      publicResearchPlan(input.goal, researchLanguage(input.goal, input.locale)) : undefined
+    return { ...input, models: settings.models, adaptive: settings.strategy === 'adaptive' ? true : undefined, budgetCents: settings.budgetCents, memory: false, cloud, publicQuery: plan?.queries[0]?.target }
+  }
+
+  routeDialogue(principal: Principal, input: ChatTask) {
+    const owner = this.#principal(principal, true)
+    const prefs = this.#memory.agents.preferences(owner)
+    if (prefs.mode === 'manual' || input.goal.length > 3000 || this.#memory.agents.halted(owner)) return
+    const intent = coordinationIntent(input.goal)
+    if (intent !== 'agents' && intent !== 'analysis') return
+    if (prefs.mode === 'auto' && intent === 'agents') {
+      const automatic = this.#fromChat(owner, input, prefs, prefs.autoCloud, prefs.autoWeb && this.#memory.internetPolicy(owner).mode === 'auto')
+      try {
+        if (Object.values(automatic.models).some((model) => model !== MOCK_MODEL)) {
+          if (!prefs.autoCloud) throw new CoreError('cloud_consent')
+          this.#memory.requireCloudConsent(owner, input.conversation, input.cloudConsent === true)
+        }
+        if (prefs.autoWeb && this.#memory.internetPolicy(owner).mode === 'confirm' &&
+          publicResearchPlan(input.goal, researchLanguage(input.goal, input.locale))) throw new CoreError('internet_consent')
+        this.start(principal, automatic, input.voiceSession)
+        return { agentTaskId: input.id }
+      } catch (error) {
+        if (!(error instanceof CoreError) || !['cloud_consent', 'cloud_disabled', 'budget_limit', 'forbidden', 'internet_off', 'internet_consent', 'memory_secret', 'busy'].includes(error.code)) throw error
+      }
+    }
+    this.#memory.proposeAgentTurn(owner, input.conversation, input.id, input.goal, input.locale, input.voiceSession)
+    return { agentProposal: true as const }
+  }
+
+  acceptProposal(principal: Principal, values: Record<string, unknown>) {
+    const owner = this.#principal(principal, true)
+    const { id, conversation, locale, cloud, web } = values
+    if (!taskId(id) || !taskId(conversation) || (locale !== 'kk' && locale !== 'ru') || typeof cloud !== 'boolean' ||
+      typeof web !== 'boolean' || !this.#memory.find(owner, conversation)) throw new CoreError('invalid_request')
+    const turn = this.#memory.getTurn(conversation, id)
+    if (!turn?.agentProposal && !turn?.agentTaskId) throw new CoreError('not_found')
+    const preferences = this.#memory.agents.preferences(owner)
+    return this.start(principal, this.#fromChat(owner, { id, conversation, locale, goal: turn.input }, preferences, cloud, web))
+  }
+
   detail(principal: Principal, id: string): AgentTask {
     const owner = this.#principal(principal)
     if (!taskId(id)) throw new CoreError('invalid_request')
@@ -85,10 +161,15 @@ export class MasterAgent {
     return task
   }
 
-  start(principal: Principal, data: Record<string, unknown>) {
+  start(principal: Principal, data: Record<string, unknown>, voiceSession?: string) {
     const owner = this.#principal(principal, true)
-    const request = readAgentRequest(data)
+    const requested = readAgentRequest(data)
     const store = this.#memory.agents
+    const prefs = store.preferences(owner)
+    const group = voiceSession ?? this.#memory.agentVoiceGroup(requested.conversation, requested.id) ?? agentChargeGroup(requested.id)
+    const request = requested.adaptive && prefs.strategy === 'adaptive' ? {
+      ...requested, models: this.#modelsFor(owner, { ...prefs, models: requested.models, budgetCents: requested.budgetCents }, requested.goal, group),
+    } : requested
     const existing = store.row(owner, request.id)
     if (existing) {
       if (existing.goal !== request.goal || existing.conversation !== request.conversation) throw new CoreError('conflict')
@@ -120,10 +201,12 @@ export class MasterAgent {
       store.audit(owner, null, null, 'task', 'blocked')
       throw new CoreError('forbidden')
     }
-    store.create(owner, request)
+    store.create(owner, request, () =>
+      this.#memory.writeAgentTurn(owner, request.conversation, request.id, request.goal, request.locale, false, voiceSession))
     const controller = new AbortController()
     const deadline = AbortSignal.timeout(this.#timeout)
     const job: Job = { owner, request, generation, controller, deadline, signal: AbortSignal.any([controller.signal, deadline]),
+      group,
       provider: request.publicQuery ? policy.provider : undefined, operations: 0, finished: Promise.resolve() }
     this.#active = job
     job.finished = Promise.resolve().then(() => this.#run(job)).finally(() => { this.#active = undefined })
@@ -218,7 +301,7 @@ export class MasterAgent {
         const tariff = currentTariff(route.id, now)
         if (!tariff) throw new CoreError('price_unknown')
         const floor = maximumCost(tariff, 0, maxOutputTokens)
-        this.#memory.billing.check(owner, floor, now, agentChargeGroup(request.id))
+        this.#memory.billing.check(owner, floor, now, job.group)
         const task = store.row(owner, request.id)
         if (!task) throw new CoreError('not_found')
         store.checkBudget(owner, task, role, 'model', floor)
@@ -231,7 +314,7 @@ export class MasterAgent {
         if (output < 16) throw new CoreError('invalid_request')
         quote = { tariff, count, output }
         const charge = store.reserve(owner, request.id, id, role, operation, 'model',
-          { model: route.id, tariffVersion: tariff.version, maxNanos: maximumCost(tariff, count, output), openedAt: Date.now() })
+          { model: route.id, tariffVersion: tariff.version, maxNanos: maximumCost(tariff, count, output), openedAt: Date.now(), group: job.group })
         settlement = 'unconfirmed'
         accounting = { clientRequestId: charge, onRequestId: (key) => {
           if (!signal.aborted && isProviderRequestId(key)) {
@@ -302,7 +385,16 @@ export class MasterAgent {
     }
   }
 
-  async #evidence(job: Job, assignment: Assignment, plan: AgentPlan) {
+  #publicPlan(request: AgentRequest): PublicSearchPlan | undefined {
+    if (!request.publicQuery) return
+    const language = researchLanguage(request.publicQuery, request.locale)
+    const projected = publicResearchPlan(request.goal, language)
+    return projected?.queries[0].target === request.publicQuery ? projected :
+      reviewedResearchPlan(request.publicQuery, language, request.publicQuery)
+  }
+
+  async #evidence(job: Job, assignment: Assignment, plan: AgentPlan,
+    followup?: { plan: PublicSearchPlan; earlier: readonly AgentEvidence[] }) {
     const { owner, request, provider, signal } = job
     const { role, id } = assignment
     const store = this.#memory.agents
@@ -332,7 +424,7 @@ export class MasterAgent {
       const rate = tools.rate(provider)
       if (!rate) return
       store.reserve(owner, request.id, id, role, operation.id, 'web.search',
-        { model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now() })
+        { model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(), group: job.group })
       operation.rate = rate
     })
     const authority = { grants: new Set<ToolName>([...(web ? ['web.search', 'web.fetch'] as const : []),
@@ -353,17 +445,19 @@ export class MasterAgent {
       store.recordMemories(request.id, id, memories)
     }
     if (web && provider && request.publicQuery) {
-      const query = request.publicQuery
-      const language = researchLanguage(query, request.locale)
-      const result = await collectEvidence({ kind: 'search', target: query, language, confirmed: true }, provider,
-        router, authority, signal, () => {}, reviewedResearchPlan(query, language, query))
+      const searchPlan = followup?.plan ?? this.#publicPlan(request)
+      if (!searchPlan) throw new CoreError('invalid_request')
+      const first = searchPlan.queries[0]
+      const result = await collectEvidence({ kind: 'search', confirmed: true, ...first }, provider, router, authority, signal, () => {},
+        searchPlan, { preferOfficial: true, ...(followup && { followup: true, readLimit: 3, searchLimit: 1,
+          exclude: new Set(followup.earlier.map(({ source }) => source.url)) }) })
       gaps = result.gaps
       for (const { source, text } of result.evidence) {
         const url = researchLink(source.url)
         if (!url) continue
         try { assertNoMemorySecrets(decodeURIComponent(url.href)) } catch { continue }
         const excerpt = source.read ? usableText(text, 1600) : ''
-        evidence.push({ id: evidence.length + 1, source: { ...source, url: url.href,
+        evidence.push({ id: (followup?.earlier.length ?? 0) + evidence.length + 1, source: { ...source, url: url.href,
           title: usableText(source.title, 180) || url.hostname, read: Boolean(excerpt) }, text: excerpt })
       }
       store.recordEvidence(request.id, id, evidence)
@@ -371,13 +465,18 @@ export class MasterAgent {
     return { evidence, gaps: gaps || !evidence.some(({ source }) => source.read), hasMemory: memories.length > 0 }
   }
 
-  async #review(job: Job, candidates: { accepted: AgentClaim[]; rejected: number }, evidence: AgentEvidence[], gaps: boolean) {
+  async #review(job: Job, candidates: { accepted: AgentClaim[]; rejected: number }, evidence: AgentEvidence[], gaps: boolean, completedFollowup?: AgentReview['followup']) {
     return this.#assignment(job, 'reviewer', 'review', async (assignment): Promise<AgentReview> => {
       const answer = await this.#model(job, assignment, { goal: job.request.goal, evidence, claims: candidates.accepted, gaps })
       const accepted = candidates.accepted.filter((_, index) => !answer.reject.includes(index))
+      const focus = followupFocus.find((item) => item === answer.followup?.focus)
+      const language = searchLanguages.find((item) => item === answer.followup?.language)
+      const reason = usableText(answer.followup?.reason, 280)
+      const arithmetic = answer.calculation ? checkArithmetic(answer.calculation, accepted) : undefined
       return { accepted, rejected: candidates.rejected + candidates.accepted.length - accepted.length,
         concerns: usableText(answer.concerns, 600), disputed: answer.disputed === true,
-        insufficient: gaps || !accepted.length || answer.insufficient === true }
+        followup: completedFollowup ?? (focus && language && reason ? { focus, language, reason } : undefined), arithmetic,
+        insufficient: gaps || !accepted.length || answer.insufficient === true || Boolean(completedFollowup && focus && reason) || arithmetic === 'incorrect' || arithmetic === 'unsupported' }
     })
   }
 
@@ -385,7 +484,7 @@ export class MasterAgent {
     const { request, owner } = job
     const store = this.#memory.agents
     const kk = request.locale === 'kk'
-    let state: TaskState = 'completed'
+    let state: Exclude<TaskState, 'running'> = 'completed'
     let error: ErrorCode | undefined
     try {
       const plan = await this.#assignment(job, 'master', 'plan', async (assignment): Promise<AgentPlan> => {
@@ -410,19 +509,36 @@ export class MasterAgent {
         return verifiedClaims(data.claims, evidence)
       })
       let review = await this.#review(job, candidates, evidence, gaps)
-      if ((review.rejected || review.disputed || review.insufficient) && evidence.some(({ source }) => source.read)) {
+      const basePlan = plan.web ? this.#publicPlan(request) : undefined
+      if (review.followup || ((review.rejected || review.disputed || review.insufficient) && evidence.some(({ source }) => source.read))) {
+        let completedFollowup: AgentReview['followup']
         const refined = await this.#assignment(job, 'researcher', 'refine', async (assignment) => {
+          if (basePlan && review.followup) {
+            const { focus, language } = review.followup
+            const planForGap = [language, ...searchLanguages.filter((item) => item !== language)]
+              .map((variant) => followupPublicPlan(basePlan, focus, variant))
+              .find(({ queries: [next] }) => !basePlan.queries.some((previous) =>
+                previous.target === next.target && previous.language === next.language))
+            if (planForGap) {
+              const additional = await this.#evidence(job, assignment, { ...plan, memory: false },
+                { plan: planForGap, earlier: evidence })
+              completedFollowup = { ...review.followup, language: planForGap.language }
+              evidence = [...evidence, ...additional.evidence]
+              gaps = gaps && additional.gaps
+            }
+          }
           const data = await this.#model(job, assignment, { goal: request.goal, evidence, review, gaps })
           return verifiedClaims(data.claims, evidence)
         })
-        review = await this.#review(job, { ...refined, rejected: refined.rejected + review.rejected }, evidence, gaps)
+        const accepted = completedFollowup ? verifiedClaims([...refined.accepted, ...review.accepted], evidence).accepted : refined.accepted
+        review = await this.#review(job, { accepted, rejected: refined.rejected + review.rejected }, evidence, gaps, completedFollowup)
       }
       await this.#assignment(job, 'master', 'report', async (assignment): Promise<AgentReport> => {
         const model = await this.#model(job, assignment, { goal: request.goal,
           claims: review.accepted.map(({ id, quote }, index) => ({ ref: index + 1, id, quote })),
           sources: evidence.filter(({ id }) => review.accepted.some((claim) => claim.id === id))
             .map(({ id, source: { title, official, publishedAt, retrievedAt } }) => ({ id, title, official, publishedAt, retrievedAt })),
-          gaps: review.insufficient, disputed: review.disputed, review: review.concerns })
+          gaps: review.insufficient, disputed: review.disputed, review: review.concerns, arithmetic: review.arithmetic, searchProvider: job.provider ?? null, sourceCount: evidence.length })
         const { order } = model
         const rank = (claim: AgentClaim) => order.includes(claim.id) ? order.indexOf(claim.id) : order.length
         const claims = [...review.accepted].sort((a, b) => rank(a) - rank(b))
@@ -448,6 +564,13 @@ export class MasterAgent {
     } catch (problem) {
       state = job.controller.signal.aborted ? 'cancelled' : 'failed'
       error = job.deadline.aborted ? 'timeout' : state === 'cancelled' ? undefined : failure(problem)
-    } finally { store.end(owner, request.id, state, error) }
+    } finally {
+      const task = store.detail(owner, request.id)
+      const report = state === 'completed' ? task?.report : undefined
+      store.end(owner, request.id, state, error, () => {
+        this.#memory.finishAgentTurn(request.conversation, request.id, state,
+          report ? reportText(report, request.locale) : '', report ? task?.evidence.map(({ source }) => source) ?? [] : [])
+      })
+    }
   }
 }

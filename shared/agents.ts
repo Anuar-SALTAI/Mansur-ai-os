@@ -3,7 +3,7 @@ import type { ErrorCode, Locale, ModelOption } from './protocol.ts'
 
 export const agentRoles = ['master', 'researcher', 'reviewer'] as const
 export type AgentRole = typeof agentRoles[number]
-export const agentVersions: Record<AgentRole, string> = { master: '0.6.0', researcher: '0.6.0', reviewer: '0.6.0' }
+export const agentVersions: Record<AgentRole, string> = { master: '0.6.1', researcher: '0.6.1', reviewer: '0.6.1' }
 export type AgentState = 'active' | 'paused' | 'revoked' | 'expired'
 export type TaskState = 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted'
 export type AgentPhase = 'plan' | 'research' | 'review' | 'refine' | 'report'
@@ -11,7 +11,10 @@ export type AgentCard = { id: AgentRole; version: string; state: AgentState; unt
 export type AgentPlan = { summary: string; web: boolean; memory: boolean; needsOwner: boolean; newRole?: string }
 export type AgentEvidence = { id: number; source: ResearchSource; text: string }
 export type AgentClaim = { id: number; quote: string }
-export type AgentReview = { accepted: AgentClaim[]; rejected: number; concerns: string; disputed: boolean; insufficient: boolean }
+export type AgentReview = { accepted: AgentClaim[]; rejected: number; concerns: string; disputed: boolean; insufficient: boolean
+  followup?: { reason: string; focus: import('./research-plan.ts').FollowupFocus; language: import('./internet.ts').SearchLanguage }
+  arithmetic?: 'verified' | 'incorrect' | 'unsupported'
+}
 export type AgentFinding = { heading: string; detail: string; refs: number[] }
 export type AgentReport = { summary: string; claims: AgentClaim[]; insufficient: boolean; needsOwner: boolean; recommendation?: string; newRole?: string; findings?: AgentFinding[]; steps?: string[]; risks?: string[] }
 export type AgentCost = { spent: number; held: number }
@@ -40,6 +43,21 @@ export type AgentTask = { id: string; conversation: string; goal: string; state:
 export type AgentView = { halted: boolean; roles: AgentCard[]; models: ModelOption[]; active?: string; ownerCost: AgentCost;
   tasks: Pick<AgentTask, 'id' | 'goal' | 'state' | 'createdAt'>[] }
 export type AgentRequest = { id: string; conversation: string; goal: string; locale: Locale; publicQuery?: string;
-  memory: boolean; cloud: boolean; models: Record<AgentRole, string>; budgetCents: number; roleBudgets?: Partial<Record<AgentRole, number>> }
+  memory: boolean; cloud: boolean; models: Record<AgentRole, string>; budgetCents: number; adaptive?: true; roleBudgets?: Partial<Record<AgentRole, number>> }
 export type AgentControl = { action: 'stop' | 'resume' } | { action: 'cancel'; id: string }
   | { action: 'activate' | 'pause' | 'revoke'; role: AgentRole; hours?: number }
+
+export type AgentPreferences = {
+  mode: 'manual' | 'suggest' | 'auto'
+  strategy: 'manual' | 'adaptive'
+  models: Record<AgentRole, string>
+  allowTerra: boolean
+  autoCloud: boolean
+  autoWeb: boolean
+  budgetCents: number
+}
+export const defaultAgentPreferences: AgentPreferences = {
+  mode: 'suggest', strategy: 'manual', models: { master: 'mock', researcher: 'mock', reviewer: 'mock' },
+  allowTerra: false, autoCloud: false, autoWeb: false, budgetCents: 0,
+}
+export type AgentTurnProgress = { phase?: AgentPhase; role?: AgentRole; cost: AgentCost; error?: ErrorCode }

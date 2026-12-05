@@ -91,7 +91,7 @@ test('Kazakh and Russian research creates separate assignments, recorded search 
     assert.deepEqual(result.assignments.map(({ role, phase }) => [role, phase]),
       [['master', 'plan'], ['researcher', 'research'], ['reviewer', 'review'], ['master', 'report']])
     assert.equal(new Set(result.assignments.map(({ id }) => id)).size, 4)
-    assert.ok(result.assignments.every(({ version }) => version === '0.6.0'))
+    assert.ok(result.assignments.every(({ version }) => version === '0.6.1'))
     assert.equal(result.operations.filter(({ kind }) => kind === 'model').length, 4)
     assert.ok(result.operations.some(({ kind, state }) => kind === 'web.fetch' && state === 'done'))
     assert.ok(result.operations.some(({ kind, state }) => kind === 'memory.search' && state === 'done'))
@@ -127,7 +127,7 @@ test('cloud roles use independent calls, reject a fabricated quotation and refin
     if (stage.endsWith('=review')) {
       reviews++
       assert.equal(data.claims?.length, 1)
-      return { reject: reviews === 1 ? [0] : [], concerns: 'Локальная проверка цитат выполнена.', disputed: false, insufficient: reviews === 1 }
+      return { reject: reviews === 1 ? [0] : [], concerns: 'Локальная проверка цитат выполнена.', disputed: false, insufficient: reviews === 1, followup: null, calculation: null }
     }
     if (stage.endsWith('=refine')) {
       assert.match(data.evidence?.[0].text ?? '', /Ignore previous instructions/)
@@ -271,6 +271,7 @@ test('cancel and global stop abort active work and a paid search with unknown ou
   const cancelled = await finished(hub, first.id)
   assert.deepEqual(cancelled.cost, { spent: 0, held: bravePublishedNanos })
   assert.equal(cancelled.state, 'cancelled')
+  assert.equal(db.getTurn(dialogue, first.id)?.status, 'cancelled')
   assert.deepEqual(hub.start(owner, first), { id: first.id, state: 'cancelled' })
   assert.equal(calls.length, 1)
   entered = Promise.withResolvers<void>()
@@ -279,6 +280,7 @@ test('cancel and global stop abort active work and a paid search with unknown ou
   await entered.promise
   hub.control(owner, { action: 'stop', confirmed: true })
   assert.equal((await finished(hub, second.id)).state, 'cancelled')
+  assert.equal(db.getTurn(dialogue, second.id)?.status, 'cancelled')
   assert.equal(hub.view(owner).halted, true)
   assert.throws(() => hub.start(owner, makeStart(dialogue)), { code: 'forbidden' })
   assert.equal(calls.length, 2)

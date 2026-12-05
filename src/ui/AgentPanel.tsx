@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { agentRoles, type AgentControl, type AgentCost, type AgentRequest, type AgentTask, type AgentView } from '../../shared/agents'
+import { agentRoles, defaultAgentPreferences, type AgentPreferences, type AgentControl, type AgentCost, type AgentRequest, type AgentTask, type AgentView } from '../../shared/agents'
 import { researchLink } from '../../shared/internet'
 import { publicResearchPlan, researchLanguage } from '../../shared/research-plan'
 import { MOCK_MODEL, type ErrorCode, type Locale } from '../../shared/protocol'
@@ -9,22 +9,24 @@ import { errors } from '../i18n'
 
 type Client = ReturnType<typeof conversationApi>['agents']
 
-export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, onClose }: {
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose }: {
   locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
-  canUseMemory: boolean; limitCents: number; onClose: () => void
+  canUseMemory: boolean; limitCents: number; preferences?: AgentPreferences; initialTask?: string; onStarted?: () => void; onClose: () => void
 }) {
   const t = agentCopy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
   const attempt = useRef<{ key: string; id: string }>(undefined)
   const [view, setView] = useState<AgentView>()
   const [task, setTask] = useState<AgentTask>()
-  const [selected, setSelected] = useState('')
+  const [selected, setSelected] = useState(initialTask ?? '')
   const [goal, setGoal] = useState(initialGoal.slice(0, 3000))
   const [query, setQuery] = useState('')
   const [memory, setMemory] = useState(false)
   const [cloud, setCloud] = useState(false)
-  const [models, setModels] = useState<AgentRequest['models']>({ master: MOCK_MODEL, researcher: MOCK_MODEL, reviewer: MOCK_MODEL })
-  const [cents, setCents] = useState(0)
+  const [policy, setPolicy] = useState(preferences ?? defaultAgentPreferences)
+  const [approved, setApproved] = useState(false)
+  const [models, setModels] = useState<AgentRequest['models']>(preferences?.models ?? defaultAgentPreferences.models)
+  const [cents, setCents] = useState(preferences?.budgetCents ?? 0)
   const [hours, setHours] = useState('')
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<ErrorCode>()
@@ -64,6 +66,10 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const money = ({ spent, held }: AgentCost) => t.costs + ' ' + number.format(spent / 1e9) + ' USD · ' + t.held + ' ' + number.format(held / 1e9) + ' USD'
   const taskError = (code: ErrorCode) => code === 'output_token_limit' ? t.agentTokenLimit :
     code === 'response_limit' ? t.agentTextLimit : errors[locale][code]
+  const savePolicy = () => void run(async () => {
+    setPolicy(await client.preferences({ ...policy, models, budgetCents: cents }, approved))
+    setApproved(false)
+  })
   const enabled = Boolean(view && !view.halted && !view.active && !busy && conversation && goal.trim() &&
     (!hasCloud || cloud && cents > 0 && cloudDialogue) && Number.isInteger(cents) && cents >= 0 && cents <= limitCents &&
     view.roles.every((role) => role.state === 'active'))
@@ -99,6 +105,32 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
         {view?.active && <button type="button" className="bl-btn" disabled={busy}
           onClick={() => { if (view.active) control({ action: 'cancel', id: view.active }) }}>{t.cancel}</button>}
       </section>
+      <details><summary>{t.preferences}</summary>
+      {agentRoles.map((role) => <label key={role}>{t[role]}
+        <select aria-label={t.preferences + ' · ' + t[role]} value={models[role]}
+          onChange={(event) => setModels({ ...models, [role]: event.target.value })}>
+          {view?.models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
+        </select>
+      </label>)}
+      <label>{t.budget}<input aria-label={t.preferences + ' · ' + t.budget} type="number" min={0} max={limitCents} step={1}
+        value={cents} onChange={(event) => setCents(Number(event.target.value))} /></label>
+      <label>{t.mode}<select aria-label={t.mode} value={policy.mode}
+        onChange={(event) => setPolicy({ ...policy, mode: event.target.value as AgentPreferences['mode'] })}>
+        <option value="manual">{t.manual}</option><option value="suggest">{t.suggestAgents}</option><option value="auto">{t.auto}</option>
+      </select></label>
+      <label>{t.strategy}<select aria-label={t.strategy} value={policy.strategy}
+        onChange={(event) => setPolicy({ ...policy, strategy: event.target.value as AgentPreferences['strategy'] })}>
+        <option value="manual">{t.manual}</option><option value="adaptive">{t.adaptive}</option>
+      </select></label>
+      {policy.strategy === 'adaptive' && <label><input type="checkbox" checked={policy.allowTerra}
+        onChange={(event) => setPolicy({ ...policy, allowTerra: event.target.checked })} /> {t.allowTerra}</label>}
+      {policy.mode === 'auto' && <>
+        <label><input type="checkbox" checked={policy.autoCloud} onChange={(event) => setPolicy({ ...policy, autoCloud: event.target.checked })} /> {t.autoCloud}</label>
+        <label><input type="checkbox" checked={policy.autoWeb} onChange={(event) => setPolicy({ ...policy, autoWeb: event.target.checked })} /> {t.autoWeb}</label>
+      </>}
+      <label><input type="checkbox" checked={approved} onChange={(event) => setApproved(event.target.checked)} /> {t.approvePrefs}</label>
+      <button className="bl-btn" type="button" onClick={savePolicy} disabled={busy || !approved}>{t.savePreferences}</button>
+    </details>
       <details open={!task}>
         <summary>{t.newTask}</summary>
         {!conversation ? <p>{t.openDialogue}</p> : <form onSubmit={(event) => {
@@ -106,11 +138,12 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           if (!enabled || !conversation) return
           void run(async () => {
             const payload = { conversation, goal, locale, publicQuery: internet ? query.trim() || undefined : undefined,
-              memory: canUseMemory && memory, cloud, models, budgetCents: cents }
+              memory: canUseMemory && memory, cloud, models, budgetCents: cents, adaptive: policy.strategy === 'adaptive' ? true as const : undefined }
             const key = JSON.stringify(payload)
             if (attempt.current?.key !== key) attempt.current = { key, id: globalThis.crypto.randomUUID() }
             const result = await client.start({ ...payload, id: attempt.current.id })
             setSelected(result.id)
+            onStarted?.()
             setTask(await client.detail(result.id))
             attempt.current = undefined
           })
@@ -172,6 +205,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           <p>{t.unsupported} · {task.review.rejected}</p>
           {task.review.concerns && <p>{task.review.concerns}</p>}
           {task.review.disputed && <p>{t.disputed}</p>}
+          {task.review.followup && <p>{t.followup} · {task.review.followup.reason}</p>}
+          {task.review.arithmetic && <p>{t.arithmetic} · {t[task.review.arithmetic === 'unsupported' ? 'unsupportedCalc' : task.review.arithmetic]}</p>}
         </div>}
         {task.report && <div><h3>{t.report}</h3><p>{task.report.summary}</p>
           {task.report.insufficient && <p>{t.insufficient}</p>}

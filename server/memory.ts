@@ -9,7 +9,7 @@ import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import type { InternetMode, InternetProvider, ResearchSource } from '../shared/internet.ts'
 import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
-import { AgentStore, agentDiagnosticsMigration, agentMigration, interruptAgentWork } from './agents/store.ts'
+import { AgentStore, agentChargeGroup, agentDiagnosticsMigration, agentMigration, coordinationMigration, interruptAgentWork } from './agents/store.ts'
 
 const migrations = [
   `CREATE TABLE conversations (
@@ -73,6 +73,7 @@ const migrations = [
   );`,
   agentMigration,
   agentDiagnosticsMigration,
+  coordinationMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -89,10 +90,10 @@ type ConversationRow = Omit<Conversation, 'cloudTextAllowed' | 'memoryEnabled'> 
 function savedConversation(row: ConversationRow): Conversation {
   return { ...row, cloudTextAllowed: row.cloudTextAllowed === 1, memoryEnabled: row.memoryEnabled === 1 }
 }
-const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated, research_sources AS sources'
-type TurnRow = Omit<Turn, 'memoryIsolated' | 'researchSources'> & { isolated: number; sources: string | null }
-function savedTurn({ isolated, sources, ...turn }: TurnRow): Turn {
-  return { ...turn, ...(isolated && { memoryIsolated: true }), ...(sources && { researchSources: JSON.parse(sources) as ResearchSource[] }) }
+const turnFields = 'id, conversation_id AS conversationId, input, output, status, error, continued_from AS continuedFrom, original_transcript AS originalTranscript, memory_isolated AS isolated, research_sources AS sources, agent_task_id AS agentId, agent_proposal AS proposal'
+type TurnRow = Omit<Turn, 'memoryIsolated' | 'researchSources' | 'agentTaskId' | 'agentProposal' | 'agentProgress'> & { isolated: number; sources: string | null; agentId: string | null; proposal: number }
+function savedTurn({ isolated, sources, agentId, proposal, ...turn }: TurnRow): Turn {
+  return { ...turn, ...(agentId && { agentTaskId: agentId }), ...(proposal === 1 && { agentProposal: true }), ...(isolated && { memoryIsolated: true }), ...(sources && { researchSources: JSON.parse(sources) as ResearchSource[] }) }
 }
 const historyPage = 50
 const voiceDraftTtl = 30 * 60_000
@@ -178,7 +179,10 @@ export class Memory {
         SELECT sequence FROM turns WHERE conversation_id = ? AND id = ?
       )) ORDER BY sequence DESC LIMIT ?`)
       .all(id, before ?? null, id, before ?? null, historyPage + 1) as TurnRow[]
-    return { conversation, turns: turns.slice(0, historyPage).reverse().map((turn) => savedTurn({ ...turn, output: publicReply(turn.output) })), hasOlder: turns.length > historyPage }
+    return { conversation, turns: turns.slice(0, historyPage).reverse().map((turn) => ({
+      ...savedTurn({ ...turn, output: publicReply(turn.output) }),
+      ...(turn.agentId && { agentProgress: this.agents.progress(owner, turn.agentId) }),
+    })), hasOlder: turns.length > historyPage }
   }
 
   delete(owner: string, id: string): boolean {
@@ -222,18 +226,26 @@ export class Memory {
 
   voiceReply(owner: string, conversation: string, turn: string) {
     const reply = this.#db.prepare(`SELECT turns.output, turns.locale, turns.voice_group AS groupId,
-      turns.memory_isolated AS isolated, turns.memory_refs AS refs, (turns.research_sources IS NOT NULL) AS publicResearch FROM turns
+      turns.memory_isolated AS isolated, turns.memory_refs AS refs, (turns.research_sources IS NOT NULL) AS publicResearch,
+      turns.agent_task_id AS agentTask FROM turns
       JOIN conversations ON turns.conversation_id = conversations.id
       WHERE conversations.owner_id = ? AND turns.conversation_id = ? AND turns.id = ? AND turns.status = 'completed'`)
-      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null; isolated: number; refs: number; publicResearch: number } | undefined
+      .get(owner, conversation, turn) as { output: string; locale: Locale; groupId: string | null; isolated: number; refs: number; publicResearch: number; agentTask: string | null } | undefined
     if (!reply) throw new CoreError('not_found')
-    if (reply.isolated && !(reply.publicResearch && reply.groupId && !reply.refs)) {
+    if (reply.isolated && !reply.agentTask && !(reply.publicResearch && reply.groupId && !reply.refs)) {
       if (!reply.refs) throw new CoreError('not_found')
       const records = this.persistent.turnReferences(owner, conversation, turn)
       if (records.length !== reply.refs || !this.canSpeakMemory(owner, records)) throw new CoreError('memory_consent')
       this.requireMemoryAccess(owner, conversation, records, false)
     }
-    return { output: publicReply(reply.output), locale: reply.locale, groupId: reply.groupId }
+    let output = publicReply(reply.output)
+    if (reply.agentTask && output.length > 5500) {
+      const cut = output.lastIndexOf('\n\n', 5500)
+      output = output.slice(0, cut > 0 ? cut : 5500) + (reply.locale === 'kk'
+        ? '\n\nТолық есеп диалогта.' : '\n\nПолный отчёт в диалоге.')
+    }
+    return { output, locale: reply.locale,
+      groupId: reply.groupId ?? (reply.agentTask ? agentChargeGroup(reply.agentTask) : null) }
   }
 
   canSpeakMemory(owner: string, records: readonly MemoryEntry[]) {
@@ -391,6 +403,45 @@ export class Memory {
     const latest = this.#db.prepare(`SELECT ${turnFields} FROM turns
       WHERE conversation_id = ? ORDER BY sequence DESC LIMIT 1`).get(conversationId) as TurnRow | undefined
     if (latest?.id !== turnId || !canContinue(savedTurn(latest))) throw new CoreError('continuation_unavailable')
+  }
+
+  agentVoiceGroup(conversation: string, id: string) {
+    const row = this.#db.prepare('SELECT voice_group FROM turns WHERE conversation_id = ? AND id = ? AND agent_proposal = 1')
+      .get(conversation, id)
+    return typeof row?.voice_group === 'string' ? row.voice_group : undefined
+  }
+
+  proposeAgentTurn(owner: string, conversation: string, id: string, goal: string, locale: Locale, voiceSession?: string) {
+    this.#transaction(() => this.writeAgentTurn(owner, conversation, id, goal, locale, true, voiceSession))
+  }
+
+  // AgentStore holds the same connection transaction when starting a task.
+  writeAgentTurn(owner: string, conversation: string, id: string, goal: string, locale: Locale, proposal = false, voiceSession?: string) {
+    if (!this.#db.isTransaction) throw new Error('agent_turn_transaction')
+    if (!this.find(owner, conversation)) throw new CoreError('not_found')
+    const existing = this.getTurn(conversation, id)
+    if (existing) {
+      if (proposal || !existing.agentProposal || existing.input !== goal) throw new CoreError('conflict')
+      if (this.#db.prepare("SELECT 1 FROM turns WHERE conversation_id = ? AND status = 'running'").get(conversation)) throw new CoreError('busy')
+      this.#db.prepare("UPDATE turns SET status = 'running', agent_task_id = ?, agent_proposal = 0 WHERE conversation_id = ? AND id = ?")
+        .run(id, conversation, id)
+      return
+    }
+    if (this.#db.prepare("SELECT 1 FROM turns WHERE conversation_id = ? AND status = 'running'").get(conversation)) throw new CoreError('busy')
+    const transcript = voiceSession ? this.requireVoiceSession(owner, conversation, voiceSession) : undefined
+    if (voiceSession) this.#db.prepare('UPDATE voice_operations SET used_by = ? WHERE owner_id = ? AND id = ?').run(id, owner, voiceSession)
+    this.#db.prepare('UPDATE conversations SET updated_at = ?, title = coalesce(title, ?) WHERE id = ? AND owner_id = ?')
+      .run(Date.now(), Array.from(goal).slice(0, 72).join(''), conversation, owner)
+    this.#db.prepare(`INSERT INTO turns (id, conversation_id, input, status, locale, persona_version,
+      original_transcript, voice_group, memory_isolated, agent_task_id, agent_proposal)
+      VALUES (?, ?, ?, ?, ?, 'agent-coordination', ?, ?, 1, ?, ?)`)
+      .run(id, conversation, goal, proposal ? 'completed' : 'running', locale, transcript ?? null, voiceSession ?? null, proposal ? null : id, +proposal)
+  }
+
+  finishAgentTurn(conversation: string, id: string, status: Exclude<TurnStatus, 'running'>, output: string, sources: readonly ResearchSource[]) {
+    if (!this.#db.isTransaction) throw new Error('agent_turn_transaction')
+    this.#db.prepare("UPDATE turns SET status = ?, output = ?, research_sources = ? WHERE conversation_id = ? AND id = ? AND agent_task_id = ?")
+      .run(status, output, sources.length ? JSON.stringify(sources) : null, conversation, id, id)
   }
 
   checkpoint(conversationId: string, turnId: string, output: string) {

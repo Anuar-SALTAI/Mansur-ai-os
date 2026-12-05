@@ -190,6 +190,12 @@ export function integrationApi(options: {
     if (url.pathname === API + '/agents/control' && method === 'POST') {
       return json(res, 200, options.core().agents.control(principal, await body(req)))
     }
+    if (url.pathname === API + '/agents/preferences' && method === 'PUT') {
+      return json(res, 200, options.core().agents.savePreferences(principal, await body(req)))
+    }
+    if (url.pathname === API + '/agents/proposals' && method === 'POST') {
+      return json(res, 202, options.core().agents.acceptProposal(principal, await body(req)))
+    }
     if (url.pathname === API + '/agents/tasks' && method === 'POST') {
       return json(res, 202, options.core().agents.start(principal, await body(req)))
     }
@@ -378,8 +384,9 @@ export function integrationApi(options: {
     }
     const turns = turnsPath.exec(url.pathname)
     if (turns && method === 'POST') {
-      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research: rawResearch } = await body(req)
+      const { turnId, text, locale, cloudConsent, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, direct, research: rawResearch } = await body(req)
       const research = readResearchInput(rawResearch)
+      if (direct !== undefined && direct !== true) throw new CoreError('invalid_request')
       if (rawResearch !== undefined && !research) throw new CoreError('invalid_request')
       if (typeof turnId !== 'string' || !isId.test(turnId) || !locales.includes(locale as Locale)) {
         throw new CoreError('invalid_request')
@@ -413,7 +420,7 @@ export function integrationApi(options: {
       try {
         await core.run(principal, { conversationId: turns[1], turnId, text: typeof text === 'string' ? text.trim() : '',
           locale: locale as Locale, cloudConsent: cloudConsent === true, continuedFrom, voiceSession, handsFree: handsFree === true,
-          voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming), memoryReview: memoryReview === true, research },
+          voiceTiming: voiceTiming === undefined ? undefined : readVoiceTiming(voiceTiming), memoryReview: memoryReview === true, research, direct: direct === true },
           disconnect.signal, (event) => {
             if (res.destroyed) return
             if (event.type === 'started') {

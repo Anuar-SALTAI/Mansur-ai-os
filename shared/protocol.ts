@@ -1,3 +1,4 @@
+import type { AgentPreferences, AgentTurnProgress } from './agents.ts'
 import type { MemoryActivity } from './persistent-memory.ts'
 import type { InternetSettings, ResearchProgress, ResearchSource } from './internet.ts'
 export const API = '/api/v1'
@@ -104,6 +105,9 @@ export type Turn = {
   originalTranscript?: string | null
   memoryIsolated?: boolean
   researchSources?: ResearchSource[]
+  agentTaskId?: string
+  agentProposal?: true
+  agentProgress?: AgentTurnProgress
 }
 
 export function canContinue(turn: Pick<Turn, 'status' | 'error' | 'output' | 'memoryIsolated'> | undefined): boolean {
@@ -134,10 +138,11 @@ export type UsageReport = {
 export type Settings = {
   models: ModelOption[]; cloud: CloudState; cloudConsentMode: CloudConsentMode; replyProfile: ReplyProfile; billing: UsageReport
   internet?: InternetSettings
+  agentPreferences?: AgentPreferences
 }
 
 export type TurnEvent = (
-  | { type: 'started'; memoryIsolated?: true; memorySpeech?: true }
+  | { type: 'started'; memoryIsolated?: true; memorySpeech?: true; agentTaskId?: string; agentProposal?: true }
   | { type: 'research'; stage: ResearchProgress }
   | { type: 'delta'; delta: string }
   | { type: 'finished'; status: Exclude<TurnStatus, 'running'>; error: TurnError | null; memoryActivity?: MemoryActivity; researchSources?: ResearchSource[]; budget?: BudgetLimit }

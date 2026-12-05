@@ -42,7 +42,7 @@ const cloud = new OpenAIProvider('synthetic-agent-browser-transport', lunarModel
   const stages = {
     plan: { summary: 'Сопоставить открытые данные.', web: true, memory: false, needsOwner: false, newRole: null },
     research: { claims: [{ id: 1, quote: 'География Казахстана, участок площадью 412 гектаров.' }] },
-    review: { reject: [], concerns: '', disputed: false, insufficient: false },
+    review: { reject: [], concerns: '', disputed: false, insufficient: false, followup: null, calculation: null },
     report: { order: [1], findings: [{ heading: 'Вывод по площади', detail: 'Сведения относятся к одному участку.', refs: [1] }],
       steps: ['Сравнить участок с аналогами из другого источника.'], risks: ['Не обобщать результат на весь регион.'],
       needsOwner: false, recommendation: null },
@@ -128,7 +128,7 @@ try {
     }
     await ru.getByLabel('Цель задачи').fill(goal)
     await ru.getByLabel('Разрешённые публичные поисковые слова').fill('Қазақстан географиясы')
-    await ru.getByLabel('Максимальный расход задачи, центы USD').fill('5')
+    await ru.getByLabel('Максимальный расход задачи, центы USD', { exact: true }).fill('5')
     if (!await ru.getByRole('combobox', { name: 'MANSUR · Координатор', exact: true }).isVisible()) {
       await ru.locator('summary').filter({ hasText: 'Модели ролей' }).click()
     }

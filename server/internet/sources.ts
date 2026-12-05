@@ -7,7 +7,7 @@ export type Evidence = { source: ResearchSource; text: string; links?: readonly 
 const excluded = new Set(['script', 'style', 'noscript', 'template', 'head', 'nav', 'header', 'footer', 'aside', 'form',
   'input', 'button', 'select', 'iframe', 'svg', 'canvas', 'object'])
 const breaks = new Set(['p', 'div', 'section', 'tr', 'br', 'li', 'th', 'td', 'article', 'main', 'h1', 'h2', 'h3', 'h4'])
-const primaryHosts = ['gov.kz', 'egov.kz', 'adilet.zan.kz', 'akorda.kz', 'stat.gov.kz', 'nationalbank.kz', 'parlam.kz',
+const primaryHosts = ['gov.kz', 'goszakup.gov.kz', 'egov.kz', 'adilet.zan.kz', 'akorda.kz', 'stat.gov.kz', 'nationalbank.kz', 'parlam.kz',
   'zan.gov.kz', 'un.org', 'who.int', 'oecd.org', 'worldbank.org']
 
 export function isOfficial(url: string) {

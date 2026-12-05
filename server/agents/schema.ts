@@ -23,6 +23,7 @@ const object = <P extends Record<string, Schema>>(properties: P) => ({
 })
 const string = (maxLength: number, minLength = 0) => ({ type: 'string' as const, minLength, maxLength })
 const optionalText = (maxLength: number) => ({ anyOf: [string(maxLength), { type: 'null' }] as const })
+const nullable = <S extends Schema>(schema: S) => ({ anyOf: [schema, { type: 'null' }] as const })
 const flag = { type: 'boolean' } as const
 const integer = (minimum: number, maximum: number) => ({ type: 'integer' as const, minimum, maximum })
 const array = <I extends Schema>(items: I, maxItems: number) => ({ type: 'array' as const, items, maxItems })
@@ -31,7 +32,10 @@ const claims = object({ claims: array(object({ id: claimId, quote: string(320, 1
 const schemas = {
   plan: object({ summary: string(500, 1), web: flag, memory: flag, needsOwner: flag, newRole: optionalText(300) }),
   research: claims,
-  review: object({ reject: array(integer(0, 7), 8), concerns: string(600), disputed: flag, insufficient: flag }),
+  review: object({ reject: array(integer(0, 7), 8), concerns: string(600), disputed: flag, insufficient: flag,
+    followup: nullable(object({ reason: string(280, 1), focus: string(16, 1), language: string(2, 2) })),
+    calculation: nullable(object({ left: string(32, 1), right: string(32, 1), result: string(32, 1), operation: integer(0, 2) })),
+  }),
   refine: claims,
   report: object({ order: array(claimId, 8), findings: array(object({
     heading: string(100, 1), detail: string(320, 1), refs: array(claimId, 4),
@@ -44,7 +48,7 @@ export const phaseOutputTokens: Readonly<Record<AgentPhase, number>> = {
 }
 
 export function stageFormat(phase: AgentPhase) {
-  return { name: 'mansur_' + phase + '_v1', schema: schemas[phase] }
+  return { name: 'mansur_' + phase + (phase === 'review' ? '_v2' : '_v1'), schema: schemas[phase] }
 }
 
 function matches(schema: Schema, value: unknown): boolean {

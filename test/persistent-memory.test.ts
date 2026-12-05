@@ -257,7 +257,8 @@ test('migration on a schema-6 copy preserves dialogue, original transcript, voic
   }
   {
     using old = new DatabaseSync(baseline)
-    old.exec(`DROP TABLE agent_audit; DROP TABLE agent_memory_refs; DROP TABLE agent_evidence; DROP TABLE agent_operations; DROP TABLE agent_assignments; DROP TABLE agent_tasks; DROP TABLE agent_controls; DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
+    old.exec(`DROP TABLE agent_preferences; ALTER TABLE turns DROP COLUMN agent_task_id; ALTER TABLE turns DROP COLUMN agent_proposal;
+      DROP TABLE agent_audit; DROP TABLE agent_memory_refs; DROP TABLE agent_evidence; DROP TABLE agent_operations; DROP TABLE agent_assignments; DROP TABLE agent_tasks; DROP TABLE agent_controls; DROP TABLE recovery_finance; DROP TABLE internet_events; DROP TABLE internet_policy; ALTER TABLE turns DROP COLUMN research_sources;
       DROP TABLE memory_turn_refs; DROP TABLE memory_proposals; DROP TABLE memory_revisions;
       ALTER TABLE turns DROP COLUMN memory_refs;
       DROP TRIGGER memory_add; DROP TRIGGER memory_change; DROP TRIGGER memory_remove;

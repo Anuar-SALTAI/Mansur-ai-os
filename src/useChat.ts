@@ -1,7 +1,7 @@
 import type { MemoryActivity } from '../shared/persistent-memory'
 import type { InternetMode, InternetProvider, ResearchInput, ResearchProgress } from '../shared/internet'
 import type { VoiceTiming } from '../shared/voice'
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { MOCK_MODEL, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type Turn } from '../shared/protocol'
 import { ApiError, conversationApi, login } from './api'
 import { useStore } from './store'
@@ -141,8 +141,8 @@ export function useChat(locale: Locale) {
   })
 
   const send = (text: string, consent: boolean, {
-    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, memoryReview, research, onTiming, onCompleted,
-  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput;
+    continuedFrom, voiceSession, language = locale, originalTranscript, handsFree, voiceTiming, memoryReview, research, direct, onTiming, onCompleted,
+  }: { continuedFrom?: string; voiceSession?: string; language?: Locale; originalTranscript?: string; handsFree?: boolean; voiceTiming?: VoiceTiming; memoryReview?: boolean; research?: ResearchInput; direct?: true;
     onTiming?: (totalMs: number, firstMs: number | null) => void; onCompleted?: (target: { conversation: string; turn: string }, canSpeak: boolean) => void } = {}) => run(async () => {
     const api = client.current
     if (!api) return
@@ -166,6 +166,9 @@ export function useChat(locale: Locale) {
         if (event.type === 'started') {
           current.started = true
           if (event.memoryIsolated) turn = { ...turn, memoryIsolated: true }
+          if (event.agentProposal || event.agentTaskId) {
+            turn = { ...turn, agentProposal: event.agentProposal, agentTaskId: event.agentTaskId }
+          }
           memorySpeech = Boolean(event.memorySpeech)
         }
         if (event.type === 'delta') {
@@ -184,7 +187,7 @@ export function useChat(locale: Locale) {
           setMemoryActivity(event.memoryActivity)
         }
         setActive(turn)
-      }, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research)
+      }, continuedFrom, voiceSession, handsFree, voiceTiming, memoryReview, research, direct)
       const finalTurn = turn
       if (finalTurn.status === 'completed') {
         const target = { conversation: id, turn: turnId }
@@ -192,7 +195,8 @@ export function useChat(locale: Locale) {
         if (onCompleted) onCompleted(target, canSpeak)
         else if (canSpeak) setNewReply(target)
       }
-      setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
+      if (finalTurn.agentProposal || finalTurn.agentTaskId) await refreshAgentTurns(id)
+      else setDetail((view) => view?.conversation.id === id ? { ...view, turns: [...view.turns, finalTurn] } : view)
     } catch (failure) {
       if (current.abort.signal.aborted || current.started) {
         // A lost response can still have a durable outcome on the server.
@@ -213,6 +217,18 @@ export function useChat(locale: Locale) {
     }
     setHistory(await api.list())
   })
+
+  const refreshAgentTurns = useCallback(async (conversation: string) => {
+    const api = client.current
+    const latest = await api?.detail(conversation).catch(() => undefined)
+    if (!latest || api !== client.current) return
+    setDetail((current) => {
+      if (!current || current.conversation.id !== conversation) return current
+      const recent = new Set(latest.turns.map(({ id }) => id))
+      return { ...latest, hasOlder: current.hasOlder && latest.hasOlder,
+        turns: [...current.turns.filter(({ id }) => !recent.has(id)), ...latest.turns] }
+    })
+  }, [])
 
   async function stop() {
     const current = pending.current
@@ -273,5 +289,5 @@ export function useChat(locale: Locale) {
   })
 
   return { settings, voice, memory, backup, agents, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
-    olderConversations, olderTurns, send, stop, refreshSettings, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
+    olderConversations, olderTurns, send, stop, refreshSettings, refreshAgentTurns, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

@@ -44,7 +44,7 @@ function validReply(phase: AgentPhase, number: number) {
     case 'research': return { claims: [{ id: 1, quote: other }, { id: 1, quote }] }
     case 'refine': return { claims: [{ id: 1, quote }] }
     case 'review': return { reject: number === 3 ? [0] : [], concerns: 'Дәйексөздердің қолданылу аясын тексеру.',
-      disputed: false, insufficient: false }
+      disputed: false, insufficient: false, followup: null, calculation: null }
     case 'report': return { order: [1], findings: [
       { heading: 'Құжаттарды жинау', detail: 'Сынақтағы тіркеу хатын өтінім құжаттарының тізіміне енгізуге болады.', refs: [1] },
       { heading: 'Ойдан шығарылған талап', detail: 'Бұл қорытындыға жарамды сілтеме берілмеген.', refs: [1, 99] },

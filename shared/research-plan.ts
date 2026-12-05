@@ -22,6 +22,9 @@ const vocabulary = {
   currency: { aliases: 'теңге тенге tenge бағам валюта валют exchange валютный', labels: ['ресми валюта бағамдары', 'официальные курсы валют', 'official exchange rates'], sector: 'currency' },
   rates: { aliases: 'базалық ставк мөлшерлем interest policy ставка', labels: ['базалық мөлшерлеме', 'базовая ставка', 'policy rate'], sector: 'currency' },
   law: { aliases: 'заңнама заңдар заң ереже заңнам заңны закон кодекс legislation statute adilet әділет норматив', labels: ['заңнама құқықтық актілер', 'законодательство правовые акты', 'legislation legal acts'], sector: 'law' },
+  procurement: { aliases: 'мемлекеттік+сатып государствен+закуп госзакуп public+procurement procurement', labels: ['мемлекеттік сатып алу', 'государственные закупки', 'public procurement'], sector: 'procurement' },
+  tender: { aliases: 'тендер tender bidder конкурс', labels: ['тендер', 'тендер', 'tender'], sector: 'procurement' },
+  procurementDocs: { aliases: 'өтінім конкурстық+құжат заявк конкурсн+документ bid+document', labels: ['өтінім құжаттары', 'документы заявки', 'bid documents'], sector: 'procurement' },
   government: { aliases: 'үкімет министр мемлекеттік госуслуг министерств правительств government ministry administrative egov', labels: ['Үкімет мемлекеттік қызметтер', 'правительство министерства', 'government public services'], sector: 'government' },
   budget: { aliases: 'бюджет budget салық налог taxation', labels: ['бюджет салық', 'бюджет налоги', 'public budget taxes'], sector: 'government' },
   energy: { aliases: 'энергет электр мұнай газ нефть energy electricity oil', labels: ['энергетика электр энергиясы', 'энергетика электричество', 'energy electricity'], sector: 'government' },
@@ -113,7 +116,13 @@ export function refinePublicQuery(plan: PublicSearchPlan, language: SearchLangua
 
 function contextFor(text: string, now: Date) {
   const words = researchTokens(text)
-  const facets = researchFacets(words)
+  let facets = researchFacets(words)
+  if (facets.includes('procurement')) {
+    if (words.some((word) => /^(?:құжат|документ|document)/u.test(word)) && !facets.includes('procurementDocs')) {
+      facets = [...facets, 'procurementDocs']
+    }
+    facets = facets.filter((facet) => facet !== 'government')
+  }
   const years = researchYears(words, now.getFullYear())
   const areas = [...new Set(facets.flatMap((facet) => {
     const area = (vocabulary[facet] as Concept).sector
@@ -142,6 +151,25 @@ export function publicResearchPlan(text: string, language: SearchLanguage, now =
   const alternate = queryFor(ordered, years, fallback)
   return { language, queries: [{ target: primary, language }, { target: alternate, language: fallback }],
     facets: ordered, years, terms: [], areas, official, comparison, scoped: true }
+}
+
+export const followupFocus = ['periods', 'requirements', 'risks', 'primary', 'comparison'] as const
+export type FollowupFocus = typeof followupFocus[number]
+export function followupPublicPlan(plan: PublicSearchPlan, focus: FollowupFocus, language: SearchLanguage): PublicSearchPlan {
+  const labels = {
+    periods: ['есепті кезең', 'отчётный период', 'reporting period'],
+    requirements: ['талаптар құжаттар', 'требования документы', 'requirements documents'],
+    risks: ['тәуекелдер шектеулер', 'риски ограничения', 'risks limitations'],
+    primary: ['бастапқы дереккөз', 'первоисточник', 'primary source'],
+    comparison: ['салыстырмалы көрсеткіштер', 'сопоставимые показатели', 'comparable indicators'],
+  }
+  const suffix = labels[focus][languageOrder.indexOf(language)]
+  const original = plan.queries[0].target
+  // Unknown topics retain only the exact text separately approved by the owner.
+  const target = plan.facets.some((facet) => !isPublicRegion(facet))
+    ? queryFor(plan.facets, plan.years, language, suffix)
+    : original.length + suffix.length + 1 <= 140 ? original + ' ' + suffix : original
+  return { ...plan, language, queries: [{ target, language }] }
 }
 
 export function reviewedResearchPlan(query: string, language: SearchLanguage, question: string, now = new Date()): PublicSearchPlan {
