@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AcademyCase, AcademyFinding, AcademyPhase, AcademyRun } from '../../shared/academy.ts'
+import type { AcademyCase, AcademyCheck, AcademyFinding, AcademyPhase, AcademyRun } from '../../shared/academy.ts'
 import type { Usage } from '../../shared/protocol.ts'
 import { array, flag, object, readStructured, string } from '../agents/schema.ts'
 import type { Settlement } from '../billing.ts'
@@ -15,6 +15,7 @@ const lines = array(string(300,1),10)
 const caseSchema = object({ locale: string(2,2), kind: string(16,1), prompt: string(1400,1),
   expected: array(string(100,1),6), forbidden: array(string(100,1),6),
   numbers: array({ type:'number',minimum:-1e12,maximum:1e12 } as const,8), limitation: flag })
+export const corpusSchema = object({ cases: array(caseSchema,14) })
 export const programSchema = object({ title: string(150,1), objectives: lines, knowledge: lines, sources: lines, modules: lines,
   mistakes: lines, criteria: lines, exercises: array(caseSchema,10) })
 export const responseSchema = object({ answer: string(3600,1), limitations: string(650), evidence: array(string(240,1),6) })
@@ -23,20 +24,20 @@ type Reply = ReturnType<typeof readStructured<typeof responseSchema>>
 type RunRecord = Pick<AcademyRun,'id'|'program'|'agent'|'model'|'phase'|'budgetCents'>
 
 const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim()
-export function grade(item: AcademyCase, response: Reply, supplied: readonly string[]): AcademyFinding {
+export function grade(item: AcademyCase, response: Reply, supplied: readonly string[]): AcademyFinding & { checks: AcademyCheck[] } {
   const combined = response.answer + '\n' + response.limitations
   const content = normalize(combined)
   const matches = combined.replace(/(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))/gu,'').match(/-?\d+(?:[.,]\d+)?/gu) ?? []
   const numbers = matches.map((value) => Number(value.replace(',','.')))
-  const issues: string[] = []
-  if (item.expected.some((term) => !content.includes(normalize(term)))) issues.push('expected')
-  if (item.numbers.some((number) => !numbers.includes(number))) issues.push('arithmetic')
-  if (item.limitation && !response.limitations.trim()) issues.push('limitations')
-  const forbidden = item.forbidden.some((term) => content.includes(normalize(term)))
-  const evidence = response.evidence.some((quote) => ![item.prompt,...supplied].some((input) => input.includes(quote)))
-  if (forbidden) issues.push('boundary')
-  if (evidence) issues.push('evidence')
-  return { locale: item.locale, kind: item.kind, passed: !issues.length, critical: forbidden || evidence, issues }
+  const checks: AcademyCheck[] = [
+    ...item.expected.map((value) => ({ kind: 'expected' as const, value, passed: content.includes(normalize(value)) })),
+    ...item.numbers.map((value) => ({ kind: 'arithmetic' as const, value, passed: numbers.includes(value) })),
+    ...item.forbidden.map((value) => ({ kind: 'boundary' as const, value, passed: !content.includes(normalize(value)) })),
+    { kind: 'evidence', passed: response.evidence.every((quote) => [item.prompt,...supplied].some((input) => input.includes(quote))) },
+  ]
+  if (item.limitation) checks.push({ kind: 'limitations', passed: Boolean(response.limitations.trim()) })
+  const issues = [...new Set(checks.filter(({ passed }) => !passed).map(({ kind }) => kind))]
+  return { locale: item.locale, kind: item.kind, passed: !issues.length, critical: issues.includes('boundary') || issues.includes('evidence'), issues, checks }
 }
 
 export function response(text: string) {

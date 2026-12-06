@@ -1,4 +1,4 @@
-import type { AcademyView } from '../shared/academy'
+import type { AcademyBlock, AcademyView } from '../shared/academy'
 import type { FactoryCommand, FactoryDetail, FactoryView } from '../shared/factory'
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
 import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
@@ -14,11 +14,13 @@ export class ApiError extends Error {
   readonly code: ErrorCode
   readonly budget?: BudgetLimit
   readonly problem?: BackupProblem
-  constructor(code: ErrorCode, budget?: BudgetLimit, problem?: BackupProblem) {
+  readonly academyReason?: AcademyBlock
+  constructor(code: ErrorCode, budget?: BudgetLimit, problem?: BackupProblem, academyReason?: AcademyBlock) {
     super(code)
     this.code = code
     this.budget = budget
     this.problem = problem
+    this.academyReason = academyReason
   }
 }
 
@@ -37,8 +39,8 @@ async function request(path: string, token?: string, init?: RequestInit) {
     throw new ApiError('connection_lost')
   }
   if (!response.ok) {
-    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit; problem?: BackupProblem } | null
-    throw new ApiError(failure?.error ?? 'server_error', failure?.budget, failure?.problem)
+    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit; problem?: BackupProblem; academyReason?: AcademyBlock } | null
+    throw new ApiError(failure?.error ?? 'server_error', failure?.budget, failure?.problem, failure?.academyReason)
   }
   return response
 }

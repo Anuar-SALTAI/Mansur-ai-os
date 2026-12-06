@@ -1,3 +1,4 @@
+import type { AcademyBlock } from '../shared/academy.ts'
 import type { BudgetLimit, ErrorCode } from '../shared/protocol.ts'
 
 export class CoreError extends Error {
@@ -7,5 +8,13 @@ export class CoreError extends Error {
     super(code)
     this.code = code
     this.budget = budget
+  }
+}
+
+export class AcademyError extends CoreError {
+  readonly academyReason: AcademyBlock
+  constructor(code: ErrorCode, reason: AcademyBlock) {
+    super(code)
+    this.academyReason = reason
   }
 }

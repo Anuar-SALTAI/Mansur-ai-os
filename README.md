@@ -1,5 +1,7 @@
 # MANSUR AI OS
 
+MANSUR v0.10.1 добавляет управляемый цикл Академии и отдельный технический экзамен Mock. [Обновление, технический цикл и откат](docs/AGENT_ACADEMY_V0.10.1.md) · [Приёмка v0.10](docs/ACCEPTANCE_V0.10.md)
+
 Релиз-кандидат MANSUR v0.10 добавляет Agent Academy с версионируемыми программами, экзаменами на русском и казахском и ограниченным производственным допуском после решения владельца. [Agent Academy, обновление и откат](docs/AGENT_ACADEMY_V0.10.md) · [Фактическая приёмка v0.9](docs/ACCEPTANCE_V0.9.md)
 
 MANSUR v0.9 добавляет Agent Factory с реестром ролей SQLite, версионируемыми паспортами и утверждаемыми испытаниями. [Agent Factory, обновление и откат](docs/AGENT_FACTORY_V0.9.md) · [Приёмка Telegram и Android v0.8.3](docs/ACCEPTANCE_V0.8.3.md)

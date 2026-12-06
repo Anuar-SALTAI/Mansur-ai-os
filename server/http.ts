@@ -12,7 +12,7 @@ import { MAX_RECORD_BYTES, readVoiceTiming } from '../shared/voice.ts'
 import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess, permits } from './access.ts'
 import type { MansurCore } from './core.ts'
-import { CoreError } from './errors.ts'
+import { AcademyError, CoreError } from './errors.ts'
 import { deviceCookie, type RemoteGateway } from './remote/gateway.ts'
 
 export const HOST = '127.0.0.1'
@@ -160,7 +160,8 @@ export function integrationApi(options: {
       if (!req.complete || code === 'body_limit') res.setHeader('Connection', 'close')
       if (code === 'login_limited') res.setHeader('Retry-After', '60')
       const budget = error instanceof CoreError ? error.budget : undefined
-      json(res, statusByError[code], { error: code, ...(budget ? { budget } : {}) })
+      json(res, statusByError[code], { error: code, ...(budget ? { budget } : {}),
+        ...(error instanceof AcademyError ? { academyReason: error.academyReason } : {}) })
     })
   })
   server.maxConnections = 32

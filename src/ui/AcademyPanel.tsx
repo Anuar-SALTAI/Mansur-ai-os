@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { caseKinds, type AcademyCase, type AcademyPhase, type AcademyView, type MaterialInput, type ProgramContent } from '../../shared/academy'
+import { caseKinds, type AcademyCase, type AcademyCheck, type AcademyPhase, type AcademyView, type MaterialInput, type ProgramContent } from '../../shared/academy'
 import type { AgentCost } from '../../shared/agents'
 import { MOCK_MODEL, type Locale } from '../../shared/protocol'
 import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
+import { academyPhases as phases, academyStatus } from '../academy-status'
 
 type Client = ReturnType<typeof conversationApi>['academy']
-const phases = ['program', 'study', 'practice', 'review', 'exam', 'reassessment', 'production'] as const
 const copy = {
   ru: {
     close: 'Закрыть', wait: 'Загрузка…', saved: 'Действие зарегистрировано', agent: 'Агент', program: 'Учебная программа', select: 'Выберите…',
@@ -25,7 +25,6 @@ const copy = {
     settings: 'Облачный режим требует отдельного подтверждения. Mock проверяет технический контур. Учебные материалы и закрытые задания видны владельцу здесь.',
     scope: 'Производственный допуск разрешает только текстовую задачу. REVIEWER проверяет результат перед показом. Срок ограничивается сроком действия материалов.',
     incidentNotice: 'Агент изолирован. Проверьте журнал инцидентов.', halted: 'Действует аварийная остановка', scores: 'Оценка RU / KK', checks: 'Эксплуатационные проверки', passed: 'Пройдено', failed: 'Не пройдено',
-    phaseNames: ['Программа', 'Подготовка', 'Практика', 'Проверка', 'Экзамен', 'Переаттестация', 'Производственная задача'],
   },
   kk: {
     close: 'Жабу', wait: 'Жүктелуде…', saved: 'Әрекет тіркелді', agent: 'Агент', program: 'Оқу бағдарламасы', select: 'Таңдаңыз…',
@@ -44,7 +43,6 @@ const copy = {
     settings: 'Бұлттық режимді бөлек растау қажет. Mock техникалық орындалуды тексереді. Оқу материалдары мен жабық тапсырмалар осы бөлімде иесіне қолжетімді.',
     scope: 'Өндірістік рұқсат тек мәтіндік тапсырмаға беріледі. Нәтижені көрсетпес бұрын REVIEWER тексереді. Рұқсат мерзімі материалдардың жарамдылығына тәуелді.',
     incidentNotice: 'Агент оқшауланды. Оқиғалар журналын тексеріңіз.', halted: 'Апаттық тоқтату қосылған', scores: 'RU / KK бағасы', checks: 'Пайдалану тексерістері', passed: 'Өтті', failed: 'Өтпеді',
-    phaseNames: ['Бағдарлама', 'Даярлық', 'Тәжірибе', 'Тексеру', 'Емтихан', 'Қайта аттестаттау', 'Өндірістік тапсырма'],
   },
 }
 const states: Record<Locale, Record<string, string>> = {
@@ -77,9 +75,33 @@ const defaultMaterial = (): MaterialInput => ({ title: '', source: '', edition: 
   specialization: '', category: 'public', cloud: false, text: '' })
 const materialKey = ({ id, version }: { id: string; version: number }) => id + '/' + version
 
+function AcademyAction({label,confirm,back,disabled,immediate,onCommit}: {
+  label: string; confirm: string; back: string; disabled: boolean; immediate: boolean; onCommit: () => Promise<string|undefined>
+}) {
+  const [pending,setPending] = useState(false)
+  const [error,setError] = useState<string>()
+  async function commit() {
+    setPending(false)
+    setError(await onCommit())
+  }
+  return <span className="mansur-academy-action">
+    <button className="bl-btn" type="button" disabled={disabled || pending} onClick={()=>{
+      setError(undefined)
+      if (immediate) void commit()
+      else setPending(true)
+    }}>{label}</button>
+    {pending && <span role="group" aria-label={label}>
+      <button className="bl-btn" type="button" disabled={disabled} onClick={()=>void commit()}>{confirm}</button>
+      <button className="bl-btn" type="button" onClick={()=>setPending(false)}>{back}</button>
+    </span>}
+    {error && <span role="alert">{error}</span>}
+  </span>
+}
+
 export function AcademyPanel({ client, locale, onClose }: { client: Client; locale: Locale; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const t = copy[locale]
+  const u = academyStatus[locale]
   const p = programFields[locale]
   const m = materialFields[locale]
   const [view, setView] = useState<AcademyView>()
@@ -97,7 +119,7 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
   const [days, setDays] = useState(30)
   const [programBudget, setProgramBudget] = useState(0)
   const [amount, setAmount] = useState(0)
-  const [phase, setPhase] = useState<AcademyPhase>('study')
+  const [phase, setPhase] = useState<AcademyPhase>('training')
   const [model, setModel] = useState<string>(MOCK_MODEL)
   const [practice, setPractice] = useState(0)
   const [corpus, setCorpus] = useState('')
@@ -105,7 +127,6 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
   const [input, setInput] = useState('')
   const [reason, setReason] = useState('')
   const [cloud, setCloud] = useState(false)
-  const [confirmed, setConfirmed] = useState(false)
   const [problem, setProblem] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
@@ -115,10 +136,12 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
   const program = programs.find(({ id }) => id === programId)
   const reviewing = phase === 'review'
   const examining = phase === 'exam' || phase === 'reassessment'
-  const actualModel = reviewing ? view?.reviewerModel ?? MOCK_MODEL : model
+  const authoring = phase === 'corpus'
+  const actualModel = reviewing || authoring && model !== MOCK_MODEL ? view?.reviewerModel ?? MOCK_MODEL : model
   const needsCloud = actualModel !== MOCK_MODEL
+  const authorUnavailable = authoring && model!==MOCK_MODEL && actualModel===MOCK_MODEL
   const when = (value: number) => new Date(value).toLocaleString(locale === 'kk' ? 'kk-KZ' : 'ru-RU')
-  const stateName = (value: string) => states[locale][value] ?? t.phaseNames[phases.indexOf(value as AcademyPhase)] ?? value
+  const stateName = (value: string) => states[locale][value] ?? u.actions[phases.indexOf(value as AcademyPhase)] ?? value
   const money = ({ spent, held }: AgentCost) => `${t.spent} ${(spent / 1e9).toFixed(9)} USD · ${t.reserved} ${(held / 1e9).toFixed(9)} USD`
 
   useEffect(() => { dialog.current?.showModal() }, [])
@@ -140,30 +163,47 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
     return () => { visible = false; window.clearInterval(interval) }
   }, [client, locale, active])
 
-  async function send(command: () => Record<string, unknown>, selectProgram = false, interrupt = false) {
-    if ((!confirmed && !interrupt) || busy) return
+  async function send(command: () => Record<string, unknown>, selectProgram = false, selectCorpus = false) {
+    setBusy(true)
     setProblem('')
     setNotice('')
-    setBusy(true)
     try {
       const result = await client.manage({ ...command(), confirmed: true })
       if (selectProgram) setProgramId(result.id)
+      if (selectCorpus) setCorpus(result.id)
       setView(await client.view())
       setNotice(t.saved)
-      setConfirmed(false)
       setCloud(false)
     } catch (error) {
-      setProblem(error instanceof SyntaxError ? t.badJson : errors[locale][error instanceof ApiError ? error.code : 'connection_lost'])
+      return error instanceof SyntaxError ? t.badJson : error instanceof ApiError && error.academyReason
+        ? u.blocked[error.academyReason] : errors[locale][error instanceof ApiError ? error.code : 'connection_lost']
     } finally { setBusy(false) }
   }
 
-  const action = (label: string, command: () => Record<string, unknown>, unavailable = false, selectProgram = false, interrupt = false) =>
-    <button className="bl-btn" type="button" disabled={busy || (!confirmed && !interrupt) || unavailable}
-      onClick={() => void send(command, selectProgram, interrupt)}>{label}</button>
+  const action = (label: string, command: () => Record<string, unknown>, unavailable = false, selectProgram = false, interrupt = false, selectCorpus = false) =>
+    <AcademyAction key={label + (program?.id ?? '') + selected} label={label} confirm={u.confirm} back={u.cancelConfirm} disabled={busy || unavailable} immediate={interrupt}
+      onCommit={() => send(command, selectProgram, selectCorpus)} />
+  const renderChecks = (checks: AcademyCheck[]) => <ul>{checks.map(({kind,value,passed},index) =>
+    <li key={index}>{stateName(kind)}{value === undefined ? '' : ' · ' + value} · {passed ? t.passed : t.failed}</li>)}</ul>
   const addr = { agent: agent?.id, version: agent?.version }
   const config = () => ({ ...addr, deadline, renewalDays: days, budgetCents: programBudget,
     materials: view?.library.filter((item) => chosen.includes(materialKey(item))).map(({ id, version }) => ({ id, version })) })
   const ref = { program: program?.id }
+  const attached = program ? view?.attachments[program.id] ?? [] : []
+  const selectedProgress = program && view?.progress[program.id]?.find((entry)=>entry.model===model)
+  const programOK = program?.state === 'approved'
+  const materialOK = attached.length > 0 && attached.every((item)=>item.status==='verified' && Date.parse(item.validUntil)+86_400_000>(view?.asOf ?? 0))
+  const exercisesDone = selectedProgress?.exercises.length ?? 0
+  const preparation = program ? Math.floor(100 * (Number(programOK) + Number(materialOK) + Number(selectedProgress?.study === true) + exercisesDone) / (3 + program.exercises.length)) : 0
+  const ready = Boolean(program && selectedProgress?.ready && preparation===100)
+  const problemRun = view?.runs.find((entry)=>entry.program===program?.id && entry.model===model)
+  const missingChecks = problemRun?.result?.steps?.flatMap((step)=>step.checks.filter((check)=>!check.passed)) ??
+    problemRun?.result?.checks?.filter((check)=>!check.passed) ?? []
+  const selectedExam = view?.runs.find((entry)=>entry.program===program?.id && entry.model===model && (entry.phase==='exam' || entry.phase==='reassessment'))
+  const next = !materialOK ? u.reading : !programOK ? u.approval : !selectedProgress?.study ? u.study :
+    exercisesDone !== program?.exercises.length ? u.exercises : !ready ? u.readiness :
+    selectedExam?.result?.passed || selectedExam?.result?.technicalPassed ? u.progressReady : u.examination
+
   return <dialog ref={dialog} className="mansur-model-panel mansur-agent-panel mansur-academy-panel" aria-labelledby="academy-title"
     onCancel={(event) => { event.preventDefault(); onClose() }}>
     <header className="bl-head"><h2 className="bl-title" id="academy-title">Agent Academy</h2><button type="button" className="bl-btn" onClick={onClose}>{t.close}</button></header>
@@ -171,7 +211,6 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
       <p>{t.settings}</p>
       {view.agents.some(({ state }) => state === 'isolated') && <p role="alert">{t.incidentNotice}</p>}
       {view.halted && <p role="status">{t.halted}</p>}
-      <label className="mansur-check"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />{t.confirm}</label>
       {problem && <p role="alert">{problem}</p>}
       {notice && <p role="status">{notice}</p>}
       <label>{t.agent}<select aria-label={t.agent} value={selected} onChange={(event) => { setSelected(event.target.value); setProgramId('') }}>
@@ -228,36 +267,63 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
           ...Object.fromEntries(fields.map((key) => [key, content[key].map((line) => line.trim()).filter(Boolean)])),
           exercises: JSON.parse(practices) as unknown } }), !agent, true)}
         {action(t.plan, () => ({ action: 'plan', ...config(), sources: content.sources.map((line) => line.trim()).filter(Boolean) }), !agent, true)}
+        {action(u.suggest, () => ({ action: 'suggest_program', ...config() }), !agent, true)}
         {/tender agent/iu.test(agent?.name ?? '') && action(t.tender, () => ({ action: 'tender', ...config() }), !agent, true)}
       </fieldset></details>
       <label>{t.program}<select value={programId} onChange={(event) => { setProgramId(event.target.value); setCorpus(''); setReviewOf(''); setPractice(0) }}>
         <option value="">{t.select}</option>{programs.map(({ id, title, version, state }) => <option key={id} value={id}>{title} v{version} · {stateName(state)}</option>)}
       </select></label>
       {program && <>
+        <section aria-label={u.progress}>
+          <h3>{u.progress}</h3><p>{model===MOCK_MODEL ? u.technical : u.professional} · {model} · {preparation}%</p>
+          <progress value={preparation} max={100} aria-label={u.progress} />
+          <ul>{[[u.approval,programOK],[u.reading,materialOK],[u.study,Boolean(selectedProgress?.study)],
+            [u.exercises + ' ' + exercisesDone + '/' + program.exercises.length,exercisesDone===program.exercises.length && exercisesDone>0]].map(([label,done])=>
+            <li key={String(label)}>{label} · {done ? u.done : u.waiting}</li>)}</ul>
+          {problemRun?.error && <p role="status">{problemRun.result?.blocked ? u.blocked[problemRun.result.blocked] : errors[locale][problemRun.error]}</p>}
+          {missingChecks.length>0 && <details><summary>{model===MOCK_MODEL ? u.mockCriteria : t.failed} · {missingChecks.length}</summary>
+            {renderChecks(missingChecks)}</details>}
+          <p>{u.waiting} · {next}</p>
+          {selectedExam?.result?.passed && <p>{u.grantReady}</p>}
+          {selectedExam?.result?.technicalPassed && <p>{u.mockExam}</p>}
+        </section>
         <details><summary>{program.title} v{program.version} · {stateName(program.state)}</summary>
           <p>{t.deadline} {program.deadline} · {t.budget} {program.budgetCents} · {t.days} {program.renewalDays}</p>
           <dl>{fields.map((key) => <div key={key}><dt>{p[key]}</dt><dd>{program[key].join(' · ') || '—'}</dd></div>)}</dl>
+          <h3>{u.attachments}</h3>
+          {attached.length ? <ul>{attached.map((item)=><li key={materialKey(item)}>{item.title} v{item.version} · {stateName(item.status)} · {item.edition} · {item.validUntil}{item.cloud && ' · '+t.transfer}</li>)}</ul>
+            : <p>{u.noAttachment}</p>}
+          <h3>{u.suggestions}</h3>
+          {view.suggestions[program.id]?.map((item)=><p key={materialKey(item)}>{item.title} v{item.version} · {stateName(item.status)}</p>)}
+          {action(u.suggestReading,()=>({action:'suggest_material',...ref}), !program.modules.length)}
+          <fieldset><legend>{t.selectMaterial}</legend>{view.library.filter(({status})=>status==='verified').map((item)=>
+            <label key={materialKey(item)} className="mansur-check"><input type="checkbox" checked={chosen.includes(materialKey(item))}
+              onChange={(event)=>setChosen(event.target.checked ? [...chosen,materialKey(item)] : chosen.filter((key)=>key!==materialKey(item)))} />
+              {item.title} v{item.version}</label>)}
+          {action(u.attach,()=>({action:'attach_materials',...ref,materials:config().materials}), !chosen.length, true)}</fieldset>
           {program.state === 'draft' && action(t.approve, () => ({ action: 'approve_program', ...ref }))}
           {program.state === 'approved' && <>
             <label>{t.corpusEditor}<textarea rows={7} value={examCases} onChange={(event) => setExamCases(event.target.value)} /></label>
             {action(t.freeze, () => ({ action: 'freeze_corpus', ...ref, cases: JSON.parse(examCases) as unknown }))}
-            {view.readiness.includes(program.id) ? <p>{t.ready}</p> : action(t.readiness, () => ({ action: 'ready', ...ref }))}
+            {ready ? <p>{t.ready} · {model}</p> : action(t.readiness, () => ({ action: 'ready', ...ref,model }))}
           </>}
         </details>
         <fieldset><legend>{t.start}</legend>
-          <label>{t.phase}<select value={phase} onChange={(event) => { setPhase(event.target.value as AcademyPhase); setCloud(false) }}>
-            {phases.map((kind, index) => <option key={kind} value={kind}>{t.phaseNames[index]}</option>)}
+          <label>{t.phase}<select aria-label={t.phase} value={phase} onChange={(event) => { setPhase(event.target.value as AcademyPhase); setCloud(false) }}>
+            {phases.map((kind, index) => <option key={kind} value={kind}>{u.actions[index]}</option>)}
           </select></label>
           {!reviewing && <label>{t.model}<select value={model} onChange={(event) => { setModel(event.target.value); setCloud(false) }}>
             {view.models.map(({ id, available }) => <option key={id} value={id} disabled={!available}>{id}</option>)}
           </select></label>}
-          {(reviewing || examining || phase === 'production') && <p>{t.reviewer} · {examining && model === MOCK_MODEL ? MOCK_MODEL : view.reviewerModel}</p>}
+          {authoring && <p>{u.corpusNotice}</p>}
+          {authorUnavailable && <p role="alert">{u.blocked.reviewer_required}</p>}
+          {(reviewing || examining || phase === 'production' || authoring) && <p>{t.reviewer} · {(examining || authoring) && model === MOCK_MODEL ? MOCK_MODEL : view.reviewerModel}</p>}
           {phase === 'practice' && <label>{t.exercise}<select value={practice} onChange={(event) => setPractice(Number(event.target.value))}>
             {program.exercises.map(({ locale: language, prompt }, index) => <option key={index} value={index}>{language.toUpperCase()} · {prompt}</option>)}
           </select></label>}
-          {examining && <label>{t.corpus}<select value={corpus} onChange={(event) => setCorpus(event.target.value)}>
-            <option value="">{t.select}</option>{view.corpora.filter((item) => item.program === program.id).map(({ id, version, cases, createdAt }) =>
-              <option key={id} value={id}>v{version} · {cases} · {when(createdAt)}</option>)}
+          {examining && <label>{t.corpus}<select aria-label={t.corpus} value={corpus} onChange={(event) => setCorpus(event.target.value)}>
+            <option value="">{t.select}</option>{view.corpora.filter((item) => item.program === program.id && (model===MOCK_MODEL || !item.technical)).map(({ id, version, cases, createdAt, technical }) =>
+              <option key={id} value={id}>v{version} · {cases} · {when(createdAt)}{technical && ' · Mock'}</option>)}
           </select></label>}
           {reviewing && <label>{t.reviewOf}<select value={reviewOf} onChange={(event) => setReviewOf(event.target.value)}>
             <option value="">{t.select}</option>{view.runs.filter((run) => run.program === program.id && run.phase === 'practice' && run.state === 'completed')
@@ -270,16 +336,23 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
             budgetCents: needsCloud ? amount : 0, cloud: needsCloud && cloud,
             exercise: phase === 'practice' ? practice : null, corpus: examining ? corpus : null,
             reviewOf: reviewing ? reviewOf : null, input: phase === 'production' ? input : null }),
-          active || view.halted || needsCloud && !cloud || examining && !corpus || reviewing && !reviewOf)}
+          active || view.halted || authorUnavailable || needsCloud && !cloud || examining && !corpus || reviewing && !reviewOf)}
         </fieldset>
       </>}
       <details open={active || undefined}><summary>{t.results}</summary>{view.runs.map((run) => <details key={run.id} open={run.state === 'running' || undefined}>
         <summary>{stateName(run.phase)} · {stateName(run.state)} · {run.model} · {when(run.when)}</summary>
         <p>{money(run.cost)} · v{run.agent.version}</p>
         {run.state === 'running' && action(t.cancel, () => ({ action: 'cancel', run: run.id }), false, false, true)}
-        {run.error && <p role="alert">{errors[locale][run.error]}</p>}
+        {run.error && <p role="alert">{run.result?.blocked ? u.blocked[run.result.blocked] : errors[locale][run.error]}</p>}
+        {run.result?.technical && <p>{run.result.technicalPassed && (run.phase==='exam' || run.phase==='reassessment') ? u.mockExam : u.mockResult}</p>}
+        {run.result?.checks && <>{run.result.technical && <p>{u.mockCriteria}</p>}{renderChecks(run.result.checks)}</>}
+        {run.result?.steps?.map((step,index)=><details key={index}><summary>{step.exercise===undefined ? u.study : t.exercise+' '+(step.exercise+1)} · {step.technical ? u.technical : step.passed ? t.passed : t.failed}</summary>
+          <p className="mansur-academy-text">{step.answer}</p><p>{step.limitations}</p>{step.technical && <p>{u.mockCriteria}</p>}{renderChecks(step.checks)}</details>)}
+        {run.result?.draftCases && <details><summary>{u.key}</summary><pre>{json(run.result.draftCases)}</pre>
+          {view.events.some((event)=>event.reference===run.id && event.detail==='draft_approved') ? <p>{u.corpusReady}</p>
+            : action(u.approveCorpus,()=>({action:'approve_corpus',program:run.program,draft:run.id}),run.program!==programId,false,false,true)}</details>}
         {run.result?.scores && <p>{t.scores} · {run.result.scores.ru}% / {run.result.scores.kk}% · {run.result.passed ? t.passed : t.failed}</p>}
-        {run.result?.findings && <ul>{run.result.findings.map(({ locale: language, kind, passed, issues }, index) =>
+        {!run.result?.technical && run.result?.findings && <ul>{run.result.findings.map(({ locale: language, kind, passed, issues }, index) =>
           <li key={language + kind + index}>{language.toUpperCase()} · {stateName(kind)} · {passed ? t.passed : t.failed} · {issues.map(stateName).join(', ')}</li>)}</ul>}
         {run.result?.operational && <p>{t.checks} · {Object.values(run.result.operational).filter(Boolean).length}/{Object.keys(run.result.operational).length}</p>}
         {run.result?.answer && <p className="mansur-academy-text">{run.result.answer}</p>}
@@ -303,7 +376,7 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
         {(['revoke', 'retrain', 'incident'] as const).map((kind) =>
           <span key={kind}>{action(t[kind], () => ({ action: kind, ...addr, reason }), !agent || !reason.trim())} </span>)}
       </fieldset></details>
-      <details><summary>{t.totals}</summary><ul>{phases.map((kind) => <li key={kind}>{stateName(kind)} · {money(view.totals[kind])}</li>)}</ul></details>
+      <details><summary>{t.totals}</summary><ul>{phases.filter((kind)=>kind!=='training').map((kind) => <li key={kind}>{stateName(kind)} · {money(view.totals[kind])}</li>)}</ul></details>
       <details><summary>{t.events}</summary><ul>{view.events.map(({ at, kind, agent, version, reference, detail }, index) =>
         <li key={reference + index}>{when(at)} · {stateName(kind)} · {view.agents.find(({ id }) => id === agent)?.name} {version && 'v' + version} {detail}</li>)}</ul></details>
     </>}</div>

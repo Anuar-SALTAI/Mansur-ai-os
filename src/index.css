@@ -2254,3 +2254,8 @@ kbd {
 .mansur-academy-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .mansur-academy-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .mansur-academy-panel label { display: grid; gap: .25rem; margin-block: .4rem; }
+
+.mansur-academy-action, .mansur-academy-action > [role="group"] { display: inline-flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+.mansur-academy-action { margin: .25rem .35rem .25rem 0; }
+.mansur-academy-action [role="alert"] { color: #ffd6ac; }
+.mansur-academy-panel progress { width: 100%; accent-color: #65c7d4; }

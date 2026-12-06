@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { AgentCost } from '../../shared/agents.ts'
-import type { AcademyCase, AcademyCorpus, AcademyEvent, AcademyEventKind, AcademyGrant, AcademyPhase, AcademyProgram,
+import type { AcademyCase, AcademyCorpus, AcademyEvent, AcademyEventKind, AcademyGrant, AcademyPhase, AcademyProgram, AcademyProgress,
   AcademyResult, AcademyRun, MaterialInput, MaterialRef, StudyMaterial } from '../../shared/academy.ts'
 import type { AgentAddress } from '../../shared/factory.ts'
-import type { ErrorCode } from '../../shared/protocol.ts'
+import { MOCK_MODEL, type ErrorCode } from '../../shared/protocol.ts'
 import type { Billing, Reservation, Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
 import { NANOS_PER_CENT } from '../tariffs.ts'
@@ -104,12 +104,13 @@ export class AcademyStore {
     return asProgram(row)
   }
 
-  createProgram(owner: string, id: string, agent: AgentAddress, data: ProgramData) {
+  createProgram(owner: string, id: string, agent: AgentAddress, data: ProgramData, suggestion?: {id: string; material: MaterialInput}) {
     this.#atomic(() => {
       const row = this.#db.prepare('SELECT coalesce(max(version),0)+1 AS next FROM academy_programs WHERE owner_id=? AND agent=?').get(owner,agent.id)
       this.#db.prepare("INSERT INTO academy_programs VALUES (?,?,?,?,?,'draft',?,?)")
         .run(owner,id,agent.id,agent.version,Number(row?.next),Date.now(),JSON.stringify(data))
       this.event(owner,'program',id,agent)
+      if (suggestion) this.#insertMaterial(owner,suggestion.id,1,suggestion.material,id)
     })
   }
 
@@ -151,10 +152,14 @@ export class AcademyStore {
     this.#atomic(() => {
       const current = this.#db.prepare('SELECT max(version) AS version FROM academy_materials WHERE owner_id=? AND id=?').get(owner,id)?.version ?? undefined
       if (current !== previous) throw new CoreError('conflict')
-      this.#db.prepare("INSERT INTO academy_materials VALUES (?,?,?,'proposed',?,?,NULL,?)")
-        .run(owner,id,(previous ?? 0)+1,origin,Date.now(),JSON.stringify(data))
-      this.event(owner,'material',id)
+      this.#insertMaterial(owner,id,(previous ?? 0)+1,data,origin)
     })
+  }
+
+  #insertMaterial(owner: string, id: string, version: number, data: MaterialInput, origin: string) {
+    this.#db.prepare("INSERT INTO academy_materials VALUES (?,?,?,'proposed',?,?,NULL,?)")
+      .run(owner,id,version,origin,Date.now(),JSON.stringify(data))
+    this.event(owner,'material',id)
   }
 
   decideMaterial(owner: string, ref: MaterialRef, approve: boolean) {
@@ -177,7 +182,7 @@ export class AcademyStore {
 
   corpora(owner: string): AcademyCorpus[] {
     return this.#db.prepare(`SELECT id,program,version,json_array_length(cases) AS cases,created AS createdAt FROM academy_corpora
-      WHERE owner_id=? ORDER BY rowid DESC LIMIT 80`).all(owner) as AcademyCorpus[]
+      WHERE owner_id=? ORDER BY rowid DESC LIMIT 80`).all(owner) as Omit<AcademyCorpus,'technical'>[]
   }
 
   corpus(owner: string, program: string, id: string) {
@@ -186,12 +191,30 @@ export class AcademyStore {
     return JSON.parse(String(row.cases)) as AcademyCase[]
   }
 
-  addCorpus(owner: string, program: AcademyProgram, id: string, cases: AcademyCase[]) {
+  addCorpus(owner: string, program: AcademyProgram, id: string, cases: AcademyCase[], draft?: { id: string; technical: boolean }) {
     this.#atomic(() => {
       const row = this.#db.prepare('SELECT coalesce(max(version),0)+1 AS next FROM academy_corpora WHERE owner_id=? AND program=?').get(owner,program.id)
       this.#db.prepare('INSERT INTO academy_corpora VALUES (?,?,?,?,?,?)').run(owner,id,program.id,Number(row?.next),Date.now(),JSON.stringify(cases))
-      this.event(owner,'program',id,program.agent,'corpus_frozen')
+      if (draft) {
+        if (this.#db.prepare("SELECT 1 FROM academy_events WHERE owner_id=? AND kind='corpus' AND reference=? AND detail='draft_approved'").get(owner,draft.id))
+          throw new CoreError('conflict')
+        this.event(owner,'corpus',draft.id,program.agent,'draft_approved')
+      }
+      this.event(owner,'corpus',id,program.agent,draft?.technical ? 'technical_frozen' : 'corpus_frozen')
     })
+  }
+
+  technicalCorpus(owner: string, id: string) {
+    return Boolean(this.#db.prepare("SELECT 1 FROM academy_events WHERE owner_id=? AND kind='corpus' AND reference=? AND detail='technical_frozen'").get(owner,id))
+  }
+
+  hasHold(owner: string, program: string) {
+    return Boolean(this.#db.prepare(`SELECT 1 ${costJoin} WHERE r.owner_id=? AND r.program=? AND c.state IN ('reserved','unconfirmed') LIMIT 1`).get(owner,program))
+  }
+
+  checkpoint(owner: string, run: string, result: AcademyResult) {
+    this.#db.prepare("UPDATE academy_runs SET result=? WHERE owner_id=? AND id=? AND state='running'")
+      .run(JSON.stringify(result), owner, run)
   }
 
   active(owner: string) {
@@ -203,7 +226,7 @@ export class AcademyStore {
       if (this.#db.prepare('SELECT 1 FROM academy_runs WHERE owner_id=? AND id=?').get(owner,job.id)) throw new CoreError('conflict')
       this.#db.prepare("INSERT INTO academy_runs VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,NULL,NULL)")
         .run(owner,job.id,job.program,job.agent.id,job.agent.version,job.model,job.phase,Date.now(),job.corpus ?? null,job.exercise ?? null,job.budgetCents)
-      if (job.phase === 'exam' || job.phase === 'reassessment') {
+      if (job.model !== MOCK_MODEL && (job.phase === 'exam' || job.phase === 'reassessment')) {
         this.#revoke(owner,job.agent.id,'revoked')
         this.setAgent(owner,job.agent,'evaluation')
       }
@@ -227,7 +250,7 @@ export class AcademyStore {
   }
 
   totals(owner: string) {
-    const phases: AcademyPhase[] = ['program','study','practice','exam','review','reassessment','production']
+    const phases: AcademyPhase[] = ['program','study','practice','exam','review','reassessment','production','training','corpus']
     return Object.fromEntries(phases.map((phase) => [phase,this.#phaseCost(owner,phase)])) as Record<AcademyPhase,AgentCost>
   }
 
@@ -265,14 +288,14 @@ export class AcademyStore {
 
   finish(owner: string, job: RunRecord, state: 'completed'|'failed'|'cancelled', result?: AcademyResult, error?: ErrorCode) {
     this.#atomic(() => {
-      const row = this.#db.prepare("UPDATE academy_runs SET state=?,result=?,error=? WHERE owner_id=? AND id=? AND state='running'")
+      const row = this.#db.prepare("UPDATE academy_runs SET state=?,result=coalesce(?,result),error=? WHERE owner_id=? AND id=? AND state='running'")
         .run(state,result ? JSON.stringify(result) : null,error ?? null,owner,job.id)
       if (!row.changes) return
-      if (result?.critical) {
+      if (result?.critical && job.model !== MOCK_MODEL) {
         this.#revoke(owner,job.agent.id,'revoked')
         this.setAgent(owner,job.agent,'isolated')
         this.event(owner,'incident',job.id,job.agent,'critical_result')
-      } else if (job.phase === 'exam' || job.phase === 'reassessment') {
+      } else if (job.model !== MOCK_MODEL && (job.phase === 'exam' || job.phase === 'reassessment')) {
         this.setAgent(owner,job.agent,result?.passed && state === 'completed' ? 'evaluation' : 'preparation')
         this.event(owner,result?.passed && state === 'completed' ? 'awaiting_owner' : 'retraining',job.id,job.agent)
       }
@@ -280,15 +303,30 @@ export class AcademyStore {
     })
   }
 
-  progressed(owner: string, program: string) {
-    const rows = this.#db.prepare("SELECT phase,exercise,result FROM academy_runs WHERE owner_id=? AND program=? AND state='completed' AND phase IN ('study','practice')")
-      .all(owner,program)
-    return { study: rows.some((row) => row.phase === 'study' && row.result && JSON.parse(String(row.result)).passed === true), exercises: new Set(rows.filter((row) => row.phase === 'practice' &&
-      row.result && JSON.parse(String(row.result)).passed === true).map((row) => Number(row.exercise))) }
+  progress(owner: string, program: string): AcademyProgress[] {
+    const rows = this.#db.prepare(`SELECT phase,exercise,result,model,state FROM academy_runs WHERE owner_id=? AND program=?
+      AND (phase='training' OR state='completed' AND phase IN ('study','practice')) AND result IS NOT NULL`).iterate(owner,program)
+    const byModel = new Map<string, { study: boolean; exercises: Set<number> }>()
+    for (const row of rows) {
+      const model = String(row.model)
+      const current = byModel.get(model) ?? { study: false, exercises: new Set<number>() }
+      const result = JSON.parse(String(row.result)) as AcademyResult
+      const steps = row.phase === 'training' ? (result.steps ?? []).filter((step)=>!step.critical) : [
+        { exercise: row.phase === 'study' ? undefined : Number(row.exercise), passed: result.passed === true, technical: model === MOCK_MODEL && Boolean(result.answer) },
+      ]
+      for (const step of steps) {
+        if (model === MOCK_MODEL ? !step.technical || result.critical && row.phase!=='training' : !step.passed) continue
+        if (step.exercise === undefined) current.study = true
+        else current.exercises.add(step.exercise)
+      }
+      byModel.set(model,current)
+    }
+    return [...byModel].map(([model,progress])=>({ model,study:progress.study,exercises:[...progress.exercises] }))
   }
 
-  ready(owner: string, program: string) {
-    return Boolean(this.#db.prepare("SELECT 1 FROM academy_events WHERE owner_id=? AND reference=? AND kind='ready'").get(owner,program))
+  ready(owner: string, program: string, model?: string) {
+    return Boolean(this.#db.prepare(`SELECT 1 FROM academy_events WHERE owner_id=? AND reference=? AND kind=?
+      AND (detail IS NULL OR detail=? OR ? IS NULL)`).get(owner,program,model === MOCK_MODEL ? 'technical_ready' : 'ready',model ?? null,model ?? null))
   }
 
   grants(owner: string) {
@@ -307,7 +345,7 @@ export class AcademyStore {
 
   grant(owner: string, data: Omit<AcademyGrant,'state'>) {
     this.#atomic(() => {
-      const latest = this.#db.prepare("SELECT id FROM academy_runs WHERE owner_id=? AND agent=? AND phase IN ('exam','reassessment') ORDER BY rowid DESC LIMIT 1")
+      const latest = this.#db.prepare("SELECT id FROM academy_runs WHERE owner_id=? AND agent=? AND model!='mock' AND phase IN ('exam','reassessment') ORDER BY rowid DESC LIMIT 1")
         .get(owner,data.agent.id)?.id
       const exam = this.run(owner,data.exam)
       if (latest !== data.exam || exam.state !== 'completed' || exam.result?.passed !== true || this.active(owner)) throw new CoreError('forbidden')
@@ -352,7 +390,7 @@ export function interruptAcademy(db: DatabaseSync) {
     SELECT owner_id,?,'interrupted',agent,agent_version,id FROM academy_runs WHERE state='running'`).run(Date.now())
   db.exec(`UPDATE factory_agents SET state='preparation' WHERE builtin IS NULL AND state='evaluation' AND EXISTS
     (SELECT 1 FROM academy_runs r WHERE r.owner_id=factory_agents.owner_id AND r.agent=factory_agents.id AND r.state='running'
-    AND r.phase IN ('exam','reassessment'));
+    AND r.model!='mock' AND r.phase IN ('exam','reassessment'));
     UPDATE academy_runs SET state='interrupted' WHERE state='running';
     UPDATE academy_operations SET state='interrupted' WHERE state='running';`)
 }

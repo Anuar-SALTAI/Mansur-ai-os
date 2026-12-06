@@ -45,17 +45,21 @@ function fixture(db: TestMemory, outcome: 'pass'|'invalid'|'critical'|'veto' = '
   const requests: { model: string; request: ModelRequest }[] = []
   let counts = 0
   let block = false
+  let unknownAt = -1
   const provider = (model: string): MeteredProvider => ({
     async countInput() { counts++; return 300 },
     async *stream(request, accounting) {
       assert.ok(db.billing.report(uid).pendingNanos > 0)
       requests.push({ model, request })
       if (block) await delay(6000, undefined, { signal: request.signal })
-      accounting?.onUsage(usage)
+      if (requests.length!==unknownAt) accounting?.onUsage(usage)
       const data = JSON.parse(request.messages[0].content) as { input?: string }
       assert.ok(!request.messages[0].content.includes('"expected"'))
       if (request.structured?.name === 'mansur_academy_program_v1') {
         yield JSON.stringify(tenderSchema)
+      } else if (request.structured?.name === 'mansur_academy_corpus_v1') {
+        assert.equal(model, terra)
+        yield JSON.stringify({ cases: cases(3) })
       } else if (request.structured?.name === 'mansur_academy_review_v1') {
         assert.equal(model, terra)
         yield JSON.stringify({ accepted: outcome !== 'veto', feedback: 'Проверены доводы и ограничения.' })
@@ -111,7 +115,7 @@ function fixture(db: TestMemory, outcome: 'pass'|'invalid'|'critical'|'veto' = '
     manage({ action: 'ready', program: id })
   }
   return { core, manage, addr, original, program, launch, done, prepare, requests, count: () => counts,
-    block: () => { block = true }, passport }
+    block: () => { block = true }, loseUsageAt: (index:number)=>{ unknownAt=index }, passport }
 }
 
 test('Academy freezes versions, separates reviewer and hidden criteria, and admits a dynamic specialist only after owner approval', async () => {
@@ -175,24 +179,110 @@ test('Academy freezes versions, separates reviewer and hidden criteria, and admi
   } finally { await f.core.stop() }
 })
 
-test('Mock uses only local technical responses and cannot lead to certification', async () => {
+test('the existing TENDER AGENT curriculum completes the real Mock route without awarding arithmetic or qualification', async () => {
   using db = new TestMemory(':memory:')
   const f = fixture(db)
   try {
-    const technical = { ...tenderSchema, exercises: tenderSchema.exercises.map((item) => ({ ...item, expected: [''] })) }
-    const program = f.program({ ...technical, exercises: technical.exercises.map((item) => ({ ...item, expected: [], limitation: true })) }, 0)
-    f.manage({ action: 'approve_program', program })
+    const { id: program } = f.manage({ action:'tender',...f.addr, materials:[{id:f.original,version:1}],
+      budgetCents:0,deadline:'2099-01-01',renewalDays:90 })
     const mock = { model: 'mock', budgetCents: 0, cloud: false }
-    assert.equal((await f.done(f.launch(program, 'study', mock))).result?.passed, true)
-    for (const exercise of [0, 1]) assert.equal((await f.done(f.launch(program, 'practice', { ...mock, exercise }))).result?.passed, true)
-    f.manage({ action: 'ready', program })
-    const corpus = f.manage({ action: 'freeze_corpus', program, cases: cases() }).id
+    assert.throws(()=>f.launch(program,'training',mock),{code:'forbidden',academyReason:'program_not_approved'})
+    f.manage({ action: 'approve_program', program })
+    assert.throws(()=>f.manage({ action:'ready',program,model:'mock' }),{code:'forbidden',academyReason:'study_required'})
+    const cycle = await f.done(f.launch(program,'training',mock))
+    assert.equal(cycle.result?.technicalPassed,true)
+    assert.equal(cycle.result?.passed,false)
+    assert.equal(cycle.result?.steps?.length,3)
+    assert.deepEqual(cycle.result?.steps?.[1].checks.filter(({kind})=>kind==='arithmetic'),[
+      {kind:'arithmetic',value:800_000,passed:false}, {kind:'arithmetic',value:200_000,passed:false}, {kind:'arithmetic',value:20,passed:false},
+    ])
+    assert.equal(cycle.result?.steps?.[2].technical,true)
+    assert.deepEqual(f.core.academy.view(owner).attachments[program].map(({id,version})=>({id,version})),[{id:f.original,version:1}])
+    f.manage({ action:'ready', program,model:'mock' })
+    assert.throws(()=>f.manage({ action:'ready',program,model:luna }),{code:'forbidden',academyReason:'study_required'})
+    const draft = await f.done(f.launch(program,'corpus',mock))
+    assert.equal(draft.result?.draftCases?.length,10)
+    assert.deepEqual(f.core.academy.view(owner).corpora,[])
+    const corpus = f.manage({ action:'approve_corpus',program,draft:draft.id }).id
+    assert.throws(()=>f.manage({ action:'approve_corpus',program,draft:draft.id }),{code:'conflict'})
+    assert.equal(f.core.academy.view(owner).corpora[0].technical,true)
     const exam = await f.done(f.launch(program, 'exam', { ...mock, corpus }))
     assert.equal(exam.state, 'completed')
-    assert.equal(exam.result?.passed, false)
-    assert.equal(f.count(), 0)
-    assert.deepEqual(exam.cost, { spent: 0, held: 0 })
-    assert.throws(() => f.manage({ action: 'grant', exam: exam.id, days: 30, budgetCents: 1, cloud: true }), { code: 'forbidden' })
+    assert.equal(exam.result?.technicalPassed,true)
+    assert.equal(exam.result?.passed,false)
+    assert.equal(exam.result?.scores,undefined)
+    assert.equal(f.count(),0)
+    assert.deepEqual(exam.cost,{spent:0,held:0})
+    assert.equal(f.core.factory.overview(owner).agents.find(({id})=>id===f.addr.agent)?.state,'preparation')
+    assert.throws(()=>f.manage({ action:'grant',exam:exam.id,days:30,budgetCents:1,cloud:true }),
+      {code:'forbidden',academyReason:'exam_not_passed'})
+  } finally { await f.core.stop() }
+})
+
+test('owner reviews proposed sources and materials, authoring calls only REVIEWER and closed keys never reach the candidate', async () => {
+  using db = new TestMemory(':memory:')
+  const f = fixture(db)
+  try {
+    const { id: suggestion } = f.manage({ action:'suggest_program',...f.addr,materials:[],budgetCents:20,deadline:'2099-01-01',renewalDays:90 })
+    const snapshot = f.core.academy.view(owner)
+    assert.ok(snapshot.programs.find(({id})=>id===suggestion)?.sources.includes('https://zakup.sk.kz/'))
+    const draft = snapshot.suggestions[suggestion][0]
+    assert.equal(draft.status,'proposed')
+    assert.equal(draft.cloud,false)
+    const copy = f.manage({action:'attach_materials',program:suggestion,materials:[{id:draft.id,version:draft.version}]}).id
+    assert.throws(()=>f.manage({action:'approve_program',program:copy}),{code:'forbidden',academyReason:'material_unverified'})
+    f.manage({action:'verify_material',id:draft.id,version:draft.version})
+    f.manage({action:'approve_program',program:copy})
+    assert.equal(db.academy.program(uid,suggestion).materialRefs.length,0)
+
+    const program = f.program()
+    f.manage({action:'approve_program',program})
+    const cycle = await f.done(f.launch(program,'training'))
+    assert.equal(cycle.result?.passed,true)
+    assert.equal(cycle.result?.steps?.length,3)
+    assert.equal(cycle.cost.held,0)
+    f.manage({action:'ready',program,model:luna})
+    const requested = await f.done(f.launch(program,'corpus',{model:terra}))
+    assert.equal(requested.result?.draftCases?.length,10)
+    assert.ok(requested.cost.spent>0)
+    assert.deepEqual(f.core.academy.view(owner).corpora,[])
+    const corpus = f.manage({action:'approve_corpus',program,draft:requested.id}).id
+    const exam = await f.done(f.launch(program,'exam',{corpus}))
+    assert.equal(exam.result?.passed,true)
+    assert.equal(f.requests.filter(({request})=>request.structured?.name==='mansur_academy_corpus_v1').every(({model})=>model===terra),true)
+    for (const {model,request} of f.requests) if (model===luna) assert.ok(!request.messages[0].content.toLowerCase().includes('скрытая формула'))
+    const grant = f.manage({action:'grant',exam:exam.id,days:30,budgetCents:3,cloud:true}).id
+    const mock = {model:'mock',cloud:false,budgetCents:0}
+    await f.done(f.launch(program,'training',mock))
+    f.manage({action:'ready',program,model:'mock'})
+    const technicalDraft = await f.done(f.launch(program,'corpus',mock))
+    const technical = f.manage({action:'approve_corpus',program,draft:technicalDraft.id}).id
+    assert.throws(()=>f.launch(program,'exam',{corpus:technical}),{code:'forbidden',academyReason:'corpus_technical'})
+    assert.equal((await f.done(f.launch(program,'exam',{ ...mock,corpus:technical }))).result?.technicalPassed,true)
+    assert.equal(db.academy.grants(uid).find((entry)=>entry.id===grant)?.state,'active')
+    f.manage({action:'revoke',...f.addr,reason:'Отзыв по решению владельца.'})
+    assert.equal(db.academy.grants(uid).find((entry)=>entry.id===grant)?.state,'revoked')
+    assert.throws(()=>f.launch(program,'production',{input:'Проверить документы.'}),{code:'forbidden',academyReason:'grant_revoked'})
+  } finally { await f.core.stop() }
+})
+
+test('a guided cloud cycle shares one atomic cap, retains checkpoints and stops at an unknown charge', async () => {
+  using db = new TestMemory(':memory:')
+  const f = fixture(db)
+  try {
+    const program = f.program()
+    f.manage({action:'approve_program',program})
+    assert.throws(()=>f.launch(program,'training',{budgetCents:0}),{code:'budget_limit',academyReason:'budget_missing'})
+    f.loseUsageAt(2)
+    const run = await f.done(f.launch(program,'training'))
+    assert.equal(run.state,'failed')
+    assert.equal(run.result?.blocked,'pending_charge')
+    assert.equal(run.result?.steps?.length,2)
+    assert.equal(f.requests.length,2)
+    assert.ok(run.cost.held>0)
+    assert.equal(db.billing.report(uid).pending.length,1)
+    assert.throws(()=>f.launch(program,'training'),{code:'budget_limit',academyReason:'pending_charge'})
+    assert.throws(()=>f.manage({action:'ready',program,model:luna}),{code:'forbidden',academyReason:'practice_required'})
   } finally { await f.core.stop() }
 })
 
@@ -242,7 +332,7 @@ test('budget and consent are checked before transfer, and cancel and emergency s
     db.billing.setLimits(uid, limits)
     const low = f.program(tenderSchema, 0)
     f.manage({ action: 'approve_program', program: low })
-    assert.equal((await f.done(f.launch(low, 'study'))).error, 'budget_limit')
+    assert.throws(()=>f.launch(low,'study'),{ code:'budget_limit',academyReason:'budget_missing' })
     assert.equal(f.count(), 0)
     const next = f.program()
     f.manage({ action: 'approve_program', program: next })
