@@ -1,3 +1,4 @@
+import { AcademyStore, academyMigration, interruptAcademy } from './academy/store.ts'
 import { FactoryStore, factoryMigration, interruptFactory } from './factory/store.ts'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
@@ -81,6 +82,7 @@ const migrations = [
   autonomyMigration,
   remoteMigration,
   factoryMigration,
+  academyMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -111,6 +113,7 @@ export class Memory {
   readonly billing: Billing
   readonly agents: AgentStore
   readonly factory: FactoryStore
+  readonly academy: AcademyStore
   readonly autonomy: AutonomyStore
   readonly remote: RemoteStore
   readonly persistent: PersistentMemory
@@ -120,6 +123,7 @@ export class Memory {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
     this.agents = new AgentStore(this.#db, this.billing)
+    this.academy = new AcademyStore(this.#db, this.billing)
     this.factory = new FactoryStore(this.#db, this.billing)
     this.autonomy = new AutonomyStore(this.#db)
     this.remote = new RemoteStore(this.#db)
@@ -156,6 +160,7 @@ export class Memory {
       this.billing.recoverInterrupted()
       interruptAgentWork(this.#db)
       interruptFactory(this.#db)
+      interruptAcademy(this.#db)
       this.#db.exec("UPDATE voice_operations SET state = 'failed' WHERE state = 'running'")
     })
   }

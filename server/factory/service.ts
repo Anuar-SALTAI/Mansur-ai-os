@@ -53,9 +53,14 @@ function locale(value: unknown): Locale {
 export class AgentFactory {
   readonly #memory: Memory
   readonly #models: ModelRouter
+  readonly #invalidate?: (owner: string, agent: string) => void
   #job?: Job
 
-  constructor(memory: Memory, models: ModelRouter) { this.#memory = memory; this.#models = models }
+  constructor(memory: Memory, models: ModelRouter, invalidate?: (owner: string, agent: string) => void) {
+    this.#memory = memory
+    this.#models = models
+    this.#invalidate = invalidate
+  }
 
   #owner(principal: Principal, local = false) {
     if (!permits(principal, local ? 'agents:manage' : 'agents:read') || (local && principal.channel !== 'local-web')) throw new CoreError('forbidden')
@@ -64,6 +69,7 @@ export class AgentFactory {
 
   overview(principal: Principal): FactoryOverview {
     const owner = this.#owner(principal)
+    this.#memory.academy.expire(owner, Date.now())
     const store = this.#memory.factory
     const legacy = this.#memory.agents.roles(owner)
     const settings = this.#memory.agents.preferences(owner)
@@ -186,13 +192,19 @@ export class AgentFactory {
     if (body.action === 'revise') {
       exact(body, ['action', 'id', 'version', 'passport', 'confirmed'])
       const next = store.revise(owner, key, version, this.#passport(owner, body.passport))
-      if (next !== version) this.halt(owner, key)
+      if (next !== version) {
+        this.halt(owner, key)
+        this.#invalidate?.(owner, key)
+      }
       return { id: key }
     }
     if (body.action !== 'pause' && body.action !== 'isolate' && body.action !== 'retire' && body.action !== 'resume') throw new CoreError('invalid_request')
     exact(body, ['action', 'id', 'version', 'confirmed'])
     store.transition(owner, key, version, body.action)
-    if (body.action !== 'resume') this.halt(owner, key)
+    if (body.action !== 'resume') {
+      this.halt(owner, key)
+      this.#invalidate?.(owner, key)
+    }
     return { id: key }
   }
 

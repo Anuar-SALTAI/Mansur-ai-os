@@ -1,3 +1,4 @@
+import { academyIntent } from '../shared/academy'
 import { factoryDialogueIntent } from '../shared/factory'
 import { AgentTurn } from './ui/AgentTurn'
 import { AutonomyPanel } from './ui/AutonomyPanel'
@@ -64,12 +65,15 @@ function TurnPair({ turn, locale, onSpeak, onRemember, agent }: { turn: Turn; lo
   )
 }
 
+const AcademyPanel = lazy(() => import('./ui/AcademyPanel').then(({ AcademyPanel }) => ({ default: AcademyPanel })))
+
 export default function App() {
   const [locale, setLocale] = useState<Locale>(() => localStorage.getItem('mansur.locale') === 'kk' ? 'kk' : 'ru')
   const [password, setPassword] = useState('')
   const [draft, setDraft] = useState('')
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
+  const [academyOpen, setAcademyOpen] = useState(false)
   const [factoryOpen, setFactoryOpen] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
   const [tasksOpen, setTasksOpen] = useState<{ draft?: ScheduleDraft }>()
@@ -133,7 +137,7 @@ export default function App() {
   const dialogueConsent = chat.detail?.conversation.cloudTextAllowed === true
   const cloudAuthorized = consentMode === 'always' || (consentMode === 'per-conversation' && dialogueConsent)
     || (consentMode === 'per-message' && cloudConsent)
-  const localFactory = Boolean(factoryDialogueIntent(draft))
+  const localFactory = Boolean(factoryDialogueIntent(draft) || academyIntent(draft))
   const canSend = !cloud || (cloudAuthorized && chat.settings?.cloud !== 'disabled')
   const active = chat.active?.conversationId === id ? chat.active : null
   const latest = chat.detail?.turns.at(-1)
@@ -555,12 +559,14 @@ export default function App() {
         draft={tasksOpen.draft} limit={remote ? 0 : chat.settings.billing.limits.requestCents} remote={remote} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
-        remote={chat.settings.remoteFlags} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
+        remote={chat.settings.remoteFlags} onAcademy={!remote && chat.academy ? () => { setAgentOpen(false); setAcademyOpen(true) } : undefined} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
         canUseMemory={chat.detail?.conversation.memoryEnabled === true && (!chat.settings.remoteFlags || chat.settings.remoteFlags.memory)} limitCents={chat.settings.billing.limits.requestCents}
         preferences={chat.settings.agentPreferences} initialTask={selectedAgent}
         onStarted={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setAgentOpen(false); if (id) void refreshAgentTurns(id); void chat.refreshSettings() }} />}
+      {academyOpen && !remote && chat.academy && <Suspense fallback={null}><AcademyPanel client={chat.academy} locale={locale}
+        onClose={() => { setAcademyOpen(false); void chat.refreshSettings() }} /></Suspense>}
       {factoryOpen && chat.factory && <FactoryPanel locale={locale} client={chat.factory} remote={remote}
         onClose={() => { setFactoryOpen(false); void chat.refreshSettings() }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}

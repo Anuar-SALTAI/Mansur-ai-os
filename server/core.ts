@@ -1,3 +1,4 @@
+import { AgentAcademy } from './academy/service.ts'
 import { AgentFactory } from './factory/service.ts'
 import { randomUUID } from 'node:crypto'
 import { MasterAgent } from './agents/service.ts'
@@ -66,6 +67,7 @@ function check(principal: Principal, operation: Operation) {
 export class MansurCore {
   readonly agents: MasterAgent
   readonly factory: AgentFactory
+  readonly academy: AgentAcademy
   readonly autonomy: Autonomy
   readonly #memory: Memory
   readonly #router: ModelRouter
@@ -77,8 +79,9 @@ export class MansurCore {
 
   constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available'], internet?: InternetTools) {
     this.#memory = memory
-    this.factory = new AgentFactory(memory, router)
-    this.agents = new MasterAgent(memory, router, internet, undefined, this.factory)
+    this.factory = new AgentFactory(memory, router, (owner, id) => this.academy.invalidate(owner, id))
+    this.academy = new AgentAcademy(memory, router, this.factory)
+    this.agents = new MasterAgent(memory, router, internet, undefined, this.factory, this.academy)
     this.autonomy = new Autonomy(memory, this.agents, internet)
     this.#router = router
     this.#timeoutMs = timeoutMs
@@ -285,7 +288,10 @@ export class MansurCore {
     if (mode === 'always' && values.confirmed !== true) throw new CoreError('cloud_consent')
     const changed = this.#memory.cloudConsentMode(principal.userId) !== mode
     this.#memory.setCloudConsentMode(principal.userId, mode)
-    if (changed) this.agents.invalidate(principal.userId, 'cloud')
+    if (changed) {
+      this.agents.invalidate(principal.userId, 'cloud')
+      this.academy.halt(principal.userId)
+    }
     if (changed && this.#active?.cloudResearch && this.#active.userId === principal.userId) this.#active.controller.abort()
     return this.settings(principal)
   }
@@ -371,7 +377,7 @@ export class MansurCore {
     this.autonomy.stop()
     const active = this.#active
     active?.controller.abort()
-    await Promise.all([active?.finished, this.agents.stop(), this.factory.stop()])
+    await Promise.all([active?.finished, this.agents.stop(), this.factory.stop(), this.academy.stop()])
     this.autonomy.finalize()
   }
 
@@ -603,7 +609,7 @@ export class MansurCore {
     if (input.research && (!canResearch || input.handsFree)) throw new CoreError('invalid_request')
     if (canResearch && !input.research && !input.direct) {
       transportSignal.throwIfAborted()
-      const registryReply = this.factory.dialogue(principal, text, locale)
+      const registryReply = this.academy.dialogue(principal, text, locale) ?? this.factory.dialogue(principal, text, locale)
       if (registryReply) {
         assertNoMemorySecrets(text)
         this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, { isolated: true, voiceSession })

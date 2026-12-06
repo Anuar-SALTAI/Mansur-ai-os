@@ -1,3 +1,4 @@
+import { suspendRestoredAcademy } from '../academy/store.ts'
 import { suspendRestoredFactory } from '../factory/store.ts'
 import { suspendRestoredAgents } from '../agents/store.ts'
 import { suspendRestoredSchedules } from '../autonomy/store.ts'
@@ -129,6 +130,7 @@ export function markRestored(path: string, archivedAt: number) {
   db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
   suspendRestoredAgents(db, 'local-owner')
   suspendRestoredFactory(db)
+  suspendRestoredAcademy(db)
   suspendRestoredSchedules(db)
   stripRemoteTrust(db)
   db.exec('COMMIT')

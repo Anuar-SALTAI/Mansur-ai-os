@@ -4,7 +4,7 @@ import { CoreError } from '../errors.ts'
 type Schema =
   | { type: 'string'; minLength?: number; maxLength: number }
   | { type: 'boolean' | 'null' }
-  | { type: 'integer'; minimum: number; maximum: number }
+  | { type: 'integer' | 'number'; minimum: number; maximum: number }
   | { type: 'array'; items: Schema; maxItems: number }
   | { type: 'object'; properties: Record<string, Schema>; required: readonly string[]; additionalProperties: false }
   | { anyOf: readonly Schema[] }
@@ -13,20 +13,20 @@ type Value<S> =
   S extends { type: 'string' } ? string :
   S extends { type: 'boolean' } ? boolean :
   S extends { type: 'null' } ? null :
-  S extends { type: 'integer' } ? number :
+  S extends { type: 'integer' | 'number' } ? number :
   S extends { type: 'array'; items: infer I } ? Value<I>[] :
   S extends { type: 'object'; properties: infer P } ? { [K in keyof P]: Value<P[K]> } :
   S extends { anyOf: readonly (infer A)[] } ? Value<A> : never
 
-const object = <P extends Record<string, Schema>>(properties: P) => ({
+export const object = <P extends Record<string, Schema>>(properties: P) => ({
   type: 'object' as const, properties, required: Object.keys(properties), additionalProperties: false as const,
 })
-const string = (maxLength: number, minLength = 0) => ({ type: 'string' as const, minLength, maxLength })
+export const string = (maxLength: number, minLength = 0) => ({ type: 'string' as const, minLength, maxLength })
 const optionalText = (maxLength: number) => ({ anyOf: [string(maxLength), { type: 'null' }] as const })
 const nullable = <S extends Schema>(schema: S) => ({ anyOf: [schema, { type: 'null' }] as const })
-const flag = { type: 'boolean' } as const
+export const flag = { type: 'boolean' } as const
 const integer = (minimum: number, maximum: number) => ({ type: 'integer' as const, minimum, maximum })
-const array = <I extends Schema>(items: I, maxItems: number) => ({ type: 'array' as const, items, maxItems })
+export const array = <I extends Schema>(items: I, maxItems: number) => ({ type: 'array' as const, items, maxItems })
 const claimId = integer(1, 1024)
 const claims = object({ claims: array(object({ id: claimId, quote: string(320, 12) }), 8) })
 const schemas = {
@@ -56,6 +56,7 @@ function matches(schema: Schema, value: unknown): boolean {
   switch (schema.type) {
     case 'boolean': return typeof value === 'boolean'
     case 'null': return value === null
+    case 'number': return typeof value === 'number' && Number.isFinite(value) && value >= schema.minimum && value <= schema.maximum
     case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum
     case 'string': {
       if (typeof value !== 'string') return false

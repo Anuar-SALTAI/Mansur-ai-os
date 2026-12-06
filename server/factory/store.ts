@@ -137,14 +137,14 @@ export class FactoryStore {
   revise(owner: string, id: string, previous: string, passport: FactoryPassport) {
     return this.#transaction(() => {
       const row = this.agent(owner, id, previous)
-      if (row.builtin || !['preparation', 'paused'].includes(row.state)) throw new CoreError('forbidden')
+      if (row.builtin || !['preparation', 'paused', 'evaluation', 'admitted'].includes(row.state)) throw new CoreError('forbidden')
       if (row.passport === JSON.stringify(passport)) return previous
       const version = String(Number(previous) + 1)
       const key = specializationKey(passport.specialization)
       if (this.db.prepare("SELECT 1 FROM factory_agents WHERE owner_id=? AND id!=? AND specialty=? AND state!='retired'").get(owner, id, key))
         throw new CoreError('conflict')
       this.#version(owner, id, version, passport)
-      this.db.prepare('UPDATE factory_agents SET version=?,specialty=? WHERE owner_id=? AND id=?').run(version, key, owner, id)
+      this.db.prepare('UPDATE factory_agents SET version=?,specialty=?,state=? WHERE owner_id=? AND id=?').run(version, key, row.state === 'paused' ? 'paused' : 'preparation', owner, id)
       this.event(owner, 'owner', 'revised', id, version)
       return version
     })
@@ -154,9 +154,9 @@ export class FactoryStore {
     this.#transaction(() => {
       const row = this.agent(owner, id, version)
       const transitions = {
-        pause: { from: ['preparation'], to: 'paused', event: 'paused' },
-        isolate: { from: ['preparation', 'paused'], to: 'isolated', event: 'isolated' },
-        retire: { from: ['preparation', 'paused', 'isolated'], to: 'retired', event: 'retired' },
+        pause: { from: ['preparation', 'evaluation', 'admitted'], to: 'paused', event: 'paused' },
+        isolate: { from: ['preparation', 'paused', 'evaluation', 'admitted'], to: 'isolated', event: 'isolated' },
+        retire: { from: ['preparation', 'paused', 'isolated', 'evaluation', 'admitted'], to: 'retired', event: 'retired' },
         resume: { from: ['paused'], to: 'preparation', event: 'resumed' },
       } as const
       const choice = transitions[action]
@@ -209,10 +209,15 @@ export class FactoryStore {
   }
 
   totals(owner: string) {
-    return { trials: this.#taskCounts(owner, 'factory_trials'), production: this.#taskCounts(owner, 'agent_tasks'),
+    const production = this.#taskCounts(owner, 'agent_tasks')
+    const academy = this.db.prepare(`SELECT count(*) FILTER(WHERE state='running') AS active,
+      count(*) FILTER(WHERE state='completed') AS completed FROM academy_runs WHERE owner_id=? AND phase='production'`)
+      .get(owner) as FactoryOverview['production']
+    return { trials: this.#taskCounts(owner, 'factory_trials'),
+      production: { active: production.active + academy.active, completed: production.completed + academy.completed },
       pending: this.db.prepare("SELECT count(*) AS amount FROM factory_proposals WHERE owner_id=? AND state='proposed'").get(owner)?.amount as number,
       cost: this.db.prepare(`SELECT ${total} FROM model_charges c WHERE owner_id=? AND
-        (conversation_id LIKE 'agent:%' OR conversation_id LIKE 'factory:%')`).get(owner) as AgentCost }
+        (conversation_id LIKE 'agent:%' OR conversation_id LIKE 'factory:%' OR conversation_id LIKE 'academy:%')`).get(owner) as AgentCost }
   }
 
   cardMetrics(owner: string, id: string, builtin?: AgentRole) {
@@ -224,9 +229,12 @@ export class FactoryStore {
         WHERE t.owner_id=? AND a.role=?`).get(owner, builtin) as AgentCost,
     }
     return {
-      active: this.db.prepare("SELECT count(*) AS amount FROM factory_trials WHERE owner_id=? AND agent_id=? AND state='running'").get(owner, id)?.amount as number,
-      cost: this.db.prepare(`SELECT ${total} FROM factory_trials t JOIN model_charges c
-        ON c.conversation_id='factory:'||t.id AND c.turn_id=t.id AND c.owner_id=t.owner_id WHERE t.owner_id=? AND t.agent_id=?`).get(owner, id) as AgentCost,
+      active: this.db.prepare(`SELECT
+        (SELECT count(*) FROM factory_trials WHERE owner_id=? AND agent_id=? AND state='running') +
+        (SELECT count(*) FROM academy_runs WHERE owner_id=? AND agent=? AND state='running') AS amount`).get(owner, id, owner, id)?.amount as number,
+      cost: this.db.prepare(`SELECT ${total} FROM model_charges c WHERE c.owner_id=? AND c.conversation_id IN (
+        SELECT 'factory:'||id FROM factory_trials WHERE owner_id=c.owner_id AND agent_id=?
+        UNION ALL SELECT 'academy:'||id FROM academy_runs WHERE owner_id=c.owner_id AND agent=?)`).get(owner, id, id) as AgentCost,
     }
   }
 

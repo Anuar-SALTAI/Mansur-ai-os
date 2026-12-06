@@ -2250,3 +2250,7 @@ kbd {
 
 .mansur-factory-row { display: contents; }
 .mansur-agent-panel fieldset { min-width: 0; border: 1px solid #376770; }
+
+.mansur-academy-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mansur-academy-panel pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mansur-academy-panel label { display: grid; gap: .25rem; margin-block: .4rem; }

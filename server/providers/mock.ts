@@ -3,7 +3,7 @@ import { mockRoleReply } from '../agents/roles.ts'
 import type { ModelProvider, ModelRequest } from './model.ts'
 
 export class MockProvider implements ModelProvider {
-  async *stream({ messages, locale, signal, instructions }: ModelRequest) {
+  async *stream({ messages, locale, signal, instructions, structured }: ModelRequest) {
     const input = messages.at(-1)?.content ?? ''
     if (instructions.startsWith('MANSUR_FACTORY_TRIAL_V1\n')) {
       signal.throwIfAborted()
@@ -15,6 +15,13 @@ export class MockProvider implements ModelProvider {
         limitations: locale === 'kk' ? 'Бұл пәндік бағалаусыз жергілікті сынақ.' : 'Локальная проверка исполнения без предметной оценки.',
         evidence: [task.slice(0, 240)],
       })
+      return
+    }
+    if (structured?.name === 'mansur_academy_answer_v1' || structured?.name === 'mansur_academy_review_v1') {
+      signal.throwIfAborted()
+      const limitations = locale === 'kk' ? 'Жергілікті техникалық сынақ.' : 'Локальный технический прогон.'
+      if (structured.name === 'mansur_academy_review_v1') yield JSON.stringify({ accepted: true, feedback: limitations })
+      else yield JSON.stringify({ answer: limitations, limitations, evidence: [] })
       return
     }
     const role = mockRoleReply(input, instructions, locale)

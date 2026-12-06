@@ -1,3 +1,4 @@
+import type { AgentAcademy } from '../academy/service.ts'
 import type { AgentFactory } from '../factory/service.ts'
 import { abortable } from '../providers/abortable.ts'
 import { randomUUID } from 'node:crypto'
@@ -47,14 +48,16 @@ export class MasterAgent {
   readonly #tools: InternetTools
   readonly #timeout: number
   readonly #factory?: AgentFactory
+  readonly #academy?: AgentAcademy
   #active?: Job
 
-  constructor(memory: Memory, models: ModelRouter, tools?: InternetTools, timeout = 90_000, factory?: AgentFactory) {
+  constructor(memory: Memory, models: ModelRouter, tools?: InternetTools, timeout = 90_000, factory?: AgentFactory, academy?: AgentAcademy) {
     this.#memory = memory
     this.#models = models
     this.#tools = tools ?? new InternetTools()
     this.#timeout = timeout
     this.#factory = factory
+    this.#academy = academy
   }
 
   #principal(principal: Principal, manage = false) {
@@ -82,6 +85,7 @@ export class MasterAgent {
     if (Object.values(settings.models).some((id) => !this.#models.get(id))) throw new CoreError('model_not_allowed')
     if (settings.budgetCents > this.#memory.billing.report(owner).limits.requestCents) throw new CoreError('budget_limit')
     if (this.#active?.owner === owner) this.#active.controller.abort()
+    this.#academy?.halt(owner)
     return this.#memory.agents.setPreferences(owner, settings)
   }
 
@@ -237,6 +241,7 @@ export class MasterAgent {
       if (command.action === 'stop' || 'role' in command && command.role === 'master') {
         this.#factory?.halt(owner)
       }
+      if (command.action === 'stop' || 'role' in command && (command.role === 'master' || command.role === 'reviewer')) this.#academy?.halt(owner)
       if (command.action !== 'resume' && this.#active?.owner === owner) this.#active.controller.abort()
     }
     return this.view(principal)
