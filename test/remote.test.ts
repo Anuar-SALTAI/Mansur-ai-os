@@ -58,7 +58,7 @@ function telegramFixture(db: TestMemory, core = createCore(db), options: Partial
   let downloads = 0
   const transport: TelegramTransport = {
     async poll() { return [] }, async send(chat, text) { assert.equal(chat, user); sent.push(text) },
-    async download() { downloads++; return Buffer.from(fakeOpus, 'base64') },
+    async download() { downloads++; return { bytes: Buffer.from(fakeOpus, 'base64') } },
     async speak(chat, value) { assert.equal(chat, user); audio.push(value.type) },
   }
   const voice = new VoiceSessionManager(db, {})

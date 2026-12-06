@@ -1,7 +1,7 @@
 import { CoreError } from '../errors.ts'
 import type { SpeechAudio } from '../voice/providers.ts'
 import { telegramVoiceLimit } from './telegram-audio.ts'
-import { voiceStage, type TelegramVoiceAudit } from './telegram-voice-diagnostics.ts'
+import { TelegramVoiceFailure, voiceStage, type TelegramVoiceAudit } from './telegram-voice-diagnostics.ts'
 
 export type TelegramVoice = { file_id: string; duration: number; file_size?: number; mime_type?: string }
 export type TelegramUpdate = {
@@ -12,7 +12,8 @@ export type TelegramUpdate = {
 export interface TelegramTransport {
   poll(offset: number | undefined, signal: AbortSignal): Promise<TelegramUpdate[]>
   send(chat: number, text: string, signal: AbortSignal): Promise<void>
-  download(id: string, signal: AbortSignal, audit?: TelegramVoiceAudit): Promise<Buffer>
+  download(id: string, signal: AbortSignal, audit?: TelegramVoiceAudit, messageSize?: number):
+    Promise<{ bytes: Buffer; verifiedSize?: number }>
   speak(chat: number, audio: SpeechAudio, signal: AbortSignal): Promise<void>
 }
 
@@ -28,10 +29,10 @@ function telegramStatus(status: unknown) {
 
 function transportError(error: unknown, deadline: AbortSignal) {
   return deadline.aborted ? new CoreError('timeout') :
-    error instanceof CoreError ? error : new CoreError('provider_connection')
+    error instanceof CoreError || error instanceof TelegramVoiceFailure ? error : new CoreError('provider_connection')
 }
 
-async function read(response: Response, limit: number) {
+async function read(response: Response, limit: number, expectedSize?: number) {
   if (!response.ok) {
     await response.body?.cancel().catch(() => {})
     throw telegramStatus(response.status)
@@ -48,15 +49,32 @@ async function read(response: Response, limit: number) {
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > limit) throw new CoreError('body_limit')
       chunks.push(value)
+      if (size > limit) throw new CoreError('body_limit')
+      if (expectedSize !== undefined && size > expectedSize) throw new TelegramVoiceFailure('download', 'download_size_mismatch')
     }
+    if (expectedSize !== undefined && size !== expectedSize) throw new TelegramVoiceFailure('download', 'download_size_mismatch')
     return Buffer.concat(chunks, size)
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
     for (const chunk of chunks) chunk.fill(0)
   }
+}
+
+function responseSize(response: Response, expectedSize?: number) {
+  if (!response.ok) return expectedSize
+  if (response.status !== 200 || response.headers.has('Content-Range')) throw new TelegramVoiceFailure('download', 'download_partial')
+  const encoding = response.headers.get('Content-Encoding')
+  const length = response.headers.get('Content-Length')
+  // Fetch returns decoded bytes. A compressed HTTP length does not describe those bytes.
+  if (length === null || encoding && encoding.toLowerCase() !== 'identity') return expectedSize
+  const size = /^\d+$/u.test(length) ? Number(length) : 0
+  if (size > telegramVoiceLimit) throw new CoreError('body_limit')
+  if (size < 1 || expectedSize !== undefined && size !== expectedSize) {
+    throw new TelegramVoiceFailure('download', 'download_size_mismatch')
+  }
+  return size
 }
 
 export class TelegramBotApi implements TelegramTransport {
@@ -102,7 +120,7 @@ export class TelegramBotApi implements TelegramTransport {
     await this.#call('sendMessage', { chat_id: chat, text: text.slice(0, 3800), link_preview_options: { is_disabled: true } }, signal)
   }
 
-  async download(id: string, signal: AbortSignal, audit?: TelegramVoiceAudit) {
+  async download(id: string, signal: AbortSignal, audit?: TelegramVoiceAudit, messageSize?: number) {
     await voiceStage('file_id', signal, audit, () => {
       if (typeof id !== 'string' || !validFileId.test(id)) throw new CoreError('voice_audio')
     })
@@ -117,11 +135,20 @@ export class TelegramBotApi implements TelegramTransport {
       return file.file_path
     })
     return voiceStage('download', signal, audit, async () => {
+      if (messageSize !== undefined && file?.file_size !== undefined && messageSize !== file.file_size) {
+        throw new TelegramVoiceFailure('download', 'download_size_mismatch')
+      }
+      const verifiedSize = messageSize ?? (typeof file?.file_size === 'number' ? file.file_size : undefined)
       const deadline = AbortSignal.timeout(10_000)
       try {
         const response = await this.#fetch(endpoint + '/file/bot' + this.#token + '/' + path,
-          { signal: AbortSignal.any([signal, deadline]), redirect: 'error' })
-        return await read(response, telegramVoiceLimit)
+          { signal: AbortSignal.any([signal, deadline]), redirect: 'error', headers: { 'Accept-Encoding': 'identity' } })
+        let expectedSize: number | undefined
+        try { expectedSize = responseSize(response, verifiedSize) } catch (error) {
+          await response.body?.cancel().catch(() => {})
+          throw error
+        }
+        return { bytes: await read(response, telegramVoiceLimit, expectedSize), verifiedSize }
       } catch (error) {
         throw transportError(error, deadline)
       }

@@ -205,9 +205,9 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
           (voice.file_size !== undefined && (!Number.isSafeInteger(voice.file_size) || voice.file_size <= 0 ||
             voice.file_size > telegramVoiceLimit))) throw new CoreError('voice_length')
       })
-      const bytes = await this.#wire.download(voice.file_id, signal, this.#auditVoice)
+      const { bytes, verifiedSize } = await this.#wire.download(voice.file_id, signal, this.#auditVoice, voice.file_size)
       try {
-        const wav = await this.#decode(bytes, signal, this.#auditVoice)
+        const wav = await this.#decode(bytes, signal, this.#auditVoice, { verifiedSize, durationSeconds: voice.duration })
         try {
           const spoken = await voiceStage('stt', signal, this.#auditVoice, () =>
             this.#voice.transcribe(principal, conversation, randomUUID(), wav, signal))

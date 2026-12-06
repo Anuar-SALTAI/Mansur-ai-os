@@ -1,12 +1,25 @@
 import { SAMPLE_RATE, WAV_HEADER_BYTES } from '../../shared/voice.ts'
 import { duration } from '../voice/audio.ts'
 import { opusRate, unpackTelegramOpus } from './telegram-ogg.ts'
-import { TelegramVoiceFailure, voiceStage, type TelegramVoiceAudit } from './telegram-voice-diagnostics.ts'
+import { TelegramVoiceFailure, telegramNoEosWarning, voiceStage, type TelegramVoiceAudit } from './telegram-voice-diagnostics.ts'
 
 export { telegramVoiceLimit } from './telegram-ogg.ts'
 
-export async function telegramWav(bytes: Buffer, signal: AbortSignal, audit?: TelegramVoiceAudit) {
-  const audio = await voiceStage('ogg', signal, audit, () => unpackTelegramOpus(bytes))
+export async function telegramWav(bytes: Buffer, signal: AbortSignal, audit?: TelegramVoiceAudit,
+  source?: { verifiedSize?: number; durationSeconds: number }) {
+  const audio = await voiceStage('ogg', signal, audit, () => {
+    const audio = unpackTelegramOpus(bytes)
+    // With no EOS, a valid prefix ending on a page boundary also parses cleanly.
+    if (!audio.hasEos && source) {
+      const failure = source.verifiedSize !== bytes.length ? 'ogg_eos_unverified' :
+        Math.abs(audio.playable - source.durationSeconds * opusRate) >= opusRate ? 'ogg_duration_mismatch' : undefined
+      if (failure) {
+        audio.release()
+        throw new TelegramVoiceFailure('ogg', failure)
+      }
+    }
+    return audio
+  })
   try {
     const decoder = await voiceStage('decoder', signal, audit, async () => {
       const { OpusDecoder } = await import('opus-decoder')
@@ -26,11 +39,13 @@ export async function telegramWav(bytes: Buffer, signal: AbortSignal, audit?: Te
         return decoded
       })
       try {
-        return await voiceStage('wav', signal, audit, () => {
+        const wav = await voiceStage('wav', signal, audit, () => {
           const wav = pcmWav(result.channelData, Math.floor(audio.playable / 3), audio.preSkip, 10 ** (audio.gain / 5120))
           duration(wav)
           return wav
         })
+        if (!audio.hasEos) audit?.('ogg', telegramNoEosWarning)
+        return wav
       } finally { result.channelData.forEach((data) => data.fill(0)) }
     } finally { decoder.free() }
   } finally { audio.release() }

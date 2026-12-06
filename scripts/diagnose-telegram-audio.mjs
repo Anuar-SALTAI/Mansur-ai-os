@@ -1,7 +1,7 @@
 import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { telegramVoiceLimit, telegramWav } from '../server/remote/telegram-audio.ts'
-import { TelegramVoiceFailure } from '../server/remote/telegram-voice-diagnostics.ts'
+import { TelegramVoiceFailure, telegramNoEosWarning } from '../server/remote/telegram-voice-diagnostics.ts'
 import { duration } from '../server/voice/audio.ts'
 
 async function analyze(path) {
@@ -17,9 +17,13 @@ async function analyze(path) {
       if (!bytesRead) break
       total += bytesRead
     }
-    const wav = await telegramWav(data.subarray(0, total), AbortSignal.timeout(10_000))
+    if (total !== stat.size) return { ok: false, stage: 'input', code: 'size_changed' }
+    let warning
+    const wav = await telegramWav(data.subarray(0, total), AbortSignal.timeout(10_000), (_stage, code) => {
+      if (code === telegramNoEosWarning) warning = code
+    })
     try {
-      return { ok: true, durationMs: Math.round(duration(wav) * 1_000) }
+      return { ok: true, durationMs: Math.round(duration(wav) * 1_000), warning }
     } finally { wav.fill(0) }
   } finally {
     data.fill(0)

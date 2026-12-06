@@ -59,16 +59,34 @@ test('one-shot launch credentials preserve exact UTF-8 password and CRLF without
   await assert.rejects(readLaunchCredentials(pipe('x'.repeat(2049)), 0), { message: 'invalid_credential' })
 })
 
+type Transfer = 'message-only' | 'file-only' | 'no-api-size' | 'short' | 'long' | 'metadata-conflict' |
+  'http-length-conflict' | 'partial' | 'duration-mismatch'
 type Scenario = { stt?: 'azure' | 'elevenlabs'; failure?: 'tts' | 'audio_delivery' | 'get_file' | 'file_path' | 'ogg_crc' |
-  'stt_budget' | 'stt_consent'; language?: 'ru' | 'kk' }
-async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Scenario = {}) {
+  'stt_budget' | 'stt_consent'; language?: 'ru' | 'kk'; noEos?: boolean; transfer?: Transfer }
+
+function endOfPages(audio: Buffer, pages: number) {
+  let offset = 0
+  for (let page = 0; page < pages; page++) {
+    assert.equal(audio.toString('ascii', offset, offset + 4), 'OggS')
+    const laces = audio.subarray(offset + 27, offset + 27 + audio[offset + 26])
+    offset += 27 + laces.length + laces.reduce((sum, size) => sum + size, 0)
+  }
+  return offset
+}
+
+async function callScenario({ stt = 'elevenlabs', failure, language = 'kk', noEos, transfer }: Scenario = {}) {
   using db = new TestMemory(':memory:')
   const audit: Parameters<TelegramVoiceAudit>[] = []
   const calls: string[] = []
   const messages: string[] = []
   const now = Math.floor(Date.now() / 1_000) * 1_000
   const chat = 875_355
-  const audioFile = Buffer.from(readFileSync(join(fixtures, stt === 'azure' ? 'web-k.ogg.b64' : 'android-eos.ogg.b64'), 'utf8'), 'base64')
+  const source = Buffer.from(readFileSync(join(fixtures, stt === 'azure' ? 'web-k.ogg.b64' : 'android-eos.ogg.b64'), 'utf8'), 'base64')
+  const audioFile = noEos ? source.subarray(0, stt === 'azure' ? endOfPages(source, 7) : endOfPages(source, 102)) : source
+  const seconds = stt === 'azure' ? 5 : noEos ? 2 : 4
+  const messageSize = transfer === 'file-only' || transfer === 'no-api-size' ? undefined : audioFile.length
+  const fileSize = transfer === 'message-only' || transfer === 'no-api-size' ? undefined :
+    transfer === 'metadata-conflict' ? audioFile.length + 1 : audioFile.length
   if (failure === 'ogg_crc') audioFile[audioFile.length - 2] ^= 1
   const response = (result: unknown) => Response.json({ ok: true, result })
   const fileId = 'audio-fixture_id'
@@ -82,11 +100,18 @@ async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Sc
         calls.push('getFile')
         assert.deepEqual(JSON.parse(String(init?.body)), { file_id: fileId })
         if (failure === 'get_file') throw new Error(String(input))
-        return response({ file_path: failure === 'file_path' ? '../private.oga' : filePath, file_size: audioFile.length })
-      case 'file_19.oga':
+        return response({ file_path: failure === 'file_path' ? '../private.oga' : filePath, file_size: fileSize })
+      case 'file_19.oga': {
         calls.push('download')
         assert.equal(url.pathname, '/file/bot' + token + '/' + filePath)
-        return new Response(new Uint8Array(audioFile), { headers: { 'Content-Type': 'application/octet-stream' } })
+        assert.equal(new Headers(init?.headers).get('accept-encoding'), 'identity')
+        const body = transfer === 'short' ? audioFile.subarray(0, endOfPages(audioFile, 101)) :
+          transfer === 'long' ? Buffer.concat([audioFile, Buffer.alloc(1)]) : audioFile
+        const headers = new Headers({ 'Content-Type': 'application/octet-stream' })
+        if (transfer === 'http-length-conflict') headers.set('Content-Length', String(audioFile.length + 1))
+        if (transfer === 'no-api-size') headers.set('Content-Length', String(audioFile.length))
+        return new Response(new Uint8Array(body), { headers, status: transfer === 'partial' ? 206 : 200 })
+      }
       case 'sendMessage': {
         const data = JSON.parse(String(init?.body)) as { chat_id: number; text: string }
         assert.equal(data.chat_id, chat)
@@ -120,7 +145,7 @@ async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Sc
       const file = init.body.get('file')
       assert.ok(file instanceof File)
       assert.equal(file.type, 'audio/wav')
-      assert.ok(Math.abs(duration(Buffer.from(await file.arrayBuffer())) - 4) < 0.03)
+      assert.ok(Math.abs(duration(Buffer.from(await file.arrayBuffer())) - seconds) < 0.03)
       return Response.json({ text: voiceTranscript, language_code: 'kaz' })
     }
     calls.push('eleven-tts')
@@ -172,12 +197,14 @@ async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Sc
     gateway.manage({ action: 'confirmTelegram', password, user: chat, chat })
     messages.length = 0
     calls.length = 0
-    const incoming = update(2, { voice: { file_id: fileId, duration: stt === 'azure' ? 5 : 4, file_size: audioFile.length, mime_type: 'audio/ogg' } })
+    const incoming = update(2, { voice: { file_id: fileId, duration: transfer === 'duration-mismatch' ? seconds + 2 : seconds,
+      file_size: messageSize, mime_type: 'audio/ogg' } })
     await channel.accept(incoming, signal)
     await channel.idle()
     await channel.accept(incoming, signal)
     await channel.idle()
-    return { messages, calls, audit, turns: db.detail(uid, conversation)?.turns, costs: db.billing.voiceCosts(uid) }
+    return { messages, calls, audit, turns: db.detail(uid, conversation)?.turns,
+      agents: core.agents.view(owner).tasks.length, costs: db.billing.voiceCosts(uid) }
   } finally { await core.stop() }
 }
 
@@ -196,6 +223,37 @@ test('Telegram getFile and download through ElevenLabs or Azure STT, Luna and El
     assert.ok(result.costs.text.month > 0)
     assert.equal(result.costs.tts.estimatedMonth, ttsRate * voiceAnswer.length)
     assert.ok(Object.values(result.costs).every((cost) => cost.reserved === 0))
+  }
+})
+
+test('complete Telegram audio without EOS reaches both STT providers, Luna and TTS with a warning and normal billing', async () => {
+  for (const [stt, transfer, seconds] of [['elevenlabs', 'message-only', 2], ['azure', 'file-only', 5]] as const) {
+    const { messages, calls, audit, turns, costs } = await callScenario({ noEos: true, stt, transfer })
+    assert.deepEqual(messages, [voiceAnswer])
+    assert.deepEqual(calls, ['getFile', 'download', stt === 'azure' ? 'azure-stt' : 'eleven-stt', 'luna', 'sendMessage', 'eleven-tts', 'sendVoice'])
+    assert.deepEqual(audit.filter(([, code]) => code !== 'ok'), [['ogg', 'ogg_no_eos']])
+    assert.equal(turns?.[0]?.status, 'completed')
+    assert.equal(costs.stt.estimatedMonth, sttRate * seconds)
+    assert.ok(costs.text.month > 0 && costs.tts.month > 0)
+    assert.ok(Object.values(costs).every((cost) => cost.reserved === 0))
+  }
+})
+
+test('Telegram rejects size conflicts, partial downloads and unverified or substantially short EOF before STT and agents', async () => {
+  for (const [transfer, stage, reason] of [
+    ['short', 'download', 'download_size_mismatch'], ['long', 'download', 'download_size_mismatch'],
+    ['metadata-conflict', 'download', 'download_size_mismatch'], ['http-length-conflict', 'download', 'download_size_mismatch'],
+    ['partial', 'download', 'download_partial'], ['no-api-size', 'ogg', 'ogg_eos_unverified'],
+    ['duration-mismatch', 'ogg', 'ogg_duration_mismatch'],
+  ] as const) {
+    const { messages, calls, audit, turns, agents, costs } = await callScenario({ noEos: true, transfer })
+    assert.deepEqual(audit.at(-1), [stage, reason])
+    assert.deepEqual(calls, transfer === 'metadata-conflict' ? ['getFile', 'sendMessage'] : ['getFile', 'download', 'sendMessage'])
+    assert.equal(messages.length, 1)
+    assert.ok(messages[0].endsWith(stage + '/' + reason))
+    assert.equal(turns?.length, 0)
+    assert.equal(agents, 0)
+    assert.ok(Object.values(costs).every((cost) => cost.reserved === 0 && cost.month === 0))
   }
 })
 

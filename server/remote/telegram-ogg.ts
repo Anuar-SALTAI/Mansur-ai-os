@@ -170,11 +170,14 @@ export function unpackTelegramOpus(bytes: Buffer) {
       page++
     }
     if (chunks.length) fail('ogg_eos_continuation')
-    if (!ended || endGranule === undefined) fail('ogg_eos_missing')
-    const playable = endGranule - baseGranule - BigInt(preSkip)
+    // At a clean EOF without EOS, retain only samples up to the last completed audio page.
+    const finalGranule = endGranule ?? previousGranule
+    if (finalGranule === undefined) fail('opus_no_audio')
+    const playable = finalGranule - baseGranule - BigInt(preSkip)
     if (playable < 0n) fail('opus_pre_skip')
     if (playable < 3n || playable > BigInt(maximumSamples)) fail('opus_duration_limit')
-    return { packets, channels, preSkip, gain, total, playable: Number(playable), release: () => copies.forEach((packet) => packet.fill(0)) }
+    return { packets, channels, preSkip, gain, total, hasEos: ended, playable: Number(playable),
+      release: () => copies.forEach((packet) => packet.fill(0)) }
   } catch (error) {
     copies.forEach((packet) => packet.fill(0))
     throw error

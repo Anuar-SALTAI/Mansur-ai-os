@@ -24,7 +24,8 @@ const oggReasons = {
   ogg_granule_delta: { ru: 'Разница позиций страниц не совпадает с длительностью пакетов.', kk: 'Бет орындарының айырмасы пакеттер ұзақтығына сай емес.' },
   ogg_granule_end: { ru: 'Конечная позиция выходит за границы последней аудиостраницы.', kk: 'Соңғы орын аудио бетінің шегінен тыс.' },
   ogg_eos_continuation: { ru: 'Последний пакет обрывается при завершении потока.', kk: 'Ағын аяқталғанда соңғы пакет үзіліп қалған.' },
-  ogg_eos_missing: { ru: 'Флаг окончания потока отсутствует.', kk: 'Ағынның аяқталу жалаушасы жоқ.' },
+  ogg_eos_unverified: { ru: 'У записи нет флага окончания, и Telegram не подтвердил её размер.', kk: 'Жазбаның аяқталу жалаушасы жоқ және Telegram оның өлшемін растаған жоқ.' },
+  ogg_duration_mismatch: { ru: 'Длительность звука не совпадает с длительностью, указанной в Telegram.', kk: 'Дыбыстың ұзақтығы Telegram көрсеткен ұзақтыққа сәйкес емес.' },
   ogg_after_eos: { ru: 'После окончания потока обнаружены данные.', kk: 'Ағын аяқталғаннан кейін дерек бар.' },
   opus_head_magic: { ru: 'Заголовок OpusHead отсутствует.', kk: 'OpusHead тақырыбы жоқ.' },
   opus_head_size: { ru: 'Длина OpusHead недопустима.', kk: 'OpusHead ұзындығына рұқсат жоқ.' },
@@ -44,8 +45,10 @@ const oggReasons = {
 } satisfies Record<string, Record<Locale, string>>
 
 export type OggCode = keyof typeof oggReasons
-type DiagnosticCode = ErrorCode | OggCode | 'opus_frame_invalid' | 'opus_decode_shape' | 'decoder_permission' | 'decoder_unavailable' | 'cancelled'
-export type TelegramVoiceAudit = (stage: TelegramVoiceStage, code: DiagnosticCode | 'ok') => void
+type DiagnosticCode = ErrorCode | OggCode | 'download_size_mismatch' | 'download_partial' |
+  'opus_frame_invalid' | 'opus_decode_shape' | 'decoder_permission' | 'decoder_unavailable' | 'cancelled'
+export const telegramNoEosWarning = 'ogg_no_eos'
+export type TelegramVoiceAudit = (stage: TelegramVoiceStage, code: DiagnosticCode | typeof telegramNoEosWarning | 'ok') => void
 
 const stages: Record<TelegramVoiceStage, Record<Locale, string>> = {
   metadata: { ru: 'Проверка голосового сообщения', kk: 'Дауыс хабарламасын тексеру' },
@@ -66,6 +69,8 @@ const stages: Record<TelegramVoiceStage, Record<Locale, string>> = {
 
 const reasons: Partial<Record<DiagnosticCode, Record<Locale, string>>> = {
   ...oggReasons,
+  download_size_mismatch: { ru: 'Размер аудиофайла не совпадает с данными Telegram.', kk: 'Аудиофайл өлшемі Telegram деректеріне сәйкес емес.' },
+  download_partial: { ru: 'Telegram вернул только часть файла.', kk: 'Telegram файлдың бір бөлігін ғана жіберді.' },
   opus_frame_invalid: { ru: 'Libopus отклонил аудиопакет.', kk: 'Libopus аудио пакетті қабылдамады.' },
   opus_decode_shape: { ru: 'Декодер вернул неожиданный формат или число сэмплов.', kk: 'Декодер күтпеген пішім не үлгі санын қайтарды.' },
   voice_audio: { ru: 'Формат или структура аудио не прошли проверку.', kk: 'Аудио пішімі немесе құрылымы тексеруден өтпеді.' },
