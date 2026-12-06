@@ -1,3 +1,4 @@
+import { AgentFactory } from './factory/service.ts'
 import { randomUUID } from 'node:crypto'
 import { MasterAgent } from './agents/service.ts'
 import { internetModes, type ResearchInput, type ResearchProgress } from '../shared/internet.ts'
@@ -64,6 +65,7 @@ function check(principal: Principal, operation: Operation) {
 
 export class MansurCore {
   readonly agents: MasterAgent
+  readonly factory: AgentFactory
   readonly autonomy: Autonomy
   readonly #memory: Memory
   readonly #router: ModelRouter
@@ -75,7 +77,8 @@ export class MansurCore {
 
   constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available'], internet?: InternetTools) {
     this.#memory = memory
-    this.agents = new MasterAgent(memory, router, internet)
+    this.factory = new AgentFactory(memory, router)
+    this.agents = new MasterAgent(memory, router, internet, undefined, this.factory)
     this.autonomy = new Autonomy(memory, this.agents, internet)
     this.#router = router
     this.#timeoutMs = timeoutMs
@@ -368,7 +371,7 @@ export class MansurCore {
     this.autonomy.stop()
     const active = this.#active
     active?.controller.abort()
-    await Promise.all([active?.finished, this.agents.stop()])
+    await Promise.all([active?.finished, this.agents.stop(), this.factory.stop()])
     this.autonomy.finalize()
   }
 
@@ -600,6 +603,16 @@ export class MansurCore {
     if (input.research && (!canResearch || input.handsFree)) throw new CoreError('invalid_request')
     if (canResearch && !input.research && !input.direct) {
       transportSignal.throwIfAborted()
+      const registryReply = this.factory.dialogue(principal, text, locale)
+      if (registryReply) {
+        assertNoMemorySecrets(text)
+        this.#memory.start(principal.userId, conversationId, turnId, text, locale, persona.version, { isolated: true, voiceSession })
+        this.#memory.finish(conversationId, turnId, registryReply, 'completed', null)
+        await emit({ type: 'started', conversationId, turnId, memoryIsolated: true, ...(voiceSession && { memorySpeech: true }) })
+        await emit({ type: 'delta', conversationId, turnId, delta: registryReply })
+        await emit({ type: 'finished', conversationId, turnId, status: 'completed', error: null })
+        return
+      }
       const draft = scheduleDraft(text)
       if (draft) {
         assertNoMemorySecrets(text)

@@ -1,3 +1,4 @@
+import { factoryDialogueIntent } from '../shared/factory'
 import { AgentTurn } from './ui/AgentTurn'
 import { AutonomyPanel } from './ui/AutonomyPanel'
 import { RemotePanel } from './ui/RemotePanel'
@@ -5,6 +6,7 @@ import { remoteCopy } from './remote-copy'
 import { autonomyCopy } from './autonomy-copy'
 import type { ScheduleDraft } from '../shared/autonomy'
 import { agentCopy } from './agent-copy'
+import { FactoryPanel } from './ui/FactoryPanel'
 import { AgentPanel } from './ui/AgentPanel'
 import { memoryQuestion, parseMemoryCommand, type MemoryPreview } from '../shared/persistent-memory'
 import type { ResearchInput, ResearchSource } from '../shared/internet'
@@ -68,6 +70,7 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
+  const [factoryOpen, setFactoryOpen] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
   const [tasksOpen, setTasksOpen] = useState<{ draft?: ScheduleDraft }>()
   const [selectedAgent, setSelectedAgent] = useState<string>()
@@ -130,6 +133,7 @@ export default function App() {
   const dialogueConsent = chat.detail?.conversation.cloudTextAllowed === true
   const cloudAuthorized = consentMode === 'always' || (consentMode === 'per-conversation' && dialogueConsent)
     || (consentMode === 'per-message' && cloudConsent)
+  const localFactory = Boolean(factoryDialogueIntent(draft))
   const canSend = !cloud || (cloudAuthorized && chat.settings?.cloud !== 'disabled')
   const active = chat.active?.conversationId === id ? chat.active : null
   const latest = chat.detail?.turns.at(-1)
@@ -317,7 +321,7 @@ export default function App() {
       void previewMemory(text)
       return
     }
-    if (!canSend && !memoryQuestion(text)) return
+    if (!canSend && !memoryQuestion(text) && !localFactory) return
     follow.current = true
     setDraft('')
     setCloudConsent(false)
@@ -500,8 +504,8 @@ export default function App() {
                   <p>{v.draft}</p>
                   <button className="bl-btn" type="button" disabled={chat.busy} onClick={clearVoiceDraft}>{v.discard}</button>
                 </div>}
-                {cloud && <p className="mansur-cloud-notice">{t.cloudTextNotice}</p>}
-                {cloud && consentMode === 'per-message' && <label className="mansur-consent">
+                {cloud && !localFactory && <p className="mansur-cloud-notice">{t.cloudTextNotice}</p>}
+                {cloud && !localFactory && consentMode === 'per-message' && <label className="mansur-consent">
                   <input type="checkbox" checked={cloudConsent} disabled={chat.busy || chat.settings.cloud === 'disabled'}
                     onChange={(event) => setCloudConsent(event.target.checked)} />
                   {t.sendConsent}
@@ -518,7 +522,7 @@ export default function App() {
                   disabled={!canSend || chat.busy || capturing || deleting} send={sendResearch} />}
                 {active ? <button type="button" className="mansur-primary" disabled={handsFree || chat.stopping || active.status !== 'running'}
                   onClick={() => void chat.stop()}>{chat.stopping ? t.stopping : t.stop}</button>
-                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft) && !memoryQuestion(draft))}>{t.send}</button>}
+                  : <button type="submit" className="mansur-primary" disabled={handsFree || chat.busy || deleting || capturing || memoryPending || !draft.trim() || (!canSend && !parseMemoryCommand(draft) && !memoryQuestion(draft) && !localFactory)}>{t.send}</button>}
                 {continuation && !active && <button type="button" className="bl-btn mansur-continue"
                   disabled={handsFree || chat.busy || deleting || !canSend} onClick={continueReply}>{continuationText[locale]}</button>}
               </form>
@@ -551,12 +555,14 @@ export default function App() {
         draft={tasksOpen.draft} limit={remote ? 0 : chat.settings.billing.limits.requestCents} remote={remote} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
-        remote={chat.settings.remoteFlags}
+        remote={chat.settings.remoteFlags} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
         canUseMemory={chat.detail?.conversation.memoryEnabled === true && (!chat.settings.remoteFlags || chat.settings.remoteFlags.memory)} limitCents={chat.settings.billing.limits.requestCents}
         preferences={chat.settings.agentPreferences} initialTask={selectedAgent}
         onStarted={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setAgentOpen(false); if (id) void refreshAgentTurns(id); void chat.refreshSettings() }} />}
+      {factoryOpen && chat.factory && <FactoryPanel locale={locale} client={chat.factory} remote={remote}
+        onClose={() => { setFactoryOpen(false); void chat.refreshSettings() }} />}
       {settingsOpen && chat.settings && <SettingsPanel locale={locale} model={model} settings={chat.settings}
         onRemote={chat.remote && !remote ? () => { setSettingsOpen(false); setRemoteOpen(true) } : undefined}
         onDisconnect={remote ? () => { stopHandsFree(); void chat.disconnect() } : undefined}

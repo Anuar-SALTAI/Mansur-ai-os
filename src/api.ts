@@ -1,3 +1,4 @@
+import type { FactoryCommand, FactoryDetail, FactoryView } from '../shared/factory'
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
 import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
 import type { RemoteCommand, RemoteView } from '../shared/remote'
@@ -67,6 +68,17 @@ export function conversationApi(token: string) {
         (await request('/autonomy', token, { method: 'PUT', body: JSON.stringify({ ...config, ...approvals }) })).json() as Promise<AutonomyView>,
       resume: async (id: string, revision: number, approvals: ScheduleApprovals) =>
         (await request('/autonomy/resume', token, { method: 'POST', body: JSON.stringify({ id, revision, ...approvals }) })).json() as Promise<AutonomyView>,
+    },
+    factory: {
+      view: async () => (await request('/agent-factory', token)).json() as Promise<FactoryView>,
+      detail: async (id: string) =>
+        (await request('/agent-factory/agents/' + encodeURIComponent(id), token)).json() as Promise<FactoryDetail>,
+      propose: async (specialization: string, locale: Locale) => (await request('/agent-factory/proposals', token, {
+        method: 'POST', body: JSON.stringify({ specialization, locale }),
+      })).json() as Promise<{ id: string; existing: boolean }>,
+      manage: async (command: FactoryCommand) => (await request('/agent-factory/manage', token, {
+        method: 'POST', body: JSON.stringify(command),
+      })).json() as Promise<{ id: string }>,
     },
     agents: {
       preferences: async (settings: AgentPreferences, confirmed: boolean) => (await request('/agents/preferences', token, {

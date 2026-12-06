@@ -1,3 +1,5 @@
+import type { AgentFactory } from '../factory/service.ts'
+import { abortable } from '../providers/abortable.ts'
 import { randomUUID } from 'node:crypto'
 import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan, type AgentPreferences,
   type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
@@ -33,15 +35,6 @@ type Job = { owner: string; request: AgentRequest; generation: Record<AgentRole,
 export type ScheduledAuthority = { sources: readonly string[]; check(): void; budget(amount: number, stage: 'text' | 'search'): void }
 type Assignment<P extends AgentPhase = AgentPhase> = { role: AgentRole; phase: P; id: string }
 
-async function abortable<T>(start: () => Promise<T>, signal: AbortSignal) {
-  signal.throwIfAborted()
-  const { promise, reject } = Promise.withResolvers<never>()
-  const cancel = () => reject(signal.reason)
-  signal.addEventListener('abort', cancel, { once: true })
-  try { return await Promise.race([start(), promise]) }
-  finally { signal.removeEventListener('abort', cancel) }
-}
-
 function failure(error: unknown): ErrorCode {
   return error instanceof CoreError || error instanceof ProviderError ? error.code : 'server_error'
 }
@@ -53,13 +46,15 @@ export class MasterAgent {
   readonly #models: ModelRouter
   readonly #tools: InternetTools
   readonly #timeout: number
+  readonly #factory?: AgentFactory
   #active?: Job
 
-  constructor(memory: Memory, models: ModelRouter, tools?: InternetTools, timeout = 90_000) {
+  constructor(memory: Memory, models: ModelRouter, tools?: InternetTools, timeout = 90_000, factory?: AgentFactory) {
     this.#memory = memory
     this.#models = models
     this.#tools = tools ?? new InternetTools()
     this.#timeout = timeout
+    this.#factory = factory
   }
 
   #principal(principal: Principal, manage = false) {
@@ -239,6 +234,9 @@ export class MasterAgent {
       }
     } else {
       store.change(owner, command)
+      if (command.action === 'stop' || 'role' in command && command.role === 'master') {
+        this.#factory?.halt(owner)
+      }
       if (command.action !== 'resume' && this.#active?.owner === owner) this.#active.controller.abort()
     }
     return this.view(principal)
@@ -539,6 +537,7 @@ export class MasterAgent {
         return { summary: usableText(data.summary, 500), web: web && (data.web || Boolean(job.schedule?.sources.length)), memory: request.memory && data.memory,
           needsOwner: data.needsOwner === true, newRole: usableText(data.newRole, 300) || undefined }
       })
+      if (plan.newRole && !job.schedule) this.#factory?.consider(job.principal, plan.newRole, request.locale)
       if (plan.needsOwner) {
         await this.#assignment(job, 'master', 'report', async (): Promise<AgentReport> => ({
           summary: kk ? 'Жалғастыру үшін иесінің шешімі қажет.' : 'Для продолжения нужно решение владельца.',

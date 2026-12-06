@@ -1,6 +1,6 @@
 # MANSUR AI OS
 
-MANSUR v0.8 добавляет приватный доступ с Android и Telegram к MANSUR на домашнем компьютере. v0.8.3 поддерживает голосовые записи Telegram без EOS при подтверждённой полноте загрузки. [Удалённый доступ](docs/REMOTE_CONTROL_V0.8.md) · [Обновление и диагностика Telegram v0.8.3](docs/TELEGRAM_EOS_V0.8.3.md)
+MANSUR v0.9 добавляет Agent Factory с реестром ролей SQLite, версионируемыми паспортами и утверждаемыми испытаниями. [Agent Factory, обновление и откат](docs/AGENT_FACTORY_V0.9.md) · [Приёмка Telegram и Android v0.8.3](docs/ACCEPTANCE_V0.8.3.md)
 
 MANSUR MASTER AGENT v0.6 координирует исследователя и рецензента по явно запущенной локальной задаче. Отчёт связан с проверяемыми свидетельствами и финансовым журналом. [Руководство и обновление](docs/MASTER_AGENT_V0.6.md)
 

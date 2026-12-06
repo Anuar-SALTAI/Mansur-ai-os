@@ -10,10 +10,11 @@ import type { RemoteFlags } from '../../shared/remote'
 
 type Client = ReturnType<typeof conversationApi>['agents']
 
-export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, remote }: {
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, onFactory, remote }: {
   locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
   canUseMemory: boolean; limitCents: number; preferences?: AgentPreferences; initialTask?: string; onStarted?: () => void; onClose: () => void
   remote?: RemoteFlags
+  onFactory?: () => void
 }) {
   const t = agentCopy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
@@ -81,6 +82,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       <button type="button" className="bl-btn" onClick={() => dialog.current?.close()}>{t.close}</button>
     </header>
     <div className="mansur-model-content">
+      {onFactory && <button type="button" className="bl-btn" onClick={onFactory}>Agent Factory</button>}
       {problem && <p className="mansur-error" role="alert">{errors[locale][problem]}</p>}
       {view && <p>{t.owner} · {money(view.ownerCost)}</p>}
       {view?.halted && <p role="status">{t.halt}</p>}

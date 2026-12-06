@@ -1,3 +1,4 @@
+import { suspendRestoredFactory } from '../factory/store.ts'
 import { suspendRestoredAgents } from '../agents/store.ts'
 import { suspendRestoredSchedules } from '../autonomy/store.ts'
 import { stripRemoteTrust } from '../remote/store.ts'
@@ -127,6 +128,7 @@ export function markRestored(path: string, archivedAt: number) {
   db.prepare('INSERT OR REPLACE INTO recovery_finance VALUES (1, ?, ?)').run(archivedAt, Date.now())
   db.exec("UPDATE model_charges SET state = 'unconfirmed' WHERE state = 'reserved'")
   suspendRestoredAgents(db, 'local-owner')
+  suspendRestoredFactory(db)
   suspendRestoredSchedules(db)
   stripRemoteTrust(db)
   db.exec('COMMIT')

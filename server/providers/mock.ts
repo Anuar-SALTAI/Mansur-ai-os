@@ -5,6 +5,18 @@ import type { ModelProvider, ModelRequest } from './model.ts'
 export class MockProvider implements ModelProvider {
   async *stream({ messages, locale, signal, instructions }: ModelRequest) {
     const input = messages.at(-1)?.content ?? ''
+    if (instructions.startsWith('MANSUR_FACTORY_TRIAL_V1\n')) {
+      signal.throwIfAborted()
+      const { input: task } = JSON.parse(input) as { input: string }
+      const configuration = instructions.split('\n').at(-1)!.slice('Approved specialist configuration: '.length)
+      const { specialization } = JSON.parse(configuration) as { specialization: string }
+      yield JSON.stringify({
+        answer: specialization + ' · ' + task.slice(0, 240),
+        limitations: locale === 'kk' ? 'Бұл пәндік бағалаусыз жергілікті сынақ.' : 'Локальная проверка исполнения без предметной оценки.',
+        evidence: [task.slice(0, 240)],
+      })
+      return
+    }
     const role = mockRoleReply(input, instructions, locale)
     if (role) { signal.throwIfAborted(); yield JSON.stringify(role); return }
     const preview = Array.from(input).slice(0, 160).join('')

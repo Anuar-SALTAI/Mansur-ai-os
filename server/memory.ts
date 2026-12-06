@@ -1,3 +1,4 @@
+import { FactoryStore, factoryMigration, interruptFactory } from './factory/store.ts'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { canContinue, defaultReplyProfile, MOCK_MODEL, type CloudConsentMode, type Conversation, type ConversationDetail, type Locale, type ReplyProfile, type Turn, type TurnError, type TurnStatus } from '../shared/protocol.ts'
@@ -79,6 +80,7 @@ const migrations = [
   coordinationMigration,
   autonomyMigration,
   remoteMigration,
+  factoryMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -108,6 +110,7 @@ export class Memory {
   readonly #db: DatabaseSync
   readonly billing: Billing
   readonly agents: AgentStore
+  readonly factory: FactoryStore
   readonly autonomy: AutonomyStore
   readonly remote: RemoteStore
   readonly persistent: PersistentMemory
@@ -117,6 +120,7 @@ export class Memory {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
     this.agents = new AgentStore(this.#db, this.billing)
+    this.factory = new FactoryStore(this.#db, this.billing)
     this.autonomy = new AutonomyStore(this.#db)
     this.remote = new RemoteStore(this.#db)
     this.persistent = new PersistentMemory(this.#db)
@@ -126,6 +130,7 @@ export class Memory {
         const version = this.#db.prepare('PRAGMA user_version').get()?.user_version
         if (typeof version !== 'number') throw new Error('memory_version')
         initializeSchema(this.#db, version)
+        this.factory.seed('local-owner')
       })
     } catch (error) {
       this.#db.close()
@@ -150,6 +155,7 @@ export class Memory {
       this.#db.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'running'")
       this.billing.recoverInterrupted()
       interruptAgentWork(this.#db)
+      interruptFactory(this.#db)
       this.#db.exec("UPDATE voice_operations SET state = 'failed' WHERE state = 'running'")
     })
   }

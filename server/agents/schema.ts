@@ -72,7 +72,7 @@ function matches(schema: Schema, value: unknown): boolean {
   }
 }
 
-export function readStage<P extends AgentPhase>(phase: P, text: string): Value<(typeof schemas)[P]> {
+export function readStructured<S extends Schema>(schema: S, text: string): Value<S> {
   const trimmed = text.trim()
   if (!trimmed) throw new CoreError('provider_empty')
   // Accept only a single enclosing Markdown fence. Repair adds no provider calls
@@ -80,6 +80,10 @@ export function readStage<P extends AgentPhase>(phase: P, text: string): Value<(
   const payload = /^```(?:json)?[^\S\r\n]*\r?\n([\s\S]+?)\r?\n```$/iu.exec(trimmed)?.[1] ?? trimmed
   let value: unknown
   try { value = JSON.parse(payload) } catch { throw new CoreError('provider_json_invalid') }
-  if (!matches(schemas[phase], value)) throw new CoreError('provider_schema_invalid')
-  return value as Value<(typeof schemas)[P]>
+  if (!matches(schema, value)) throw new CoreError('provider_schema_invalid')
+  return value as Value<S>
+}
+
+export function readStage<P extends AgentPhase>(phase: P, text: string): Value<(typeof schemas)[P]> {
+  return readStructured(schemas[phase], text)
 }

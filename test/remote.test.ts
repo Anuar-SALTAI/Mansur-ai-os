@@ -145,6 +145,11 @@ test('gateway requires a loopback TLS terminator, exact origin, secure device co
     assert.equal((await api('/memory/export', 'GET', undefined, auth)).status, 403)
     assert.equal((await api('/agents/control', 'POST', { action: 'resume', confirmed: true }, auth)).status, 403)
     assert.equal((await api('/voice/settings', 'GET', undefined, auth)).status, 403)
+    assert.equal((await api('/agent-factory', 'GET', undefined, auth)).status, 200)
+    assert.equal((await api('/agent-factory/proposals', 'POST', { specialization: 'Аналитик учебных примеров', locale: 'ru' }, auth)).status, 200)
+    assert.equal(core.factory.view(owner).proposals.length, 1)
+    assert.equal((await api('/agent-factory/manage', 'POST', { action: 'approve', confirmed: true }, auth)).status, 403)
+    assert.equal((await api('/agent-factory/agents/master', 'GET', undefined, auth)).status, 403)
     assert.equal((await api('/remote/logout', 'POST', undefined, { ...auth, Cookie: cookie!.split(';')[0] })).status, 204)
     assert.equal((await api('/settings', 'GET', undefined, auth)).status, 401)
     assert.equal((await api('/session', 'POST', { password: '' }, { Cookie: cookie!.split(';')[0] })).status, 401)
@@ -179,6 +184,20 @@ test('Telegram binds only the private immutable IDs after local confirmation and
   assert.equal(db.detail(uid, conversation)?.turns.at(-1)?.scheduleDraft?.recurrence, 'daily')
   assert.equal(core.autonomy.view(owner).schedules.length, 0)
   assert.match(sent.at(-1) ?? '', /Кесте жобасы/)
+})
+
+test('linked Telegram owners can propose a specialist through dialogue, with no local approval or duplicate proposal', async () => {
+  using db = new TestMemory(':memory:')
+  const core = createCore(db)
+  const fixture = telegramFixture(db, core, { shareResults: true })
+  await fixture.bind()
+  await fixture.send(2, 'Мансұр, агент ұсын: Қойма талдаушысы')
+  await fixture.channel.idle()
+  assert.match(fixture.sent.at(-1) ?? '', /Ұсыныс Agent Factory бөлімінде сақталды/u)
+  await fixture.send(2, 'Мансұр, агент ұсын: Қойма талдаушысы')
+  await fixture.channel.idle()
+  assert.equal(core.factory.view(owner).proposals.length, 1)
+  assert.equal(core.factory.view(owner).agents.length, 3)
 })
 
 test('Telegram audio uses a bounded Ogg-to-WAV conversion, existing STT/TTS and at-most-once delivery', async () => {

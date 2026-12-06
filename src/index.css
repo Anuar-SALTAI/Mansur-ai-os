@@ -2247,3 +2247,6 @@ kbd {
   .mansur-chat .bl-btn, .mansur-model-panel .bl-btn { min-height: 36px; }
   .mansur-compose textarea { font-size: 16px; }
 }
+
+.mansur-factory-row { display: contents; }
+.mansur-agent-panel fieldset { min-width: 0; border: 1px solid #376770; }

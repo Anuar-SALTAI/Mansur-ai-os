@@ -117,11 +117,11 @@ type AuditEvent = 'login_ok' | 'unexpected_error'
 
 function allowedRemote(path: string, method: string | undefined) {
   const name = path.slice(API.length)
-  if (method === 'GET') return ['/settings', '/provider', '/conversations', '/agents', '/autonomy', '/voice/settings', '/memory', '/memory/policy'].includes(name) ||
+  if (method === 'GET') return ['/settings', '/provider', '/conversations', '/agents', '/agent-factory', '/autonomy', '/voice/settings', '/memory', '/memory/policy'].includes(name) ||
     detailPath.test(path) || consentPath.test(path) || agentTaskPath.test(path) || /^\/autonomy\/runs\/[0-9a-f-]{36}$/u.test(name)
   if (method === 'PUT') return name === '/autonomy'
   if (method !== 'POST') return false
-  return ['/conversations', '/agents/control', '/agents/proposals', '/agents/tasks', '/autonomy', '/autonomy/resume',
+  return ['/conversations', '/agents/control', '/agents/proposals', '/agents/tasks', '/agent-factory/proposals', '/autonomy', '/autonomy/resume',
     '/voice/transcribe', '/voice/speak'].includes(name) || turnsPath.test(path) || cancelPath.test(path)
 }
 
@@ -226,6 +226,13 @@ export function integrationApi(options: {
       if (method === 'GET') return json(res, 200, gateway.view())
       if (method === 'POST') return json(res, 200, gateway.manage(await body(req)))
     }
+    if (url.pathname === API + '/agent-factory' && method === 'GET') return json(res, 200, options.core().factory.view(principal))
+    if (url.pathname === API + '/agent-factory/proposals' && method === 'POST')
+      return json(res, 200, options.core().factory.propose(principal, await body(req)))
+    if (url.pathname === API + '/agent-factory/manage' && method === 'POST')
+      return json(res, 200, options.core().factory.manage(principal, await body(req, 64 * 1024)))
+    if (url.pathname.startsWith(API + '/agent-factory/agents/') && method === 'GET')
+      return json(res, 200, options.core().factory.detail(principal, url.pathname.slice((API + '/agent-factory/agents/').length)))
     if (url.pathname === API + '/agents' && method === 'GET') return json(res, 200, options.core().agents.view(principal))
     if (url.pathname === API + '/agents/control' && method === 'POST') {
       return json(res, 200, options.core().agents.control(principal, await body(req)))
