@@ -188,7 +188,7 @@ test('Telegram audio uses a bounded Ogg-to-WAV conversion, existing STT/TTS and 
   await f.bind()
   const wav = await telegramWav(Buffer.from(fakeOpus, 'base64'), signal(1000))
   assert.equal(duration(wav), 0.2)
-  await assert.rejects(telegramWav(Buffer.alloc(160), signal(1000)), { code: 'voice_audio' })
+  await assert.rejects(telegramWav(Buffer.alloc(160), signal(1000)), { stage: 'ogg', code: 'ogg_capture' })
   await f.send(2, undefined, { voice: { file_id: 'fixture-audio', duration: 1 } })
   await f.channel.idle()
   await f.send(2, undefined, { voice: { file_id: 'fixture-audio', duration: 1 } })

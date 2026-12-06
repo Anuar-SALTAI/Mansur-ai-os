@@ -59,7 +59,8 @@ test('one-shot launch credentials preserve exact UTF-8 password and CRLF without
   await assert.rejects(readLaunchCredentials(pipe('x'.repeat(2049)), 0), { message: 'invalid_credential' })
 })
 
-type Scenario = { stt?: 'azure' | 'elevenlabs'; failure?: 'tts' | 'audio_delivery' | 'get_file' | 'file_path' | 'stt_budget' | 'stt_consent'; language?: 'ru' | 'kk' }
+type Scenario = { stt?: 'azure' | 'elevenlabs'; failure?: 'tts' | 'audio_delivery' | 'get_file' | 'file_path' | 'ogg_crc' |
+  'stt_budget' | 'stt_consent'; language?: 'ru' | 'kk' }
 async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Scenario = {}) {
   using db = new TestMemory(':memory:')
   const audit: Parameters<TelegramVoiceAudit>[] = []
@@ -68,6 +69,7 @@ async function callScenario({ stt = 'elevenlabs', failure, language = 'kk' }: Sc
   const now = Math.floor(Date.now() / 1_000) * 1_000
   const chat = 875_355
   const audioFile = Buffer.from(readFileSync(join(fixtures, stt === 'azure' ? 'web-k.ogg.b64' : 'android-eos.ogg.b64'), 'utf8'), 'base64')
+  if (failure === 'ogg_crc') audioFile[audioFile.length - 2] ^= 1
   const response = (result: unknown) => Response.json({ ok: true, result })
   const fileId = 'audio-fixture_id'
   const filePath = 'voice/file_19.oga'
@@ -218,6 +220,7 @@ test('Telegram TTS or upload failure preserves the delivered Kazakh text, report
 test('Telegram voice reports safe Russian stages and never calls paid transports after failed retrieval, consent or budget', async () => {
   for (const [failure, stage, reason] of [
     ['get_file', 'get_file', 'provider_connection'], ['file_path', 'file_path', 'voice_audio'],
+    ['ogg_crc', 'ogg', 'ogg_crc'],
     ['stt_budget', 'stt', 'budget_limit'], ['stt_consent', 'stt', 'voice_consent'],
   ] as const) {
     const { messages, calls, audit, turns, costs } = await callScenario({ failure, language: 'ru' })

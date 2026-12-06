@@ -21,5 +21,5 @@ assert.ok(Math.abs(duration(wav) - Number(seconds)) < 0.03)
 assert.ok(wav.subarray(44).some((byte) => byte !== 0))
 const damaged = Buffer.from(bytes)
 damaged[damaged.length - 2] ^= 1
-await assert.rejects(telegramWav(damaged, signal), { stage: 'ogg', code: 'voice_audio' })
-await assert.rejects(telegramWav(bytes.subarray(0, -1), signal), { stage: 'ogg', code: 'voice_audio' })
+await assert.rejects(telegramWav(damaged, signal), { stage: 'ogg', code: 'ogg_crc' })
+await assert.rejects(telegramWav(bytes.subarray(0, -1), signal), { stage: 'ogg', code: /ogg_(page_header|lacing|body)/u })

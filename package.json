@@ -1,7 +1,7 @@
 {
   "name": "mansur-ai-os",
   "private": true,
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "MANSUR AI OS local text assistant",
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,8 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint src server shared scripts test vite.config.ts",
     "test": "node --test test/*.test.ts",
-    "backup": "node scripts/backup.mjs"
+    "backup": "node scripts/backup.mjs",
+    "diagnose:telegram-audio": "node scripts/diagnose-telegram-audio.mjs"
   },
   "dependencies": {
     "@react-three/fiber": "9.7.0",
@@ -23,8 +24,8 @@
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm": "3.1.0",
     "micromark-extension-gfm": "3.0.0",
-    "ogg-opus-decoder": "1.7.5",
     "openai": "7.65.0",
+    "opus-decoder": "0.7.12",
     "parse5": "8.0.0",
     "postprocessing": "6.39.4",
     "react": "19.2.8",

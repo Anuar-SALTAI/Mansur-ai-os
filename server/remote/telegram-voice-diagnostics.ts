@@ -3,7 +3,48 @@ import { CoreError } from '../errors.ts'
 
 export type TelegramVoiceStage = 'metadata' | 'file_id' | 'get_file' | 'file_path' | 'download' | 'ogg' | 'decoder' | 'decode' |
   'wav' | 'stt' | 'dialogue' | 'text_delivery' | 'tts' | 'audio_delivery'
-type DiagnosticCode = ErrorCode | 'decoder_permission' | 'decoder_unavailable' | 'cancelled'
+const oggReasons = {
+  ogg_size_limit: { ru: 'Файл превышает предельный размер.', kk: 'Файл рұқсат етілген өлшемнен үлкен.' },
+  ogg_page_header: { ru: 'Заголовок страницы Ogg неполный.', kk: 'Ogg бетінің тақырыбы толық емес.' },
+  ogg_capture: { ru: 'Страница не начинается с сигнатуры OggS.', kk: 'Бет OggS қолтаңбасынан басталмайды.' },
+  ogg_version: { ru: 'Версия контейнера Ogg не поддерживается.', kk: 'Ogg контейнерінің нұсқасына қолдау жоқ.' },
+  ogg_flags: { ru: 'В заголовке страницы установлены неизвестные флаги.', kk: 'Бет тақырыбында белгісіз жалаушалар бар.' },
+  ogg_bos: { ru: 'Флаг начала потока на неверной странице.', kk: 'Ағынның басталу жалаушасы қате бетте.' },
+  ogg_serial: { ru: 'В файле обнаружено несколько потоков Ogg.', kk: 'Файлда бірнеше Ogg ағыны анықталды.' },
+  ogg_sequence: { ru: 'Нарушен порядок страниц Ogg.', kk: 'Ogg беттерінің реті бұзылған.' },
+  ogg_continuation: { ru: 'Флаг продолжения не соответствует границе пакета.', kk: 'Жалғастыру жалаушасы пакет шекарасына сай емес.' },
+  ogg_lacing: { ru: 'Таблица сегментов страницы обрезана.', kk: 'Беттің сегмент кестесі үзіліп қалған.' },
+  ogg_body: { ru: 'Размер сегментов выходит за пределы файла.', kk: 'Сегменттердің өлшемі файл шегінен асып тұр.' },
+  ogg_crc: { ru: 'Контрольная сумма страницы не совпала.', kk: 'Беттің бақылау сомасы сәйкес келмейді.' },
+  ogg_granule_header: { ru: 'Позиция окончания страницы заголовка должна равняться нулю.', kk: 'Тақырып бетінің соңғы орны нөл болуы керек.' },
+  ogg_granule_undefined: { ru: 'На странице без завершённого пакета задана позиция.', kk: 'Аяқталған пакеті жоқ бетте орын көрсетілген.' },
+  ogg_granule_missing: { ru: 'Для аудиостраницы отсутствует позиция сэмпла.', kk: 'Аудио бетінде үлгі орны көрсетілмеген.' },
+  ogg_granule_negative: { ru: 'Позиция сэмпла имеет недопустимое отрицательное значение.', kk: 'Үлгі орнының теріс мәніне рұқсат жоқ.' },
+  ogg_granule_start: { ru: 'Первая аудиопозиция меньше числа сэмплов на странице.', kk: 'Бірінші аудио орны беттегі үлгілер санынан аз.' },
+  ogg_granule_delta: { ru: 'Разница позиций страниц не совпадает с длительностью пакетов.', kk: 'Бет орындарының айырмасы пакеттер ұзақтығына сай емес.' },
+  ogg_granule_end: { ru: 'Конечная позиция выходит за границы последней аудиостраницы.', kk: 'Соңғы орын аудио бетінің шегінен тыс.' },
+  ogg_eos_continuation: { ru: 'Последний пакет обрывается при завершении потока.', kk: 'Ағын аяқталғанда соңғы пакет үзіліп қалған.' },
+  ogg_eos_missing: { ru: 'Флаг окончания потока отсутствует.', kk: 'Ағынның аяқталу жалаушасы жоқ.' },
+  ogg_after_eos: { ru: 'После окончания потока обнаружены данные.', kk: 'Ағын аяқталғаннан кейін дерек бар.' },
+  opus_head_magic: { ru: 'Заголовок OpusHead отсутствует.', kk: 'OpusHead тақырыбы жоқ.' },
+  opus_head_size: { ru: 'Длина OpusHead недопустима.', kk: 'OpusHead ұзындығына рұқсат жоқ.' },
+  opus_head_version: { ru: 'Версия заголовка Opus не поддерживается.', kk: 'Opus тақырыбының нұсқасына қолдау жоқ.' },
+  opus_channels: { ru: 'Допустимы один или два канала.', kk: 'Бір не екі арнаға ғана рұқсат.' },
+  opus_mapping: { ru: 'Схема каналов Opus не поддерживается.', kk: 'Opus арналарының сұлбасына қолдау жоқ.' },
+  opus_tags_magic: { ru: 'Заголовок OpusTags отсутствует.', kk: 'OpusTags тақырыбы жоқ.' },
+  opus_tags_length: { ru: 'Размер полей OpusTags некорректен.', kk: 'OpusTags өрістерінің өлшемі қате.' },
+  opus_header_layout: { ru: 'Заголовок Opus размещён на неподходящей странице.', kk: 'Opus тақырыбы тиісті бетте орналаспаған.' },
+  opus_empty_packet: { ru: 'В аудио обнаружен пустой пакет вне допустимого окончания.', kk: 'Аудиода рұқсат етілген аяқталудан тыс бос пакет бар.' },
+  opus_packet_size: { ru: 'Пакет превышает размер входного буфера декодера.', kk: 'Пакет декодердің кіріс буферінен үлкен.' },
+  opus_packet_duration: { ru: 'Длительность Opus-пакета недопустима.', kk: 'Opus пакетінің ұзақтығына рұқсат жоқ.' },
+  opus_decode_limit: { ru: 'Заявленное число сэмплов превышает лимит декодирования.', kk: 'Көрсетілген үлгілер саны декодтау шегінен асады.' },
+  opus_no_audio: { ru: 'В контейнере нет завершённых аудиопакетов.', kk: 'Контейнерде аяқталған аудио пакеттер жоқ.' },
+  opus_pre_skip: { ru: 'Начальный пропуск сэмплов больше доступного аудио.', kk: 'Өткізілетін бастапқы үлгілер қолдағы аудиодан көп.' },
+  opus_duration_limit: { ru: 'Длительность полезного аудио вне допустимого диапазона.', kk: 'Пайдалы аудионың ұзақтығы рұқсат етілген аралықтан тыс.' },
+} satisfies Record<string, Record<Locale, string>>
+
+export type OggCode = keyof typeof oggReasons
+type DiagnosticCode = ErrorCode | OggCode | 'opus_frame_invalid' | 'opus_decode_shape' | 'decoder_permission' | 'decoder_unavailable' | 'cancelled'
 export type TelegramVoiceAudit = (stage: TelegramVoiceStage, code: DiagnosticCode | 'ok') => void
 
 const stages: Record<TelegramVoiceStage, Record<Locale, string>> = {
@@ -24,6 +65,9 @@ const stages: Record<TelegramVoiceStage, Record<Locale, string>> = {
 }
 
 const reasons: Partial<Record<DiagnosticCode, Record<Locale, string>>> = {
+  ...oggReasons,
+  opus_frame_invalid: { ru: 'Libopus отклонил аудиопакет.', kk: 'Libopus аудио пакетті қабылдамады.' },
+  opus_decode_shape: { ru: 'Декодер вернул неожиданный формат или число сэмплов.', kk: 'Декодер күтпеген пішім не үлгі санын қайтарды.' },
   voice_audio: { ru: 'Формат или структура аудио не прошли проверку.', kk: 'Аудио пішімі немесе құрылымы тексеруден өтпеді.' },
   voice_length: { ru: 'Размер или длительность записи вне допустимых пределов.', kk: 'Жазба өлшемі немесе ұзақтығы рұқсат етілген шектен тыс.' },
   body_limit: { ru: 'Объём данных превысил допустимый предел.', kk: 'Дерек көлемі рұқсат етілген шектен асты.' },
@@ -57,10 +101,12 @@ const reasons: Partial<Record<DiagnosticCode, Record<Locale, string>>> = {
 export class TelegramVoiceFailure extends Error {
   readonly stage: TelegramVoiceStage
   readonly code: DiagnosticCode
-  constructor(stage: TelegramVoiceStage, code: DiagnosticCode) {
+  readonly location?: { page: number; packet: number }
+  constructor(stage: TelegramVoiceStage, code: DiagnosticCode, location?: TelegramVoiceFailure['location']) {
     super(stage + '/' + code)
     this.stage = stage
     this.code = code
+    this.location = location
   }
 }
 
@@ -72,7 +118,10 @@ export async function voiceStage<T>(stage: TelegramVoiceStage, signal: AbortSign
     audit?.(stage, 'ok')
     return result
   } catch (error) {
-    if (error instanceof TelegramVoiceFailure) throw error
+    if (error instanceof TelegramVoiceFailure) {
+      if (error.stage === stage) audit?.(stage, error.code)
+      throw error
+    }
     const permission = (stage === 'decoder' || stage === 'decode') &&
       error instanceof Error && 'code' in error && error.code === 'ERR_ACCESS_DENIED'
     const code = signal.aborted ? 'cancelled' : permission ? 'decoder_permission' : error instanceof CoreError ? error.code :
