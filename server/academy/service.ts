@@ -211,6 +211,20 @@ export class AgentAcademy {
           text:evidence.text.slice(0,3200) }),task+'#'+wanted)
         return { id }
       }
+      case 'document_material': {
+        full(body,['document','edition','published','validUntil','specialization'])
+        const document = uuid(body.document)
+        const { document: source,draft } = this.#memory.knowledge.view(owner,document)
+        if (source.task && this.#memory.agents.row(owner,source.task)?.state !== 'completed') throw new CoreError('conflict')
+        if (draft.material) return { id:draft.material }
+        const id = randomUUID()
+        const publicSource = source.url?.startsWith('https:') && source.url.length<=500
+        store.addMaterial(owner,id,readMaterial({ title:source.title.slice(0,120), source:publicSource ? source.url :
+          (source.url ? source.url.slice(0,500) : 'Local import · SHA-256 '+source.fingerprint),
+          edition:body.edition,published:body.published,validUntil:body.validUntil,specialization:body.specialization,
+          category:publicSource ? 'public' : 'owner',cloud:false,text:draft.text }), 'research:'+document)
+        return { id }
+      }
       case 'verify_material':
       case 'revoke_material': {
         full(body,['id','version'])

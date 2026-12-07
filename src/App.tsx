@@ -560,7 +560,7 @@ export default function App() {
       {tasksOpen && chat.autonomy && chat.settings && <AutonomyPanel locale={locale} client={chat.autonomy} conversation={id}
         draft={tasksOpen.draft} limit={remote ? 0 : chat.settings.billing.limits.requestCents} remote={remote} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
-      {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
+      {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id} academy={!remote ? chat.academy : undefined}
         remote={chat.settings.remoteFlags}
         onAccountability={!remote && chat.accountability ? () => { setAgentOpen(false); setAccountabilityOpen(true) } : undefined} onAcademy={!remote && chat.academy ? () => { setAgentOpen(false); setAcademyOpen(true) } : undefined} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}

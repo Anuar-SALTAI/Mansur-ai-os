@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan, type AgentPreferences,
   type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
 import { researchLink, searchLanguages, type InternetProvider } from '../../shared/internet.ts'
+import { documentMimes, type ReadFailure } from '../../shared/knowledge.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import { coordinationIntent } from '../../shared/coordination.ts'
 import { MOCK_MODEL, type ErrorCode, type Usage } from '../../shared/protocol.ts'
@@ -13,9 +14,10 @@ import { followupFocus, followupPublicPlan, publicResearchPlan, researchLanguage
 import { channelAllows, permits, type Principal } from '../access.ts'
 import type { Settlement } from '../billing.ts'
 import { systemClock } from '../clock.ts'
-import { CoreError } from '../errors.ts'
+import { CoreError, DocumentError } from '../errors.ts'
 import { braveChargeModel, braveTariffVersion } from '../internet/tariffs.ts'
 import { collectEvidence, InternetTools, type ToolName, type ToolOutcome } from '../internet/tools.ts'
+import { publicTarget } from '../internet/transport.ts'
 import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { isProviderRequestId, ProviderError, type ModelRequest } from '../providers/model.ts'
@@ -51,6 +53,7 @@ export class MasterAgent {
   readonly #factory?: AgentFactory
   readonly #academy?: AgentAcademy
   #active?: Job
+  #import?: AbortController
 
   constructor(memory: Memory, models: ModelRouter, tools?: InternetTools, timeout = 90_000, factory?: AgentFactory, academy?: AgentAcademy) {
     this.#memory = memory
@@ -154,6 +157,13 @@ export class MasterAgent {
     if (!taskId(id)) throw new CoreError('invalid_request')
     const task = this.#memory.agents.detail(owner, id)
     if (!task) throw new CoreError('not_found')
+    const documents = this.#memory.knowledge.list(owner,id)
+    const failures = this.#memory.knowledge.failures(owner,id)
+    if (documents.length || failures.length || task.plan?.web) {
+      const supported = task.state === 'completed' && task.report && !task.report.insufficient && task.report.claims.length > 0 &&
+        !task.report.needsOwner && !task.review?.disputed && task.assignments.some(({role,model})=>role==='reviewer' && model!==MOCK_MODEL)
+      task.research = { outcome:task.state==='running' ? 'pending' : supported ? 'supported' : 'insufficient', documents, failures }
+    }
     for (const ref of this.#memory.agents.memoryRefs(id)) {
       const record = this.#memory.persistent.get(owner, ref.id)
       if (!record || record.revision !== ref.revision) continue
@@ -163,6 +173,43 @@ export class MasterAgent {
       } catch { /* A deleted, expired or revoked record disappears from the report. */ }
     }
     return task
+  }
+
+  #knowledgeOwner(principal: Principal) {
+    if (principal.channel !== 'local-web') throw new CoreError('forbidden')
+    return this.#principal(principal,true)
+  }
+
+  documents(principal: Principal) { return this.#memory.knowledge.list(this.#knowledgeOwner(principal)) }
+
+  document(principal: Principal, id: string, query: string, offset: number) {
+    if (!taskId(id) || query.length > 240 || !Number.isInteger(offset) || offset<0 || offset>500) throw new CoreError('invalid_request')
+    return this.#memory.knowledge.view(this.#knowledgeOwner(principal),id,query.trim(),offset)
+  }
+
+  removeDocument(principal: Principal, id: string) {
+    if (!taskId(id)) throw new CoreError('invalid_request')
+    this.#memory.knowledge.remove(this.#knowledgeOwner(principal),id)
+  }
+
+  async importDocument(principal: Principal, mime: string, name: string, bytes: Buffer, signal: AbortSignal) {
+    const owner = this.#knowledgeOwner(principal)
+    if (this.#memory.agents.halted(owner)) throw new CoreError('forbidden')
+    if (this.#import) throw new CoreError('busy')
+    if (!documentMimes.some((item)=>item===mime) || !bytes.length) throw new DocumentError('format')
+    if (!name || name.length>180 || /[\\/\p{Cc}]/u.test(name)) throw new CoreError('invalid_request')
+    let text = ''
+    try { if (mime!=='application/pdf') text = new TextDecoder('utf-8',{fatal:true}).decode(bytes) }
+    catch { throw new DocumentError('format') }
+    const controller = new AbortController()
+    this.#import = controller
+    const combined = AbortSignal.any([signal,controller.signal])
+    try {
+      const document = await this.#tools.document({mime,name,bytes,text},combined)
+      combined.throwIfAborted()
+      if (this.#memory.agents.halted(owner)) throw new CoreError('forbidden')
+      return this.#memory.knowledge.save(owner,document,'').document
+    } finally { this.#import = undefined }
   }
 
   start(principal: Principal, data: Record<string, unknown>, voiceSession?: string, schedule?: ScheduledAuthority) {
@@ -201,10 +248,14 @@ export class MasterAgent {
       this.#memory.requireMemoryAccess(owner, request.conversation, [], false)
     }
     const policy = this.#memory.internetPolicy(owner)
-    if (request.publicQuery) {
+    if (request.publicQuery || request.publicUrls?.length) {
       if (!channelAllows(principal, 'internet')) throw new CoreError('internet_consent')
       if (policy.mode === 'off') throw new CoreError('internet_off')
-      this.#tools.validate({ kind: 'search', target: request.publicQuery, language: request.locale, confirmed: true })
+      if (request.publicQuery) this.#tools.validate({ kind: 'search', target: request.publicQuery, language: request.locale, confirmed: true })
+      if (request.publicUrls) request.publicUrls = [...new Set(request.publicUrls.map((target)=>{
+        this.#tools.validate({ kind:'fetch',target,language:request.locale,confirmed:true })
+        return publicTarget(target).href
+      }))]
     }
     const generation = Object.fromEntries(agentRoles.map((role) => [role, store.generation(owner, role)])) as Job['generation']
     if (!agentRoles.every((role) => store.allowed(owner, role, generation[role]))) {
@@ -218,7 +269,7 @@ export class MasterAgent {
     const signal = AbortSignal.any([controller.signal, deadline, ...(principal.channel === 'local-web' ? [] : [principal.signal])])
     const job: Job = { owner, request, generation, controller, deadline, signal, principal,
       group,
-      provider: request.publicQuery || schedule?.sources.length ? policy.provider : undefined, operations: 0, finished: Promise.resolve(), schedule }
+      provider: request.publicQuery || request.publicUrls?.length || schedule?.sources.length ? policy.provider : undefined, operations: 0, finished: Promise.resolve(), schedule }
     this.#active = job
     job.finished = Promise.resolve().then(() => this.#run(job)).finally(() => { this.#active = undefined })
     // The accepted request owns the work. Report database failures without logging task data.
@@ -242,6 +293,7 @@ export class MasterAgent {
       if (command.action === 'stop' || 'role' in command && command.role === 'master') {
         this.#factory?.halt(owner)
       }
+      if (command.action === 'stop') this.#import?.abort(new CoreError('forbidden'))
       if (command.action === 'stop' || 'role' in command && (command.role === 'master' || command.role === 'reviewer')) this.#academy?.halt(owner)
       if (command.action !== 'resume' && this.#active?.owner === owner) this.#active.controller.abort()
     }
@@ -274,6 +326,7 @@ export class MasterAgent {
   async stop() {
     const active = this.#active
     active?.controller.abort()
+    this.#import?.abort(new CoreError('forbidden'))
     await active?.finished
   }
 
@@ -434,7 +487,7 @@ export class MasterAgent {
     const store = this.#memory.agents
     const tools = this.#tools
     if (role !== 'researcher') throw new CoreError('forbidden')
-    const sources = job.schedule?.sources ?? []
+    const sources = job.schedule?.sources ?? request.publicUrls ?? []
     const web = plan.web && Boolean(provider && (request.publicQuery || sources.length))
     const evidence: AgentEvidence[] = []
     let memories: readonly MemoryEntry[] = []
@@ -462,10 +515,10 @@ export class MasterAgent {
         { model: braveChargeModel, tariffVersion: braveTariffVersion, maxNanos: rate, openedAt: Date.now(), group: job.group },
         () => { this.#check(job, role); job.schedule?.budget(rate, 'search') })
       operation.rate = rate
-    }, () => { if (!allowed('web.fetch')) throw new CoreError('internet_consent') })
+    }, () => { if (!allowed('web.fetch')) throw new CoreError('internet_consent') },true)
     const authority = { grants: new Set<ToolName>([...(web ? ['web.search', 'web.fetch'] as const : []),
       ...(plan.memory && request.memory ? ['memory.search'] as const : [])]), allowed,
-    record: (tool: ToolName, outcome: ToolOutcome) => {
+    record: (tool: ToolName, outcome: ToolOutcome, diagnostic?: ReadFailure) => {
       if (outcome === 'started') {
         operation = { id: this.#openOperation(job, assignment, tool) }
         return
@@ -473,6 +526,7 @@ export class MasterAgent {
       const key = operation?.id ?? randomUUID()
       const settlement = operation?.rate === undefined ? undefined : outcome === 'done' ? { costNanos: operation.rate } : 'unconfirmed'
       store.operation(owner, request.id, id, role, key, tool, outcome, settlement)
+      if (diagnostic) this.#memory.knowledge.failure(owner,request.id,diagnostic)
       operation = undefined
     } }
     if (plan.memory && request.memory) {
@@ -486,15 +540,21 @@ export class MasterAgent {
         try {
           const page = await router.run('web.fetch', { target, exact: true }, authority, signal)
           if (page?.source.url !== target) continue
-          const text = usableText(page.text, 3400)
+          const indexed = page.document && this.#memory.knowledge.save(owner,page.document,request.goal,request.id)
+          gaps ||= indexed?.document.coverage==='partial'
+          const text = usableText(indexed ? indexed.passages.map(({text})=>text.slice(0,900)).join('\n') : page.text, 3000)
           if (text) evidence.push({ id: evidence.length + 1, source: { ...page.source, title: usableText(page.source.title, 180) }, text })
         } catch (error) {
           this.#check(job, role)
           if (error instanceof CoreError && error.code === 'internet_consent') throw error
+          if (!(error instanceof DocumentError)) {
+            if (!(error instanceof CoreError && error.code==='body_limit')) throw error
+            this.#memory.knowledge.failure(owner,request.id,{target,reason:'size'})
+          }
         }
       }
       store.recordEvidence(request.id, id, evidence)
-      gaps = evidence.length !== sources.length
+      gaps ||= evidence.length !== sources.length
     } else if (web && provider && request.publicQuery) {
       const searchPlan = followup?.plan ?? this.#publicPlan(request)
       if (!searchPlan) throw new CoreError('invalid_request')
@@ -503,11 +563,18 @@ export class MasterAgent {
         searchPlan, { preferOfficial: true, ...(followup && { followup: true, readLimit: 3, searchLimit: 1,
           exclude: new Set(followup.earlier.map(({ source }) => source.url)) }) })
       gaps = result.gaps
-      for (const { source, text } of result.evidence) {
+      for (const { source, text, document } of result.evidence) {
         const url = researchLink(source.url)
         if (!url) continue
         try { assertNoMemorySecrets(decodeURIComponent(url.href)) } catch { continue }
         const excerpt = source.read ? usableText(text, 1600) : ''
+        if (excerpt && document) {
+          try { this.#memory.knowledge.save(owner,document,searchPlan.queries[0].target,request.id) }
+          catch (error) {
+            if (!(error instanceof CoreError && error.code==='body_limit')) throw error
+            this.#memory.knowledge.failure(owner,request.id,{target:url.href,reason:'size'})
+          }
+        }
         evidence.push({ id: (followup?.earlier.length ?? 0) + evidence.length + 1, source: { ...source, url: url.href,
           title: usableText(source.title, 180) || url.hostname, read: Boolean(excerpt) }, text: excerpt })
       }
@@ -540,8 +607,11 @@ export class MasterAgent {
     try {
       const plan = await this.#assignment(job, 'master', 'plan', async (assignment): Promise<AgentPlan> => {
         const web = Boolean(job.provider)
+        if (request.publicUrls?.length) return { web, memory:request.memory, needsOwner:false,
+          summary:kk ? 'Рұқсат етілген мекенжайларды ашып, дерек пен редакцияны тексеру.' :
+            'Прочитать разрешённые адреса и сверить содержание и редакцию.' }
         const data = await this.#model(job, assignment, { goal: request.goal, web, memory: request.memory })
-        return { summary: usableText(data.summary, 500), web: web && (data.web || Boolean(job.schedule?.sources.length)), memory: request.memory && data.memory,
+        return { summary: usableText(data.summary, 500), web: web && (data.web || Boolean(job.schedule?.sources.length || request.publicUrls?.length)), memory: request.memory && data.memory,
           needsOwner: data.needsOwner === true, newRole: usableText(data.newRole, 300) || undefined }
       })
       if (plan.newRole && !job.schedule) this.#factory?.consider(job.principal, plan.newRole, request.locale)
@@ -557,9 +627,18 @@ export class MasterAgent {
       let hasMemory = false
       const candidates = await this.#assignment(job, 'researcher', 'research', async (assignment) => {
         ({ evidence, gaps, hasMemory } = await this.#evidence(job, assignment, plan))
+        if (request.publicUrls?.length && !evidence.length) return { accepted:[],rejected:0 }
         const data = await this.#model(job, assignment, { goal: request.goal, evidence, gaps })
         return verifiedClaims(data.claims, evidence)
       })
+      if (request.publicUrls?.length && !evidence.length) {
+        const summary = kk ? 'Рұқсат етілген мекенжайлардан мәтін оқылмады.' : 'Текст по разрешённым адресам прочитать не удалось.'
+        await this.#assignment(job,'reviewer','review',async (): Promise<AgentReview> =>
+          ({ accepted:[],rejected:0,concerns:summary,disputed:false,insufficient:true }))
+        await this.#assignment(job,'master','report',async (): Promise<AgentReport> =>
+          ({ summary,claims:[],insufficient:true,needsOwner:true }))
+        return
+      }
       let review = await this.#review(job, candidates, evidence, gaps)
       const basePlan = plan.web ? this.#publicPlan(request) : undefined
       if (review.followup || ((review.rejected || review.disputed || review.insufficient) && evidence.some(({ source }) => source.read))) {

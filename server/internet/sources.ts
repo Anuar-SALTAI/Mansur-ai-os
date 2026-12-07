@@ -2,9 +2,10 @@ import { parse, parseFragment, type DefaultTreeAdapterTypes as Tree } from 'pars
 import type { ResearchSource } from '../../shared/internet.ts'
 import { isPublicRegion, researchFacets, researchTokens, type PublicSearchPlan } from '../../shared/research-plan.ts'
 import { publicTarget } from './transport.ts'
+import type { IndexedDocument } from '../knowledge/extract.ts'
 
-export type Evidence = { source: ResearchSource; text: string; links?: readonly Evidence[] }
-const excluded = new Set(['script', 'style', 'noscript', 'template', 'head', 'nav', 'header', 'footer', 'aside', 'form',
+export type Evidence = { source: ResearchSource; text: string; links?: readonly Evidence[]; document?: IndexedDocument }
+export const excluded = new Set(['script', 'style', 'noscript', 'template', 'head', 'nav', 'header', 'footer', 'aside', 'form',
   'input', 'button', 'select', 'iframe', 'svg', 'canvas', 'object'])
 const breaks = new Set(['p', 'div', 'section', 'tr', 'br', 'li', 'th', 'td', 'article', 'main', 'h1', 'h2', 'h3', 'h4'])
 const primaryHosts = ['gov.kz', 'goszakup.gov.kz', 'egov.kz', 'adilet.zan.kz', 'akorda.kz', 'stat.gov.kz', 'nationalbank.kz', 'parlam.kz',
@@ -20,9 +21,9 @@ function clean(text: string, limit: number) {
     .replace(/\s+/gu, ' ').trim().slice(0, limit)
 }
 
-function element(node: Tree.Node): node is Tree.Element { return 'tagName' in node }
+export function element(node: Tree.Node): node is Tree.Element { return 'tagName' in node }
 
-function findNodes(root: Tree.Node, match: (node: Tree.Element) => boolean) {
+export function findNodes(root: Tree.Node, match: (node: Tree.Element) => boolean) {
   const found: Tree.Element[] = []
   const pending = [root]
   while (pending.length) {
@@ -33,7 +34,7 @@ function findNodes(root: Tree.Node, match: (node: Tree.Element) => boolean) {
   return found
 }
 
-function plain(root: Tree.Node, limit: number) {
+export function plain(root: Tree.Node, limit: number) {
   let result = ''
   const pending = [root]
   while (pending.length && result.length < limit * 2) {

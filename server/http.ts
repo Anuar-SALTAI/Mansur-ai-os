@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { API, locales, MAX_MESSAGE, type ErrorCode, type Locale } from '../shared/protocol.ts'
 import { readResearchInput } from '../shared/internet.ts'
+import { documentByteLimit } from '../shared/knowledge.ts'
 import { readBackupRequest } from '../shared/backup.ts'
 import type { BackupClient } from './backup/ipc.ts'
 import { BackupError, backupProblem } from './backup/error.ts'
@@ -12,7 +13,7 @@ import { MAX_RECORD_BYTES, readVoiceTiming } from '../shared/voice.ts'
 import type { VoiceSessionManager } from './voice/session.ts'
 import { localAccess, permits } from './access.ts'
 import type { MansurCore } from './core.ts'
-import { AcademyError, CoreError } from './errors.ts'
+import { AcademyError, CoreError, DocumentError } from './errors.ts'
 import { deviceCookie, type RemoteGateway } from './remote/gateway.ts'
 
 export const HOST = '127.0.0.1'
@@ -161,6 +162,7 @@ export function integrationApi(options: {
       if (code === 'login_limited') res.setHeader('Retry-After', '60')
       const budget = error instanceof CoreError ? error.budget : undefined
       json(res, statusByError[code], { error: code, ...(budget ? { budget } : {}),
+        ...(error instanceof DocumentError ? { documentProblem:error.reason } : {}),
         ...(error instanceof AcademyError ? { academyReason: error.academyReason } : {}) })
     })
   })
@@ -252,6 +254,24 @@ export function integrationApi(options: {
     }
     if (url.pathname === API + '/agents/tasks' && method === 'POST') {
       return json(res, 202, options.core().agents.start(principal, await body(req)))
+    }
+    if (url.pathname === API + '/research-documents' && method === 'GET')
+      return json(res, 200, options.core().agents.documents(principal))
+    if (url.pathname === API + '/research-documents' && method === 'POST') {
+      const controller = new AbortController()
+      const cancel = () => controller.abort(new CoreError('connection_lost'))
+      const mime = req.headers['content-type']?.split(';')[0].trim().toLowerCase() ?? ''
+      if (!/^(?:identity)?$/iu.test(req.headers['content-encoding'] ?? '')) throw new DocumentError('format')
+      const name = url.searchParams.get('name') ?? ''
+      res.once('close',cancel)
+      const bytes = await readBytes(req,documentByteLimit)
+      try { return json(res,201,await options.core().agents.importDocument(principal,mime,name,bytes,controller.signal)) }
+      finally { bytes.fill(0); res.off('close',cancel) }
+    }
+    if (url.pathname.startsWith(API + '/research-documents/')) {
+      const id = url.pathname.slice((API+'/research-documents/').length)
+      if (method==='GET') return json(res,200,options.core().agents.document(principal,id,url.searchParams.get('q') ?? '',Number(url.searchParams.get('offset') ?? 0)))
+      if (method==='DELETE') { options.core().agents.removeDocument(principal,id); return res.writeHead(204).end() }
     }
     const agentTask = agentTaskPath.exec(url.pathname)
     if (agentTask && method === 'GET') return json(res, 200, options.core().agents.detail(principal, agentTask[1]))

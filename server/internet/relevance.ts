@@ -32,6 +32,16 @@ export function relevance(candidate: Evidence, plan: PublicSearchPlan, seed = fa
     regions.filter((region) => headlineFacets.includes(region)).length * 2 + Number(candidate.source.read) * 2
 }
 
+export function agentSourceMatch(candidate: Evidence, plan: PublicSearchPlan) {
+  if (!relevance(candidate,plan)) return false
+  const terms = plan.terms.filter((term)=>! /^(?:официаль|ресми|official|current|latest|қазіргі|актуальн|текущ)/u.test(term))
+  if (terms.length < 2) return true
+  const title = researchTokens(candidate.source.title)
+  const body = researchTokens(candidate.text)
+  const matches = terms.filter((term)=>tokensHave(title,term) || tokensHave(body,term)).length
+  return matches >= 2 || matches >= 1 && topics(plan).some((topic)=>researchFacets(title).includes(topic))
+}
+
 export function sufficientEvidence(evidence: readonly Evidence[], plan: PublicSearchPlan) {
   const read = evidence.filter(({ source, text }) => source.read && text.trim().length >= 48)
   if (!read.length) return false

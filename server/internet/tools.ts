@@ -2,12 +2,14 @@ import type { InternetProvider, ResearchInput, ResearchProgress, ResearchSource,
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import type { BudgetLimit, Locale } from '../../shared/protocol.ts'
 import { refinePublicQuery, researchFacets, researchTokens, type PublicSearchPlan } from '../../shared/research-plan.ts'
-import { CoreError } from '../errors.ts'
+import { CoreError, DocumentError } from '../errors.ts'
+import { extractDocument, type PdfReader } from '../knowledge/extract.ts'
+import type { ReadFailure } from '../../shared/knowledge.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { extractPage, hit, type Evidence } from './sources.ts'
 import { PublicWebTransport, publicTarget } from './transport.ts'
 import { bravePublishedNanos, braveTariffReviewAt } from './tariffs.ts'
-import { governmentDomain, kazakhstanSources, relevance, sufficientEvidence } from './relevance.ts'
+import { agentSourceMatch, governmentDomain, kazakhstanSources, relevance, sufficientEvidence } from './relevance.ts'
 
 const braveOrigin = 'https://api.search.brave.com'
 const sourceLimit = 4
@@ -21,7 +23,7 @@ type ToolMap = {
 export type ToolName = keyof ToolMap
 export type ToolOutcome = 'started' | 'done' | 'blocked' | 'cancelled' | 'failed'
 type ToolHandlers = { [K in ToolName]: (request: ToolMap[K]['request'], signal: AbortSignal) => Promise<ToolMap[K]['result']> }
-type Authority = { grants: ReadonlySet<ToolName>; allowed: (tool: ToolName) => boolean; record: (tool: ToolName, outcome: ToolOutcome) => void }
+type Authority = { grants: ReadonlySet<ToolName>; allowed: (tool: ToolName) => boolean; record: (tool: ToolName, outcome: ToolOutcome, failure?: ReadFailure) => void }
 
 export class ToolRouter {
   readonly #handlers: ToolHandlers
@@ -40,7 +42,13 @@ export class ToolRouter {
       authority.record(tool, 'done')
       return result
     } catch (error) {
-      authority.record(tool, signal.aborted ? 'cancelled' : 'failed')
+      let issue: ReadFailure | undefined
+      if (tool === 'web.fetch' && error instanceof DocumentError && !signal.aborted && 'target' in request) {
+        let target: string | undefined
+        try { target = publicTarget(request.target).href; assertNoMemorySecrets(decodeURIComponent(target)) } catch { target = undefined }
+        issue = { target, reason:error.reason, status:error.status }
+      }
+      authority.record(tool, signal.aborted ? 'cancelled' : 'failed', issue)
       throw error
     }
   }
@@ -52,11 +60,15 @@ type SearchRecord = { title?: unknown; url?: unknown; key?: unknown; excerpt?: u
 export class InternetTools {
   readonly #transport: PublicWebTransport
   readonly #brave?: { token: string; rateNanos: number }
+  readonly #pdf?: PdfReader
 
-  constructor(transport = new PublicWebTransport(), brave?: { token: string; rateNanos: number }) {
+  constructor(transport = new PublicWebTransport(), brave?: { token: string; rateNanos: number }, pdf?: PdfReader) {
     this.#transport = transport
     this.#brave = brave
+    this.#pdf = pdf
   }
+
+  document(input: Parameters<typeof extractDocument>[0], signal: AbortSignal) { return extractDocument(input, signal, this.#pdf) }
 
   providers(): InternetProvider[] { return this.#brave ? ['wikimedia', 'brave'] : ['wikimedia'] }
 
@@ -78,7 +90,7 @@ export class InternetTools {
     }
   }
 
-  router(readMemory: (text: string) => readonly MemoryEntry[], beforeSearch: () => void, beforeFetch?: () => void) {
+  router(readMemory: (text: string) => readonly MemoryEntry[], beforeSearch: () => void, beforeFetch?: () => void, documents = false) {
     return new ToolRouter({
       'memory.search': async ({ text }) => readMemory(text),
       'web.search': async ({ target, language, provider, domain }, signal) => {
@@ -87,9 +99,19 @@ export class InternetTools {
         return this.#search(target, language, provider, signal, beforeSearch, domain)
       },
       'web.fetch': async ({ target, hint, plan, exact }, signal) => {
-        this.validate({ kind: 'fetch', target, language: 'ru', confirmed: false })
-        const page = await this.#transport.get(target, { signal, format: 'page', exact, beforeDispatch: beforeFetch })
-        return extractPage(page.url, page.text, page.mime, hint, plan)
+        try { this.validate({ kind: 'fetch', target, language: 'ru', confirmed: false }) }
+        catch (error) { if (documents) throw new DocumentError('blocked'); throw error }
+        const page = await this.#transport.get(target, { signal, format: documents ? 'document' : 'page', exact, beforeDispatch: beforeFetch })
+        if (!documents) return extractPage(page.url, page.text, page.mime, hint, plan)
+        try { this.validate({ kind:'fetch',target:page.url,language:'ru',confirmed:false }) } catch { throw new DocumentError('blocked') }
+        const document = await this.document(page,signal)
+        const source = { url:page.url, title:document.info.title, retrievedAt:document.info.readAt, publishedAt:document.info.published,
+          official:document.info.origin === 'publisher', read:true }
+        const selected = extractPage(page.url,page.text,page.mime,hint,plan)
+        const ranked = document.passages.map((part)=>({part,score:plan ? relevance({source:{...source,title:''},text:part.text},plan) : 0}))
+          .sort((a,b)=>b.score-a.score || a.part.number-b.part.number).slice(0,3).sort((a,b)=>a.part.number-b.part.number)
+        const text = selected?.text || ranked.map(({part})=>part.text).join('\n').slice(0,3400)
+        return { source,text,links:selected?.links,document }
       },
     })
   }
@@ -148,6 +170,7 @@ export async function collectEvidence(input: ResearchInput, provider: InternetPr
   const add = (items: readonly Evidence[], curated = false, gapSearch = false) => {
     for (const candidate of items) {
       if (visited.has(candidate.source.url) || options.exclude?.has(candidate.source.url)) continue
+      if (options.preferOfficial && !curated && !agentSourceMatch(candidate,plan)) continue
       const score = relevance(candidate, plan, curated)
       const current = pending.get(candidate.source.url)
       if (!score || (current && ((current.gapSearch && !gapSearch) || (current.gapSearch === gapSearch && current.score >= score)))) continue
@@ -172,7 +195,8 @@ export async function collectEvidence(input: ResearchInput, provider: InternetPr
         const result = page ?? next
         const bodyRelevant = !options.preferOfficial || !result.source.read ||
           Boolean(relevance({ source: { ...result.source, title: '' }, text: result.text }, plan))
-        if (bodyRelevant && !options.exclude?.has(result.source.url) && relevance(result, plan)) cached.set(result.source.url, result)
+        if (bodyRelevant && !options.exclude?.has(result.source.url) && (options.preferOfficial ? agentSourceMatch(result,plan) : relevance(result,plan)))
+          cached.set(result.source.url, result)
       } catch (error) {
         signal.throwIfAborted()
         if (error instanceof CoreError && error.code === 'internet_consent') throw error

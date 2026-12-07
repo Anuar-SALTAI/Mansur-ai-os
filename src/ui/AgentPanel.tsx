@@ -1,24 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
 import { agentRoles, defaultAgentPreferences, type AgentPreferences, type AgentControl, type AgentCost, type AgentRequest, type AgentTask, type AgentView } from '../../shared/agents'
-import { researchLink } from '../../shared/internet'
+import { researchLink, researchTargetLimit } from '../../shared/internet'
 import { publicResearchPlan, researchLanguage } from '../../shared/research-plan'
 import { MOCK_MODEL, type ErrorCode, type Locale } from '../../shared/protocol'
 import { agentCopy } from '../agent-copy'
 import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
 import type { RemoteFlags } from '../../shared/remote'
+import { KnowledgePanel } from './KnowledgePanel'
+import { knowledgeCopy } from '../knowledge-copy'
 
 type Client = ReturnType<typeof conversationApi>['agents']
 
-export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, onFactory, onAcademy, onAccountability, remote }: {
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, onFactory, onAcademy, onAccountability, remote, academy }: {
   locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
   canUseMemory: boolean; limitCents: number; preferences?: AgentPreferences; initialTask?: string; onStarted?: () => void; onClose: () => void
   remote?: RemoteFlags
   onFactory?: () => void
   onAcademy?: () => void
   onAccountability?: () => void
+  academy?: ReturnType<typeof conversationApi>['academy']
 }) {
   const t = agentCopy[locale]
+  const k = knowledgeCopy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
   const attempt = useRef<{ key: string; id: string }>(undefined)
   const [view, setView] = useState<AgentView>()
@@ -26,6 +30,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const [selected, setSelected] = useState(initialTask ?? '')
   const [goal, setGoal] = useState(initialGoal.slice(0, 3000))
   const [query, setQuery] = useState('')
+  const [library, setLibrary] = useState(false)
+  const [document, setDocument] = useState<string>()
   const [memory, setMemory] = useState(false)
   const [cloud, setCloud] = useState(false)
   const [policy, setPolicy] = useState(preferences ?? defaultAgentPreferences)
@@ -37,6 +43,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const [problem, setProblem] = useState<ErrorCode>()
   const suggested = internet && !query.trim() ? publicResearchPlan(goal, researchLanguage(goal, locale))?.queries[0]?.target : undefined
   const hasCloud = Object.values(models).some((item) => item !== MOCK_MODEL)
+  const direct = /^https?:\/\//iu.test(query.trim())
 
   useEffect(() => { dialog.current?.showModal() }, [])
   useEffect(() => {
@@ -76,6 +83,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
     setApproved(false)
   })
   const enabled = Boolean(view && !view.halted && !view.active && !busy && conversation && goal.trim() &&
+    (!internet || (direct ? researchLink(query.trim()) : query.trim().length<=140)) &&
     (!hasCloud || cloud && cents > 0 && cloudDialogue) && Number.isInteger(cents) && cents >= 0 && cents <= limitCents &&
     view.roles.every((role) => role.state === 'active'))
 
@@ -87,6 +95,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       {onAccountability && <button type="button" className="bl-btn" onClick={onAccountability}>{locale==='ru' ? 'Ответственность агентов' : 'Агенттердің жауапкершілігі'}</button>}
       {onAcademy && <button type="button" className="bl-btn" onClick={onAcademy}>Agent Academy</button>}
       {onFactory && <button type="button" className="bl-btn" onClick={onFactory}>Agent Factory</button>}
+      {!remote && <button type="button" className="bl-btn" aria-expanded={library} onClick={()=>{setLibrary(!library);setDocument(undefined)}}>{k.library}</button>}
+      {library && !remote && <KnowledgePanel client={client} academy={academy} locale={locale} selected={document} onSelect={setDocument} halted={Boolean(view?.halted)} />}
       {problem && <p className="mansur-error" role="alert">{errors[locale][problem]}</p>}
       {view && <p>{t.owner} · {money(view.ownerCost)}</p>}
       {view?.halted && <p role="status">{t.halt}</p>}
@@ -145,7 +155,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           event.preventDefault()
           if (!enabled || !conversation) return
           void run(async () => {
-            const payload = { conversation, goal, locale, publicQuery: internet ? query.trim() || undefined : undefined,
+            const payload = { conversation, goal, locale, publicQuery: internet && !direct ? query.trim() || undefined : undefined,
+              publicUrls: internet && direct ? [query.trim()] : undefined,
               memory: canUseMemory && memory, cloud, models, budgetCents: cents, adaptive: policy.strategy === 'adaptive' ? true as const : undefined }
             const key = JSON.stringify(payload)
             if (attempt.current?.key !== key) attempt.current = { key, id: globalThis.crypto.randomUUID() }
@@ -157,9 +168,9 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           })
         }}>
           <label>{t.goal}<textarea required maxLength={3000} rows={3} value={goal} onChange={(event) => setGoal(event.target.value)} /></label>
-          {internet ? <><label>{t.publicQuery}<input maxLength={140} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+          {internet ? <><label>{t.publicQuery}<input maxLength={researchTargetLimit} value={query} onChange={(event) => setQuery(event.target.value)} aria-describedby="agent-source-hint" /></label>
             {suggested && <button className="bl-btn" type="button" onClick={() => setQuery(suggested)}>{t.suggest}</button>}
-            <p>{t.webHint}</p></> : <p>{t.webOff}</p>}
+            <p id="agent-source-hint">{direct ? k.direct : t.webHint+' '+k.urlHint}</p></> : <p>{t.webOff}</p>}
           {canUseMemory && <label className="mansur-check"><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
           {cloudDialogue && (!remote || remote.cloud) && <details>
             <summary>{t.model}</summary>
@@ -183,6 +194,13 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       {task && <section aria-label={t.report}>
         <h3>{task.goal}</h3>
         <p role="status">{t[task.state]} · {money(task.cost)}</p>
+        {task.research && <div><p>{k.outcome} · {k[task.research.outcome]}</p>
+          {task.research.failures.length>0 && <details><summary>{k.readFailures} · {task.research.failures.length}</summary>
+            <ul>{task.research.failures.map(({target,reason,status},index)=><li key={index}>{target && <>{target} · </>}{k[reason]}{status && <> · HTTP {status}</>}</li>)}</ul>
+          </details>}
+          {!remote && task.research.documents.map((item)=><button type="button" key={item.id} className="bl-btn"
+            onClick={()=>{setLibrary(true);setDocument(item.id)}}>{k.readDocument} · {item.title}</button>)}
+        </div>}
         {task.error && <p className="mansur-error">{taskError(task.error)}</p>}
         {task.plan?.summary && <p>{t.plan} · {task.plan.summary}</p>}
         <details open={task.state === 'failed' || undefined}><summary>{t.stages}</summary>

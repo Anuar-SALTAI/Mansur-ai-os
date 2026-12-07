@@ -1,3 +1,4 @@
+import { KnowledgeStore, knowledgeMigration } from './knowledge/store.ts'
 import { AccountabilityStore, accountabilityMigration } from './accountability/store.ts'
 import { AcademyStore, academyMigration, interruptAcademy } from './academy/store.ts'
 import { FactoryStore, factoryMigration, interruptFactory } from './factory/store.ts'
@@ -85,6 +86,7 @@ const migrations = [
   factoryMigration,
   academyMigration,
   accountabilityMigration,
+  knowledgeMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -116,6 +118,7 @@ export class Memory {
   readonly agents: AgentStore
   readonly factory: FactoryStore
   readonly academy: AcademyStore
+  readonly knowledge: KnowledgeStore
   readonly accountability: AccountabilityStore
   readonly autonomy: AutonomyStore
   readonly remote: RemoteStore
@@ -125,6 +128,7 @@ export class Memory {
   constructor(path: string) {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
+    this.knowledge = new KnowledgeStore(this.#db)
     this.accountability = new AccountabilityStore(this.#db)
     this.agents = new AgentStore(this.#db, this.billing, this.accountability)
     this.academy = new AcademyStore(this.#db, this.billing, this.accountability)

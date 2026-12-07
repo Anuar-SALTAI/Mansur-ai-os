@@ -1,4 +1,5 @@
 import type { AcademyBlock } from '../shared/academy.ts'
+import type { ReadProblem } from '../shared/knowledge.ts'
 import type { BudgetLimit, ErrorCode } from '../shared/protocol.ts'
 
 export class CoreError extends Error {
@@ -16,5 +17,15 @@ export class AcademyError extends CoreError {
   constructor(code: ErrorCode, reason: AcademyBlock) {
     super(code)
     this.academyReason = reason
+  }
+}
+
+export class DocumentError extends CoreError {
+  readonly reason: ReadProblem
+  readonly status?: number
+  constructor(reason: ReadProblem, status?: number) {
+    super(reason === 'timeout' ? 'timeout' : reason === 'http' || reason === 'network' ? 'internet_unavailable' : 'internet_target')
+    this.reason = reason
+    this.status = status
   }
 }

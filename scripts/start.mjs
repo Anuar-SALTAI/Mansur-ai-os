@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { supervisePdf } from './pdf-supervisor.ts'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { BackupService } from '../server/backup/service.ts'
@@ -49,7 +50,9 @@ async function start() {
   let stopping = false
   let startupReady = false
   const send = (message) => { if (child.connected) child.send(message, () => {}) }
+  const pdf = supervisePdf(root,send)
   const stop = () => {
+    pdf.close()
     if (stopping) return
     stopping = true
     // IPC lets Windows close SQLite and finish pending usage records before exit.
@@ -63,6 +66,7 @@ async function start() {
   check.unref()
   child.on('message', (message) => {
     if (!message || typeof message !== 'object') return
+    if (message.pdf) { pdf.receive(message,stopping); return }
     if (message.backup === 'ready') {
       startupReady = true
       schedule()
@@ -88,6 +92,7 @@ async function start() {
     child.once('error', reject)
     child.once('exit', (code, signal) => resolve({ code, signal }))
   }).finally(() => {
+    pdf.close()
     clearInterval(check)
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)

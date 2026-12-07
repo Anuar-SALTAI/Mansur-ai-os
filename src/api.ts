@@ -5,6 +5,7 @@ import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView
 import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
 import type { RemoteCommand, RemoteView } from '../shared/remote'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
+import type { DocumentInfo, DocumentView, ReadProblem } from '../shared/knowledge'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
@@ -16,12 +17,14 @@ export class ApiError extends Error {
   readonly budget?: BudgetLimit
   readonly problem?: BackupProblem
   readonly academyReason?: AcademyBlock
-  constructor(code: ErrorCode, budget?: BudgetLimit, problem?: BackupProblem, academyReason?: AcademyBlock) {
+  readonly documentProblem?: ReadProblem
+  constructor(code: ErrorCode, budget?: BudgetLimit, problem?: BackupProblem, academyReason?: AcademyBlock, documentProblem?: ReadProblem) {
     super(code)
     this.code = code
     this.budget = budget
     this.problem = problem
     this.academyReason = academyReason
+    this.documentProblem = documentProblem
   }
 }
 
@@ -40,8 +43,8 @@ async function request(path: string, token?: string, init?: RequestInit) {
     throw new ApiError('connection_lost')
   }
   if (!response.ok) {
-    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit; problem?: BackupProblem; academyReason?: AcademyBlock } | null
-    throw new ApiError(failure?.error ?? 'server_error', failure?.budget, failure?.problem, failure?.academyReason)
+    const failure = await response.json().catch(() => null) as { error?: ErrorCode; budget?: BudgetLimit; problem?: BackupProblem; academyReason?: AcademyBlock; documentProblem?: ReadProblem } | null
+    throw new ApiError(failure?.error ?? 'server_error', failure?.budget, failure?.problem, failure?.academyReason, failure?.documentProblem)
   }
   return response
 }
@@ -97,6 +100,16 @@ export function conversationApi(token: string) {
       })).json() as Promise<{ id: string }>,
     },
     agents: {
+      documents: async () => (await request('/research-documents',token)).json() as Promise<DocumentInfo[]>,
+      document: async (id: string, query = '', offset = 0) => {
+        const params = new URLSearchParams({q:query,offset:String(offset)})
+        return (await request('/research-documents/'+encodeURIComponent(id)+'?'+params,token)).json() as Promise<DocumentView>
+      },
+      importDocument: async (file: File, mime: string) => {
+        const params = new URLSearchParams({name:file.name})
+        return (await request('/research-documents?'+params,token,{method:'POST',body:file,headers:{'Content-Type':mime}})).json() as Promise<DocumentInfo>
+      },
+      removeDocument: async (id: string) => { await request('/research-documents/'+encodeURIComponent(id),token,{method:'DELETE'}) },
       preferences: async (settings: AgentPreferences, confirmed: boolean) => (await request('/agents/preferences', token, {
         method: 'PUT', body: JSON.stringify({ ...settings, confirmed }),
       })).json() as Promise<AgentPreferences>,

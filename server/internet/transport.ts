@@ -4,7 +4,9 @@ import { request as https } from 'node:https'
 import { isIP } from 'node:net'
 import ipaddr from 'ipaddr.js'
 import { researchLink } from '../../shared/internet.ts'
-import { CoreError } from '../errors.ts'
+import { documentByteLimit, documentMimes } from '../../shared/knowledge.ts'
+import { CoreError, DocumentError } from '../errors.ts'
+import { assertNoMemorySecrets } from '../persistent-memory.ts'
 
 const agentName = 'MansurAIOS/0.5 (+https://github.com/Anuar-SALTAI/Mansur-ai-os)'
 const addressPolicies = ['192.0.0.0/24', '192.88.99.0/24', '198.18.0.0/15', '192.0.2.0/24', '198.51.100.0/24',
@@ -65,22 +67,48 @@ function aborted<T>(operation: Promise<T>, signal: AbortSignal) {
   })
 }
 
-type GetOptions = { signal: AbortSignal; format: 'page' | 'json'; secret?: { token: string; origin: string }; beforeDispatch?: () => void; exact?: boolean }
+type GetOptions = { signal: AbortSignal; format: 'page' | 'json' | 'document'; secret?: { token: string; origin: string }; beforeDispatch?: () => void; exact?: boolean }
+type Download = { url: string; text: string; mime: string; bytes?: Buffer }
 export class PublicWebTransport {
   readonly #resolve: Resolve
   readonly #send: Wire
+  readonly #timeoutMs: number
 
-  constructor(resolve: Resolve = (name) => lookup(name, { all: true, order: 'verbatim' }), send: Wire = wire) {
+  constructor(resolve: Resolve = (name) => lookup(name, { all: true, order: 'verbatim' }), send: Wire = wire, timeoutMs = 8000) {
     this.#resolve = resolve
     this.#send = send
+    this.#timeoutMs = timeoutMs
   }
 
-  async get(value: string, options: GetOptions) {
+  async get(value: string, options: GetOptions): Promise<Download> {
+    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(this.#timeoutMs)])
+    try { return await this.#download(value, options, signal) }
+    catch (error) {
+      if (options.format !== 'document') throw error
+      options.signal.throwIfAborted()
+      if (signal.aborted) throw new DocumentError('timeout')
+      if (error instanceof DocumentError) throw error
+      if (error instanceof CoreError) {
+        if (error.code === 'internet_target' || error.code === 'internet_query') throw new DocumentError('blocked')
+        throw error
+      }
+      throw new DocumentError('network')
+    }
+  }
+
+  async #download(value: string, options: GetOptions, signal: AbortSignal): Promise<Download> {
     let url = publicTarget(value)
-    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(8_000)])
-    const maximum = options.format === 'page' ? 768 * 1024 : 320 * 1024
+    const document = options.format === 'document'
+    const maximum = document ? documentByteLimit : options.format === 'page' ? 768 * 1024 : 320 * 1024
+    const reject = (reason: 'format' | 'size' | 'blocked' | 'incomplete') => {
+      if (document) throw new DocumentError(reason)
+      throw new CoreError('internet_target')
+    }
     for (let redirects = 0; redirects <= 3; redirects++) {
       signal.throwIfAborted()
+      if (document) {
+        try { assertNoMemorySecrets(decodeURIComponent(url.href)) } catch { reject('blocked') }
+      }
       const host = hostname(url)
       const family = isIP(host)
       if (options.secret && (url.origin !== options.secret.origin || url.protocol !== 'https:')) throw new CoreError('internet_target')
@@ -91,7 +119,7 @@ export class PublicWebTransport {
       const chosen = resolved.find(({ family }) => family === 4) ?? resolved[0]
       const headers = {
         'User-Agent': agentName, 'Accept-Encoding': 'identity',
-        Accept: options.format === 'json' ? 'application/json' : 'text/html, application/xhtml+xml, text/plain;q=0.9',
+        Accept: options.format === 'json' ? 'application/json' : 'text/html, application/xhtml+xml, text/plain;q=0.9' + (document ? ', application/pdf' : ''),
         ...(options.secret ? { 'X-Subscription-Token': options.secret.token } : {}),
       }
       signal.throwIfAborted()
@@ -113,26 +141,37 @@ export class PublicWebTransport {
           url = next
           continue
         }
-        if (status !== 200) throw new CoreError('internet_unavailable')
+        if (status !== 200) {
+          if (document) throw new DocumentError(status === 401 || status === 403 || status === 451 ? 'blocked' : 'http', status)
+          throw new CoreError('internet_unavailable')
+        }
         const type = header('content-type') ?? ''
         const mime = type.split(';')[0].trim().toLowerCase()
-        if (!(options.format === 'json' ? mime === 'application/json' :
-          ['text/plain', 'text/html', 'application/xhtml+xml'].includes(mime))) throw new CoreError('internet_target')
-        if (Number(header('content-length')) > maximum || !/^(?:identity)?$/iu.test(header('content-encoding') ?? '')) {
-          throw new CoreError('internet_target')
-        }
+        if (!(options.format === 'json' ? mime === 'application/json' : documentMimes.some((value) => value === mime && (document || value !== 'application/pdf')))) reject('format')
+        const declared = header('content-length')
+        if (Number(declared) > maximum) reject('size')
+        if (!/^(?:identity)?$/iu.test(header('content-encoding') ?? '')) reject('format')
         const charset = /charset\s*=\s*["']?([\w-]+)/iu.exec(type)?.[1] ?? 'utf-8'
         const chunks: Uint8Array[] = []
         let size = 0
-        for await (const chunk of response.body) {
-          signal.throwIfAborted()
-          size += chunk.byteLength
-          if (size > maximum) throw new CoreError('internet_target')
-          chunks.push(chunk)
+        try {
+          for await (const chunk of response.body) {
+            signal.throwIfAborted()
+            size += chunk.byteLength
+            if (size > maximum) reject('size')
+            chunks.push(chunk)
+          }
+        } catch (error) {
+          if (document && !signal.aborted && !(error instanceof CoreError) && declared && size < Number(declared)) reject('incomplete')
+          throw error
         }
+        if (document && declared !== undefined && Number(declared) !== size) reject('incomplete')
+        const bytes = Buffer.concat(chunks, size)
+        if (mime === 'application/pdf') return { url: url.href, text: '', mime, bytes }
         const supported = /^(?:utf-8|utf8|windows-1251|windows-1252|iso-8859-1|us-ascii)$/iu.test(charset)
-        if (!supported) throw new CoreError('internet_target')
-        return { url: url.href, text: new TextDecoder(charset).decode(Buffer.concat(chunks, size)), mime }
+        if (!supported) reject('format')
+        try { return { url: url.href, text: new TextDecoder(charset, { fatal: document }).decode(bytes), mime, ...(document && { bytes }) } }
+        catch { return reject('format') }
       } finally {
         response.close()
       }
