@@ -204,6 +204,8 @@ test('verified repeated REVIEWER problems apply a bounded workflow and the guida
     assert.equal(db.billing.report(uid).month.costNanos,0)
     action(core.accountability,'rollback',proposal.id)
     assert.deepEqual(db.accountability.workflow(uid),{profile:'standard',revision:2})
+    core.accountability.tick(uid,Date.now()+6000,'UTC',false)
+    assert.deepEqual(core.accountability.view(owner).proposals.filter(({kind})=>kind==='workflow').map(({state})=>state),['rolled_back'])
   } finally { await core.stop() }
 })
 

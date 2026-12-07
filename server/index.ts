@@ -9,7 +9,7 @@ import { ModelRouter } from './providers/router.ts'
 import { tariffs } from './tariffs.ts'
 import { OpenAIProvider } from './providers/openai.ts'
 import { InternetTools } from './internet/tools.ts'
-import { connectedPdf } from './knowledge/pdf.ts'
+import { connectedDocx,connectedPdf,renderHtml } from './knowledge/pdf.ts'
 import { connectedBackup } from './backup/ipc.ts'
 import { RemoteGateway, remoteOrigin } from './remote/gateway.ts'
 import { TelegramBotApi } from './remote/telegram-api.ts'
@@ -139,7 +139,7 @@ async function main() {
       elevenTts: eleven && enableElevenTts === '1' && elevenTtsRate ? { provider: eleven, nanosPerCharacter: elevenTtsRate } : undefined,
     })
     core = new MansurCore(memory, router, undefined, () => voice.availability(),
-      new InternetTools(undefined, braveKey ? { token: braveKey, rateNanos: braveRate } : undefined, connectedPdf()))
+      new InternetTools(undefined, braveKey ? { token: braveKey, rateNanos: braveRate } : undefined, connectedPdf(), {docx:connectedDocx(),render:renderHtml}))
     const origin = remoteOrigin(process.env.MANSUR_REMOTE_ORIGIN)
     gateway = new RemoteGateway(memory, password, origin, useTelegram)
     if (origin) {

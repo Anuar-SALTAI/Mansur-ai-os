@@ -233,10 +233,14 @@ export class Billing {
     const day = this.#spending(owner, bounds.day)
     const month = this.#spending(owner, bounds.month)
     const pendingNanos = this.#pendingNanos(owner)
+    const unknown = this.#db.prepare(`SELECT coalesce(sum(reserved_nanos),0) AS amount,count(*) AS count
+      FROM model_charges WHERE owner_id=? AND state='unconfirmed'`).get(owner)
+    const unconfirmedReserveNanos=Number(unknown?.amount ?? 0)
     const pending = this.#db.prepare(`SELECT id, model, opened_at AS openedAt, reserved_nanos AS reservedNanos,
-      provider_request_id AS providerRequestId
+      provider_request_id AS providerRequestId,tariff_version AS tariffVersion,
+      CASE WHEN model=? THEN 'search' ELSE coalesce(stage,'text') END AS stage
       FROM model_charges WHERE owner_id = ? AND state = 'unconfirmed' ORDER BY opened_at, rowid LIMIT 20`)
-      .all(owner) as PendingCharge[]
+      .all(braveChargeModel,owner) as PendingCharge[]
     const last = this.#db.prepare(`SELECT model, cost_nanos AS costNanos, ${usageFields} FROM model_charges
       WHERE owner_id = ? ORDER BY opened_at DESC, rowid DESC LIMIT 1`).get(owner) as UsageRow | undefined
     const remainingNanos = this.recoveryStatus() ? 0 : Math.max(0, Math.min(limits.dayCents * NANOS_PER_CENT - day.costNanos,
@@ -245,6 +249,7 @@ export class Billing {
       input: last.input, cached: last.cached, cacheWrite30m: last.cacheWrite30m, cacheWrite12h: last.cacheWrite12h,
       output: last.output, reasoning: last.reasoning,
     } } : null
-    return { limits, day, month, pendingNanos, pending, remainingNanos, last: latest }
+    return { limits,day,month,pendingNanos,activeReserveNanos:pendingNanos-unconfirmedReserveNanos,unconfirmedReserveNanos,
+      unconfirmedReserveCount:Number(unknown?.count ?? 0),pending,remainingNanos,last:latest }
   }
 }

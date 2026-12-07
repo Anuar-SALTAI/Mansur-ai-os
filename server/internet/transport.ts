@@ -4,7 +4,7 @@ import { request as https } from 'node:https'
 import { isIP } from 'node:net'
 import ipaddr from 'ipaddr.js'
 import { researchLink } from '../../shared/internet.ts'
-import { documentByteLimit, documentMimes } from '../../shared/knowledge.ts'
+import { documentByteLimit, documentMimes, docxMime } from '../../shared/knowledge.ts'
 import { CoreError, DocumentError } from '../errors.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 
@@ -68,7 +68,7 @@ function aborted<T>(operation: Promise<T>, signal: AbortSignal) {
 }
 
 type GetOptions = { signal: AbortSignal; format: 'page' | 'json' | 'document'; secret?: { token: string; origin: string }; beforeDispatch?: () => void; exact?: boolean }
-type Download = { url: string; text: string; mime: string; bytes?: Buffer }
+type Download = { url: string; text: string; mime: string; bytes?: Buffer; browserBlocked?: boolean }
 export class PublicWebTransport {
   readonly #resolve: Resolve
   readonly #send: Wire
@@ -119,7 +119,8 @@ export class PublicWebTransport {
       const chosen = resolved.find(({ family }) => family === 4) ?? resolved[0]
       const headers = {
         'User-Agent': agentName, 'Accept-Encoding': 'identity',
-        Accept: options.format === 'json' ? 'application/json' : 'text/html, application/xhtml+xml, text/plain;q=0.9' + (document ? ', application/pdf' : ''),
+        Accept: options.format === 'json' ? 'application/json' : 'text/html, application/xhtml+xml, text/plain;q=0.9' +
+          (document ? ', application/pdf, '+docxMime+', application/json;q=0.8' : ''),
         ...(options.secret ? { 'X-Subscription-Token': options.secret.token } : {}),
       }
       signal.throwIfAborted()
@@ -146,8 +147,14 @@ export class PublicWebTransport {
           throw new CoreError('internet_unavailable')
         }
         const type = header('content-type') ?? ''
-        const mime = type.split(';')[0].trim().toLowerCase()
-        if (!(options.format === 'json' ? mime === 'application/json' : documentMimes.some((value) => value === mime && (document || value !== 'application/pdf')))) reject('format')
+        const declaredMime = type.split(';')[0].trim().toLowerCase()
+        const filename = (header('content-disposition') ?? '').split(';').slice(1).join(';')
+        const attachment = declaredMime==='application/octet-stream' && document &&
+          /\.(pdf|docx)(?=$|["';])/iu.exec(url.pathname+';'+filename)?.[1].toLowerCase()
+        const mime=attachment==='pdf' ? 'application/pdf' : attachment==='docx' ? docxMime : declaredMime
+        if (!(options.format === 'json' ? mime === 'application/json' : document ? documentMimes.some((value)=>value===mime) :
+          ['text/html','text/plain','application/xhtml+xml'].includes(mime))) reject('format')
+        if (document && /\b(?:noarchive|nosnippet)\b/iu.test(header('x-robots-tag') ?? '')) reject('blocked')
         const declared = header('content-length')
         if (Number(declared) > maximum) reject('size')
         if (!/^(?:identity)?$/iu.test(header('content-encoding') ?? '')) reject('format')
@@ -167,10 +174,11 @@ export class PublicWebTransport {
         }
         if (document && declared !== undefined && Number(declared) !== size) reject('incomplete')
         const bytes = Buffer.concat(chunks, size)
-        if (mime === 'application/pdf') return { url: url.href, text: '', mime, bytes }
+        if (mime === 'application/pdf' || mime===docxMime) return { url: url.href, text: '', mime, bytes }
         const supported = /^(?:utf-8|utf8|windows-1251|windows-1252|iso-8859-1|us-ascii)$/iu.test(charset)
         if (!supported) reject('format')
-        try { return { url: url.href, text: new TextDecoder(charset, { fatal: document }).decode(bytes), mime, ...(document && { bytes }) } }
+        try { return { url: url.href, text: new TextDecoder(charset, { fatal: document }).decode(bytes), mime,
+          ...(document && {bytes,browserBlocked:Boolean(header('content-security-policy'))}) } }
         catch { return reject('format') }
       } finally {
         response.close()

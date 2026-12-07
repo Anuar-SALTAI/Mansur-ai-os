@@ -3,8 +3,8 @@ import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import type { BudgetLimit, Locale } from '../../shared/protocol.ts'
 import { refinePublicQuery, researchFacets, researchTokens, type PublicSearchPlan } from '../../shared/research-plan.ts'
 import { CoreError, DocumentError } from '../errors.ts'
-import { extractDocument, type PdfReader } from '../knowledge/extract.ts'
-import type { ReadFailure } from '../../shared/knowledge.ts'
+import { extractDocument, type DocxReader,type HtmlRenderer,type PdfReader } from '../knowledge/extract.ts'
+import { isMetadataCard,type ReadFailure } from '../../shared/knowledge.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { extractPage, hit, type Evidence } from './sources.ts'
 import { PublicWebTransport, publicTarget } from './transport.ts'
@@ -18,7 +18,7 @@ const readLimit = 7
 type ToolMap = {
   'memory.search': { request: { text: string }; result: readonly MemoryEntry[] }
   'web.search': { request: { target: string; language: SearchLanguage; provider: InternetProvider; domain?: string }; result: Evidence[] }
-  'web.fetch': { request: { target: string; hint?: Evidence; plan?: PublicSearchPlan; exact?: boolean }; result: Evidence | undefined }
+  'web.fetch': { request: { target: string; hint?: Evidence; plan?: PublicSearchPlan; exact?: boolean; browser?: boolean }; result: Evidence | undefined }
 }
 export type ToolName = keyof ToolMap
 export type ToolOutcome = 'started' | 'done' | 'blocked' | 'cancelled' | 'failed'
@@ -61,14 +61,17 @@ export class InternetTools {
   readonly #transport: PublicWebTransport
   readonly #brave?: { token: string; rateNanos: number }
   readonly #pdf?: PdfReader
+  readonly #extras?: {docx?: DocxReader;render?: HtmlRenderer}
 
-  constructor(transport = new PublicWebTransport(), brave?: { token: string; rateNanos: number }, pdf?: PdfReader) {
+  constructor(transport = new PublicWebTransport(), brave?: { token: string; rateNanos: number }, pdf?: PdfReader,
+    extras?: {docx?: DocxReader;render?: HtmlRenderer}) {
     this.#transport = transport
     this.#brave = brave
     this.#pdf = pdf
+    this.#extras = extras
   }
 
-  document(input: Parameters<typeof extractDocument>[0], signal: AbortSignal) { return extractDocument(input, signal, this.#pdf) }
+  document(input: Parameters<typeof extractDocument>[0], signal: AbortSignal) { return extractDocument(input, signal, this.#pdf,this.#extras) }
 
   providers(): InternetProvider[] { return this.#brave ? ['wikimedia', 'brave'] : ['wikimedia'] }
 
@@ -98,16 +101,19 @@ export class InternetTools {
         this.rate(provider)
         return this.#search(target, language, provider, signal, beforeSearch, domain)
       },
-      'web.fetch': async ({ target, hint, plan, exact }, signal) => {
+      'web.fetch': async ({ target, hint, plan, exact, browser }, signal) => {
         try { this.validate({ kind: 'fetch', target, language: 'ru', confirmed: false }) }
         catch (error) { if (documents) throw new DocumentError('blocked'); throw error }
         const page = await this.#transport.get(target, { signal, format: documents ? 'document' : 'page', exact, beforeDispatch: beforeFetch })
         if (!documents) return extractPage(page.url, page.text, page.mime, hint, plan)
         try { this.validate({ kind:'fetch',target:page.url,language:'ru',confirmed:false }) } catch { throw new DocumentError('blocked') }
-        const document = await this.document(page,signal)
+        const metadata=isMetadataCard(page.url)
+        if (metadata && hint) throw new DocumentError('metadata_only')
+        const document = await this.document({...page,browser,metadata},signal)
         const source = { url:page.url, title:document.info.title, retrievedAt:document.info.readAt, publishedAt:document.info.published,
-          official:document.info.origin === 'publisher', read:true }
-        const selected = extractPage(page.url,page.text,page.mime,hint,plan)
+          official:document.info.origin === 'publisher', read:!metadata }
+        const selected = ['text/html','application/xhtml+xml','text/plain'].includes(page.mime) && document.info.reader!=='browser' ?
+          extractPage(page.url,page.text,page.mime,hint,plan) : undefined
         const ranked = document.passages.map((part)=>({part,score:plan ? relevance({source:{...source,title:''},text:part.text},plan) : 0}))
           .sort((a,b)=>b.score-a.score || a.part.number-b.part.number).slice(0,3).sort((a,b)=>a.part.number-b.part.number)
         const text = selected?.text || ranked.map(({part})=>part.text).join('\n').slice(0,3400)

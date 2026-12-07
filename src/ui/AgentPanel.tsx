@@ -8,6 +8,7 @@ import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
 import type { RemoteFlags } from '../../shared/remote'
 import { KnowledgePanel } from './KnowledgePanel'
+import { suggestedAlternatives } from '../../shared/knowledge'
 import { knowledgeCopy } from '../knowledge-copy'
 
 type Client = ReturnType<typeof conversationApi>['agents']
@@ -30,6 +31,12 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const [selected, setSelected] = useState(initialTask ?? '')
   const [goal, setGoal] = useState(initialGoal.slice(0, 3000))
   const [query, setQuery] = useState('')
+  const [browser,setBrowser] = useState(false)
+  const [fallback,setFallback] = useState(false)
+  const [alternate,setAlternate] = useState('')
+  const [identity,setIdentity] = useState('')
+  const [revised,setRevised] = useState('')
+  const [effective,setEffective] = useState('')
   const [library, setLibrary] = useState(false)
   const [document, setDocument] = useState<string>()
   const [memory, setMemory] = useState(false)
@@ -44,6 +51,9 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
   const suggested = internet && !query.trim() ? publicResearchPlan(goal, researchLanguage(goal, locale))?.queries[0]?.target : undefined
   const hasCloud = Object.values(models).some((item) => item !== MOCK_MODEL)
   const direct = /^https?:\/\//iu.test(query.trim())
+  const candidates=alternate.split('\n').map((item)=>item.trim()).filter(Boolean)
+  const authorizedFallback=direct && !remote && fallback
+  const alternatives=direct ? suggestedAlternatives(query.trim()) : undefined
 
   useEffect(() => { dialog.current?.showModal() }, [])
   useEffect(() => {
@@ -82,10 +92,20 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
     setPolicy(await client.preferences({ ...policy, models, budgetCents: cents }, approved))
     setApproved(false)
   })
-  const enabled = Boolean(view && !view.halted && !view.active && !busy && conversation && goal.trim() &&
-    (!internet || (direct ? researchLink(query.trim()) : query.trim().length<=140)) &&
-    (!hasCloud || cloud && cents > 0 && cloudDialogue) && Number.isInteger(cents) && cents >= 0 && cents <= limitCents &&
-    view.roles.every((role) => role.state === 'active'))
+  const blockers = [
+    !view && k.startLoading,
+    (busy || view?.active) && k.startBusy,
+    view?.halted && k.startHalted,
+    !conversation && t.openDialogue,
+    !goal.trim() && k.startGoal,
+    (internet && (direct ? !researchLink(query.trim()) : query.trim().length>140) ||
+      authorizedFallback && (!identity.trim() || candidates.length<1 || candidates.length>3 || candidates.some((item)=>researchLink(item)?.protocol!=='https:'))) && k.startSource,
+    hasCloud && (!cloud || !cloudDialogue) && k.startConsent,
+    hasCloud && cents<=0 || !Number.isInteger(cents) || cents<0 || cents>limitCents ? k.startBudget : false,
+    hasCloud && view && !Object.values(models).every((model)=>view.models.some((item)=>item.id===model && item.available)) && k.startModel,
+    view?.roles.some(({state})=>state!=='active') && k.startRole+' '+view.roles.filter(({state})=>state!=='active').map(({id,state})=>t[id]+' · '+t[state]).join(', '),
+  ].filter(Boolean)
+  const enabled = blockers.length===0
 
   return <dialog ref={dialog} onClose={onClose} className="mansur-model-panel mansur-agent-panel" aria-labelledby="mansur-agents-title">
     <header className="bl-head"><h2 className="bl-title" id="mansur-agents-title">{t.title}</h2>
@@ -157,20 +177,40 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           void run(async () => {
             const payload = { conversation, goal, locale, publicQuery: internet && !direct ? query.trim() || undefined : undefined,
               publicUrls: internet && direct ? [query.trim()] : undefined,
+              browser: internet && direct && !remote && browser ? true as const : undefined,
+              fallback: internet && authorizedFallback ? {urls:candidates,identifier:identity.trim(),revised:revised||undefined,effective:effective||undefined} : undefined,
               memory: canUseMemory && memory, cloud, models, budgetCents: cents, adaptive: policy.strategy === 'adaptive' ? true as const : undefined }
             const key = JSON.stringify(payload)
             if (attempt.current?.key !== key) attempt.current = { key, id: globalThis.crypto.randomUUID() }
             const result = await client.start({ ...payload, id: attempt.current.id })
             setSelected(result.id)
+            setBrowser(false)
+            setFallback(false)
             onStarted?.()
             setTask(await client.detail(result.id))
             attempt.current = undefined
           })
         }}>
           <label>{t.goal}<textarea required maxLength={3000} rows={3} value={goal} onChange={(event) => setGoal(event.target.value)} /></label>
-          {internet ? <><label>{t.publicQuery}<input maxLength={researchTargetLimit} value={query} onChange={(event) => setQuery(event.target.value)} aria-describedby="agent-source-hint" /></label>
+          {internet ? <><label>{t.publicQuery}<input maxLength={researchTargetLimit} value={query} onChange={(event) => {
+            setQuery(event.target.value)
+            setBrowser(false)
+            setFallback(false)
+          }} aria-describedby="agent-source-hint" /></label>
             {suggested && <button className="bl-btn" type="button" onClick={() => setQuery(suggested)}>{t.suggest}</button>}
-            <p id="agent-source-hint">{direct ? k.direct : t.webHint+' '+k.urlHint}</p></> : <p>{t.webOff}</p>}
+            <p id="agent-source-hint">{direct ? k.direct : t.webHint+' '+k.urlHint}</p>
+            {direct && !remote && <details><summary>{k.readerOptions}</summary>
+              <label className="mansur-check"><input type="checkbox" checked={browser} onChange={(event)=>setBrowser(event.target.checked)} /> {k.browser}</label>
+              {browser && <p>{k.browserHint}</p>}
+              <label className="mansur-check"><input type="checkbox" checked={fallback} onChange={(event)=>setFallback(event.target.checked)} /> {k.useFallback}</label>
+              {fallback && <>
+                {alternatives && <button type="button" className="bl-btn" onClick={()=>{setAlternate(alternatives.urls.join('\n'));setIdentity(alternatives.identifier)}}>{k.suggestFallback}</button>}
+                <label>{k.alternate}<textarea rows={3} maxLength={3000} value={alternate} onChange={(event)=>setAlternate(event.target.value)} /></label>
+                <label>{k.identifier}<input maxLength={46} value={identity} onChange={(event)=>setIdentity(event.target.value)} /></label>
+                <label>{k.expectedRevision}<input type="date" value={revised} onChange={(event)=>setRevised(event.target.value)} /></label>
+                <label>{k.expectedEffective}<input type="date" value={effective} onChange={(event)=>setEffective(event.target.value)} /></label>
+              </>}
+            </details>}</> : <p>{t.webOff}</p>}
           {canUseMemory && <label className="mansur-check"><input type="checkbox" checked={memory} onChange={(event) => setMemory(event.target.checked)} /> {t.useMemory}</label>}
           {cloudDialogue && (!remote || remote.cloud) && <details>
             <summary>{t.model}</summary>
@@ -184,7 +224,8 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
           <label>{t.budget}<input type="number" min={0} max={limitCents} step={1}
             value={cents} onChange={(event) => setCents(Number(event.target.value))} /></label>
           <small>{t.max} · {limitCents}</small>
-          <button className="bl-btn" disabled={!enabled} type="submit">{t.start}</button>
+          {!enabled && <p id="agent-start-reasons" role="status">{blockers.join(' ')}</p>}
+          <button className="bl-btn" disabled={!enabled} aria-describedby={!enabled ? 'agent-start-reasons' : undefined} type="submit">{t.start}</button>
         </form>}
       </details>
       {Boolean(view?.tasks.length) && <label>{t.choose}<select aria-label={t.choose} value={selected || task?.id || ''}

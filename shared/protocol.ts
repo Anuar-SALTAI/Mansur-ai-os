@@ -128,6 +128,7 @@ export type Limits = { requestCents: number; dayCents: number; monthCents: numbe
 export type Spending = { costNanos: number; usage: Usage }
 export type PendingCharge = {
   id: string; model: string; openedAt: number; reservedNanos: number; providerRequestId: string | null
+  stage?: 'text' | 'stt' | 'tts' | 'search'; tariffVersion?: string
 }
 export type UsageReport = {
   limits: Limits
@@ -135,6 +136,9 @@ export type UsageReport = {
   month: Spending
   remainingNanos: number
   pendingNanos: number
+  activeReserveNanos?: number
+  unconfirmedReserveNanos?: number
+  unconfirmedReserveCount?: number
   pending: PendingCharge[]
   last: { model: string; costNanos: number | null; usage: Usage | null } | null
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { researchLink } from '../../shared/internet'
-import { documentByteLimit, type DocumentInfo, type DocumentView } from '../../shared/knowledge'
+import { docxMime,documentByteLimit, type DocumentInfo, type DocumentView } from '../../shared/knowledge'
 import type { Locale } from '../../shared/protocol'
 import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
@@ -53,7 +53,7 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
       const form = event.currentTarget
       void doWork(async()=>{
         if (file.size>documentByteLimit) throw new ApiError('body_limit',undefined,undefined,undefined,'size')
-        const formats: Record<string,string> = { txt:'text/plain',html:'text/html',htm:'text/html',pdf:'application/pdf' }
+        const formats: Record<string,string> = { txt:'text/plain',html:'text/html',htm:'text/html',pdf:'application/pdf',docx:docxMime }
         const mime = formats[file.name.split('.').at(-1)?.toLowerCase() ?? '']
         if (!mime) throw new ApiError('invalid_request',undefined,undefined,undefined,'format')
         const result = await client.importDocument(file,mime)
@@ -63,7 +63,7 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
         form.reset()
       })
     }}>
-      <label>{t.file}<input type="file" accept=".html,.htm,.txt,.pdf" onChange={(event)=>setFile(event.target.files?.[0])} /></label>
+      <label>{t.file}<input type="file" accept=".html,.htm,.txt,.pdf,.docx" aria-description="HTML, TXT, PDF, DOCX" onChange={(event)=>setFile(event.target.files?.[0])} /></label>
       <button className="bl-btn" type="submit" disabled={busy || !file || halted}>{t.import}</button>
     </form>
     {library.length>0 && <label>{t.openList}<select value={selected ?? ''} disabled={busy}
@@ -73,10 +73,14 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
     </select></label>}
     {current && source && <article key={source.id}>
       <h4>{link ? <a href={link.href} target="_blank" rel="noopener noreferrer">{source.title}</a> : source.title}</h4>
+      {source.reader && <p>{t[source.reader==='browser' ? 'browserReader' : source.reader==='file' ? 'fileReader' : source.reader]}</p>}
+      {source.fallback && <p>{source.fallback.identifier} · {t[source.fallback.edition]}</p>}
       <p>{t[source.origin==='import' ? 'local' : source.origin]} · {t[source.coverage]} · {t.pieces} {source.sections}</p>
       <details>
         <summary>{t.dates}</summary>
         <p>{t.published} {source.published ?? t.none} · {t.revised} {source.revised ?? t.none} · {t.effective} {source.effective ?? t.none}</p>
+        {source.fallback?.reference && <p>{t.expectedRevision} {source.fallback.reference.revised ?? t.none} · {t.expectedEffective} {source.fallback.reference.effective ?? t.none}
+          {source.fallback.reference.source && <> · <a href={source.fallback.reference.source} target="_blank" rel="noopener noreferrer">{t.metadata_only}</a></>}</p>}
         {source.revisionCheck && <p>{t[source.revisionCheck.state]} · {new Date(source.revisionCheck.comparedAt).toLocaleDateString(locale)}</p>}
         <p>{t.check}</p>
         <code>SHA-256 {source.fingerprint}</code>
@@ -101,6 +105,15 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
         onClick={()=>void doWork(async()=>setView(await client.document(source.id,submitted,current.next)))}>{t.next}</button>}
       <details>
         <summary>{t.draft}</summary>
+        {current.draft.study && <details>
+          <summary>{t.study}</summary>
+          <p>{t.scanned} {current.draft.study.scanned} · {t.topics} {current.draft.study.topics} · {t.represented} {current.draft.study.represented}</p>
+          <p>{t[current.draft.study.review]}</p>
+          <ol>{current.draft.study.references.map(({number,url,quote,heading,page})=><li key={number}>
+            {url ? <a href={url} target="_blank" rel="noopener noreferrer">#{number} {heading}</a> : <>#{number} {heading}</>}
+            {page && <> · {t.page} {page}</>}<blockquote>{quote}</blockquote>
+          </li>)}</ol>
+        </details>}
         <p style={{whiteSpace:'pre-wrap'}}>{current.draft.text}</p>
         {current.draft.material ? <p role="status">{t.sent}</p> : academy && <form onSubmit={(event)=>{
           event.preventDefault()

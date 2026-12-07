@@ -139,11 +139,23 @@ export class AccountabilityStore {
   }
 
   propose(owner: string, data: NewProposal, now: number) {
-    const fingerprint = JSON.stringify([data.subject,data.version,data.kind,data.issue,data.before])
+    const previous = this.#db.prepare(`SELECT max(d.at) AS at FROM accountability_decisions d
+      JOIN accountability_proposals p ON p.owner_id=d.owner_id AND p.id=d.proposal
+      WHERE p.owner_id=? AND p.subject=? AND p.kind=? AND p.issue=? AND d.action='rollback'`)
+      .get(owner,data.subject,data.kind,data.issue)?.at
+    let evidence=data.evidence
+    if (typeof previous==='number') {
+      const newIncidents=this.#db.prepare(`SELECT id,task FROM accountability_incidents
+        WHERE owner_id=? AND subject=? AND issue=? AND at>? AND id IN (SELECT value FROM json_each(?))`)
+        .all(owner,data.subject,data.issue,previous,JSON.stringify(evidence))
+      if (new Set(newIncidents.map(({task})=>task)).size<2) return
+      evidence=newIncidents.map(({id})=>String(id))
+    }
+    const fingerprint = JSON.stringify([data.subject,data.version,data.kind,data.issue,data.before,...(previous ? [previous] : [])])
     this.#db.prepare(`INSERT OR IGNORE INTO accountability_proposals
       (owner_id,id,subject,version,kind,issue,evidence,at,state,before_value,after_value,fingerprint)
       VALUES(?,?,?,?,?,?,?,?,'proposed',?,?,?)`).run(owner,randomUUID(),data.subject,data.version,data.kind,data.issue,
-        JSON.stringify(data.evidence),now,data.before??null,data.after??null,fingerprint)
+        JSON.stringify(evidence),now,data.before??null,data.after??null,fingerprint)
   }
 
   proposal(owner: string, id: string) {

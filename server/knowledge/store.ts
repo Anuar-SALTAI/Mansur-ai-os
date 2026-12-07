@@ -1,3 +1,4 @@
+import { studyDocument } from './study.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { DocumentInfo, DocumentView, MaterialDraft, Passage, ReadFailure } from '../../shared/knowledge.ts'
@@ -62,9 +63,7 @@ export class KnowledgeStore {
       for (const part of input.passages) add.run(id,part.number,part.heading ?? null,part.page ?? null,part.anchor ?? null,part.text,JSON.stringify(part.links))
       const matched = this.#passages(id,query,0,3)
       const parts = (matched.length ? matched : this.#passages(id,'',0,3)).sort((a,b)=>a.number-b.number)
-      const draft: MaterialDraft = { title:doc.title, sections:parts.map(({number})=>number),
-        text:parts.map(({text,heading,page,number})=>[heading && !text.startsWith(heading) ? heading : '',page ? 'PDF '+page : '#'+number,text.slice(0,820)]
-          .filter(Boolean).join('\n')).join('\n\n').slice(0,3190) }
+      const draft=studyDocument(doc,this.#scan(id,doc.sections),query)
       this.#db.prepare('UPDATE research_documents SET draft=? WHERE id=?').run(JSON.stringify(draft),id)
       this.#db.exec('COMMIT')
       return { document:doc,draft,passages:parts }
@@ -72,6 +71,10 @@ export class KnowledgeStore {
       this.#db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  *#scan(id: string,count: number) {
+    for(let offset=0;offset<count;offset+=24)yield this.#passages(id,'',offset,24)
   }
 
   #passages(id: string, query: string, offset: number, count: number) {

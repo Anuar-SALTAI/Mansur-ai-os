@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan, type AgentPreferences,
   type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
 import { researchLink, searchLanguages, type InternetProvider } from '../../shared/internet.ts'
-import { documentMimes, type ReadFailure } from '../../shared/knowledge.ts'
+import { documentMimes,docxMime,isMetadataCard,type ReadFailure } from '../../shared/knowledge.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
 import { coordinationIntent } from '../../shared/coordination.ts'
 import { MOCK_MODEL, type ErrorCode, type Usage } from '../../shared/protocol.ts'
@@ -18,6 +18,8 @@ import { CoreError, DocumentError } from '../errors.ts'
 import { braveChargeModel, braveTariffVersion } from '../internet/tariffs.ts'
 import { collectEvidence, InternetTools, type ToolName, type ToolOutcome } from '../internet/tools.ts'
 import { publicTarget } from '../internet/transport.ts'
+import { isOfficial,type Evidence } from '../internet/sources.ts'
+import { compareEdition,matchesIdentity } from '../knowledge/fallback.ts'
 import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { isProviderRequestId, ProviderError, type ModelRequest } from '../providers/model.ts'
@@ -199,7 +201,7 @@ export class MasterAgent {
     if (!documentMimes.some((item)=>item===mime) || !bytes.length) throw new DocumentError('format')
     if (!name || name.length>180 || /[\\/\p{Cc}]/u.test(name)) throw new CoreError('invalid_request')
     let text = ''
-    try { if (mime!=='application/pdf') text = new TextDecoder('utf-8',{fatal:true}).decode(bytes) }
+    try { if (mime!=='application/pdf' && mime!==docxMime) text = new TextDecoder('utf-8',{fatal:true}).decode(bytes) }
     catch { throw new DocumentError('format') }
     const controller = new AbortController()
     this.#import = controller
@@ -228,6 +230,7 @@ export class MasterAgent {
     }
     if (this.#active) throw new CoreError('busy')
     schedule?.check()
+    if ((request.browser || request.fallback) && (principal.channel!=='local-web' || schedule)) throw new CoreError('forbidden')
     const conversation = this.#memory.find(owner, request.conversation)
     if (!conversation) throw new CoreError('not_found')
     assertNoMemorySecrets(request.goal)
@@ -252,10 +255,17 @@ export class MasterAgent {
       if (!channelAllows(principal, 'internet')) throw new CoreError('internet_consent')
       if (policy.mode === 'off') throw new CoreError('internet_off')
       if (request.publicQuery) this.#tools.validate({ kind: 'search', target: request.publicQuery, language: request.locale, confirmed: true })
-      if (request.publicUrls) request.publicUrls = [...new Set(request.publicUrls.map((target)=>{
+      const validateUrl=(target: string)=>{
         this.#tools.validate({ kind:'fetch',target,language:request.locale,confirmed:true })
         return publicTarget(target).href
-      }))]
+      }
+      if (request.publicUrls) request.publicUrls=[...new Set(request.publicUrls.map(validateUrl))]
+      if (request.fallback) {
+        assertNoMemorySecrets(request.fallback.identifier)
+        const alternatives=[...new Set(request.fallback.urls.map(validateUrl))].filter((target)=>!request.publicUrls?.includes(target))
+        if (!alternatives.length || alternatives.some((target)=>!isOfficial(target))) throw new CoreError('internet_target')
+        request.fallback={...request.fallback,urls:alternatives}
+      }
     }
     const generation = Object.fromEntries(agentRoles.map((role) => [role, store.generation(owner, role)])) as Job['generation']
     if (!agentRoles.every((role) => store.allowed(owner, role, generation[role]))) {
@@ -535,23 +545,65 @@ export class MasterAgent {
       store.recordMemories(request.id, id, memories)
     }
     if (web && sources.length) {
-      for (const target of sources) {
+      const fetch = async (target: string,browser=false) => {
         this.#check(job, role)
         try {
-          const page = await router.run('web.fetch', { target, exact: true }, authority, signal)
-          if (page?.source.url !== target) continue
+          return await router.run('web.fetch', {target,exact:true,browser},authority,signal)
+        } catch (error) {
+          this.#check(job,role)
+          if (!(error instanceof DocumentError)) throw error
+          return undefined
+        }
+      }
+      const commit = (page: Evidence) => {
+        try {
           const indexed = page.document && this.#memory.knowledge.save(owner,page.document,request.goal,request.id)
           gaps ||= indexed?.document.coverage==='partial'
-          const text = usableText(indexed ? indexed.passages.map(({text})=>text.slice(0,900)).join('\n') : page.text, 3000)
-          if (text) evidence.push({ id: evidence.length + 1, source: { ...page.source, title: usableText(page.source.title, 180) }, text })
+          const picked=indexed?.draft.study?.references.map(({quote})=>quote).join('\n')
+          const text = usableText(picked || (indexed ? indexed.passages.map(({text})=>text.slice(0,900)).join('\n') : page.text), 3000)
+          const doc=indexed?.document
+          const review=doc && {revised:doc.revised,effective:doc.effective,coverage:doc.coverage,sections:doc.sections,
+            inspected:indexed?.draft.study?.scanned ?? 0,edition:doc.fallback?.edition}
+          if (text) evidence.push({ id: evidence.length + 1, source: { ...page.source, title: usableText(page.source.title, 180),document:review }, text })
         } catch (error) {
-          this.#check(job, role)
-          if (error instanceof CoreError && error.code === 'internet_consent') throw error
-          if (!(error instanceof DocumentError)) {
-            if (!(error instanceof CoreError && error.code==='body_limit')) throw error
-            this.#memory.knowledge.failure(owner,request.id,{target,reason:'size'})
-          }
+          if (!(error instanceof CoreError && error.code==='body_limit')) throw error
+          this.#memory.knowledge.failure(owner,request.id,{target:page.source.url,reason:'size'})
         }
+      }
+      for (const target of sources) {
+        const page=await fetch(target,Boolean(request.browser))
+        if (page?.source.url!==target) continue
+        if (isMetadataCard(target)) this.#memory.knowledge.failure(owner,request.id,{target,reason:'metadata_only'})
+        else commit(page)
+      }
+      if (!evidence.length && request.fallback) {
+        const candidates: Evidence[]=[]
+        const expected={...request.fallback}
+        let reference: string | undefined
+        for (const target of expected.urls) {
+          const page=await fetch(target)
+          if (!page?.document) continue
+          const doc=page.document
+          if (!matchesIdentity(doc,expected.identifier)) {
+            this.#memory.knowledge.failure(owner,request.id,{target,reason:'identity'})
+            continue
+          }
+          if (isMetadataCard(target)) {
+            if (!expected.revised && doc.info.revised || !expected.effective && doc.info.effective) reference=target
+            expected.revised ??=doc.info.revised
+            expected.effective ??=doc.info.effective
+            this.#memory.knowledge.failure(owner,request.id,{target,reason:'metadata_only'})
+          } else candidates.push(page)
+        }
+        for (const page of candidates) {
+          const doc=page.document!
+          const edition=compareEdition(doc.info,expected)
+          doc.info.fallback={original:sources[0],identifier:expected.identifier,edition,...(expected.revised || expected.effective ?
+            {reference:{revised:expected.revised,effective:expected.effective,source:reference}} : {})}
+          commit(page)
+        }
+        // Matching identifiers and date fields are evidence about this copy, not a current-edition attestation.
+        gaps=true
       }
       store.recordEvidence(request.id, id, evidence)
       gaps ||= evidence.length !== sources.length
@@ -668,7 +720,7 @@ export class MasterAgent {
         const model = await this.#model(job, assignment, { goal: request.goal,
           claims: review.accepted.map(({ id, quote }, index) => ({ ref: index + 1, id, quote })),
           sources: evidence.filter(({ id }) => review.accepted.some((claim) => claim.id === id))
-            .map(({ id, source: { title, official, publishedAt, retrievedAt } }) => ({ id, title, official, publishedAt, retrievedAt })),
+            .map(({ id, source: { title, official, publishedAt, retrievedAt, document } }) => ({ id, title, official, publishedAt, retrievedAt, document })),
           gaps: review.insufficient, disputed: review.disputed, review: review.concerns, arithmetic: review.arithmetic, searchProvider: job.provider ?? null, sourceCount: evidence.length })
         const { order } = model
         const rank = (claim: AgentClaim) => order.includes(claim.id) ? order.indexOf(claim.id) : order.length

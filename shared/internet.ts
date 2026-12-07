@@ -19,6 +19,8 @@ export type ResearchSource = {
   publishedAt?: string
   official: boolean
   read: boolean
+  document?: { revised?: string; effective?: string; coverage: 'extracted' | 'partial'; inspected: number; sections: number;
+    edition?: 'different' | 'unconfirmed' | 'declared_match' }
 }
 
 export type InternetSettings = {

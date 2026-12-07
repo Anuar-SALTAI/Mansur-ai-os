@@ -1,5 +1,5 @@
 import type { ResearchSource } from './internet.ts'
-import type { DocumentInfo, ReadFailure } from './knowledge.ts'
+import type { DocumentInfo, ReadFailure,SourceFallback } from './knowledge.ts'
 import type { ErrorCode, Locale, ModelOption } from './protocol.ts'
 
 export const agentRoles = ['master', 'researcher', 'reviewer'] as const
@@ -45,7 +45,7 @@ export type AgentTask = { id: string; conversation: string; goal: string; state:
 export type AgentView = { halted: boolean; roles: AgentCard[]; models: ModelOption[]; active?: string; ownerCost: AgentCost;
   tasks: Pick<AgentTask, 'id' | 'goal' | 'state' | 'createdAt'>[] }
 export type AgentRequest = { id: string; conversation: string; goal: string; locale: Locale; publicQuery?: string;
-  publicUrls?: string[]; memory: boolean; cloud: boolean; models: Record<AgentRole, string>; budgetCents: number; adaptive?: true; roleBudgets?: Partial<Record<AgentRole, number>> }
+  publicUrls?: string[]; browser?: true; fallback?: SourceFallback; memory: boolean; cloud: boolean; models: Record<AgentRole, string>; budgetCents: number; adaptive?: true; roleBudgets?: Partial<Record<AgentRole, number>> }
 export type AgentControl = { action: 'stop' | 'resume' } | { action: 'cancel'; id: string }
   | { action: 'activate' | 'pause' | 'revoke'; role: AgentRole; hours?: number }
 

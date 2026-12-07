@@ -1,7 +1,7 @@
 {
   "name": "mansur-ai-os",
   "private": true,
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "MANSUR AI OS local text assistant",
   "license": "MIT",
   "type": "module",
@@ -27,13 +27,16 @@
     "openai": "7.65.0",
     "opus-decoder": "0.7.12",
     "parse5": "8.0.0",
+    "playwright-core": "1.65.2",
     "postprocessing": "6.39.4",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
+    "saxes": "6.0.0",
     "three": "0.185.1",
     "unpdf": "3.0.0",
+    "yauzl": "3.4.0",
     "zustand": "5.0.14"
   },
   "devDependencies": {

@@ -24,7 +24,7 @@ export class DocumentError extends CoreError {
   readonly reason: ReadProblem
   readonly status?: number
   constructor(reason: ReadProblem, status?: number) {
-    super(reason === 'timeout' ? 'timeout' : reason === 'http' || reason === 'network' ? 'internet_unavailable' : 'internet_target')
+    super(reason === 'timeout' ? 'timeout' : ['http','network','render_unavailable'].includes(reason) ? 'internet_unavailable' : 'internet_target')
     this.reason = reason
     this.status = status
   }

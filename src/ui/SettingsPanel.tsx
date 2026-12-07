@@ -197,6 +197,10 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
             <dt>{t.dayCost}</dt><dd>{usd(billing.day.costNanos)}</dd>
             <dt>{t.monthCost}</dt><dd>{usd(billing.month.costNanos)}</dd>
             <dt>{t.pendingCost}</dt><dd>{usd(billing.pendingNanos)}</dd>
+            {!remote && Boolean(billing.pendingNanos) && <>
+              <dt>{t.activeReserve}</dt><dd>{usd(billing.activeReserveNanos)}</dd>
+              <dt>{t.unknownReserve}</dt><dd>{usd(billing.unconfirmedReserveNanos)}</dd>
+            </>}
             <dt>{t.availableBudget}</dt><dd>{usd(billing.remainingNanos)}</dd>
           </dl>
         </section>
@@ -216,6 +220,7 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
 
         {!remote && billing.pending.length > 0 && <form onSubmit={reconcile}>
           <h3>{t.reconcile}</h3>
+          <p>{t.unknownReserveHint}</p>
           <label htmlFor="pending-charge">{t.pendingRequest}</label>
           <select id="pending-charge" value={chargeId} disabled={busy} required onChange={(event) => {
             setChargeId(event.target.value)
@@ -224,7 +229,8 @@ export function SettingsPanel({ locale, model, settings, busy, error, onClose, o
           }}>
             <option value="">—</option>
             {billing.pending.map((charge) => <option key={charge.id} value={charge.id}>
-              {new Date(charge.openedAt).toISOString()} · {charge.model} · {usd(charge.reservedNanos)} · {charge.providerRequestId ?? charge.id}
+              {new Date(charge.openedAt).toISOString()} · {charge.stage?.toUpperCase() ?? '—'} · {charge.model} · {charge.tariffVersion}
+              {' · '}{usd(charge.reservedNanos)} · {charge.providerRequestId ?? charge.id}
             </option>)}
           </select>
           <label>{t.actualCost}<input inputMode="decimal" maxLength={15} value={actual} required disabled={busy}

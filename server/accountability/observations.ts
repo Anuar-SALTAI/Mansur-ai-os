@@ -183,8 +183,10 @@ export function officeEvents(db: DatabaseSync, owner: string) {
       WHEN event='failed' OR event='blocked' THEN 'error'
       WHEN event='completed' OR event='recovered' THEN 'completed'
       WHEN subject='refine' THEN 'meeting' WHEN subject='research' THEN 'researching' WHEN subject='review' THEN 'checking' ELSE 'working' END AS state
-      FROM agent_audit WHERE owner_id=? AND (event IN ('assigned','completed','failed','stopped','stop','pause','revoke','cancel','cancelled','interrupted','recovered')
-        OR event='blocked' AND subject='permission')
+      FROM agent_audit WHERE owner_id=? AND (
+        subject IN ('plan','research','review','refine','report','task') AND event IN ('assigned','completed','failed','cancelled','interrupted','recovered')
+        OR subject='owner' AND event IN ('stop','pause','revoke','cancel')
+        OR subject='permission' AND event='blocked')
     UNION ALL
     SELECT 'factory:'||sequence,'factory',agent,version,assignment,kind,at,
       CASE WHEN kind='assigned' THEN 'working' WHEN kind='completed' THEN 'completed' WHEN kind='failed' THEN 'error' ELSE 'stopped' END

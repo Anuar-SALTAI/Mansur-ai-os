@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5'
-import { documentMimes, documentSectionLimit, documentTextLimit, type DocumentInfo, type Passage } from '../../shared/knowledge.ts'
+import { docxMime,documentMimes, documentSectionLimit, documentTextLimit, type DocumentInfo, type Passage } from '../../shared/knowledge.ts'
 import { DocumentError } from '../errors.ts'
 import { element, excluded, findNodes, isOfficial, plain } from '../internet/sources.ts'
 import { publicTarget } from '../internet/transport.ts'
@@ -8,12 +8,16 @@ import { assertNoMemorySecrets } from '../persistent-memory.ts'
 
 export type PdfText = { pages: string[]; links?: string[][]; partial: boolean; title?: string }
 export type PdfReader = (bytes: Buffer, signal: AbortSignal) => Promise<PdfText>
-export type IndexedDocument = { info: Omit<DocumentInfo,'id'|'task'>; passages: Passage[] }
+export type DocxText = { paragraphs: {text: string; heading?: boolean; anchor?: string; page?: number; links?: string[]}[]; title?: string; pages?: number; partial: boolean }
+export type DocxReader = (bytes: Buffer,signal: AbortSignal) => Promise<DocxText>
+export type HtmlRenderer = (html: string,signal: AbortSignal) => Promise<string>
+export type IndexedDocument = { info: Omit<DocumentInfo,'id'|'task'>; passages: Passage[]; identityClues?: string[] }
 type Line = { text: string; heading?: boolean; page?: number; anchor?: string; links?: Passage['links'] }
 const block = /^(?:h[1-6]|p|li|tr|blockquote|pre|br|div|section|dt|dd)$/u
 const heading = /^(?:(?:статья|глава|раздел|article|chapter|section)\s+\d|\d+[.–-]\s*(?:бап|тарау|бөлім)(?=$|[^\p{L}])|#{1,6}\s)/iu
 const marker = /^[\p{L}\p{N}_.:-]{1,120}$/u
-const challenge = /^(?:access denied|just a moment|attention required|verify (?:that )?you are human|доступ запрещ[её]н|проверка браузера)\b/iu
+const challenge = /^(?:access denied|just a moment|attention required|verify (?:that )?you are human|доступ запрещ[её]н|проверка браузера|требуется авторизация|authentication required)(?=$|[^\p{L}])/iu
+const needJavascript = /(?:enable|require[sd]?|without)\s+javascript|javascript\s+(?:is\s+)?(?:required|disabled)|(?:включите|требуется)\s+javascript|javascript[\s\p{P}]+қосу/iu
 const tidy = (value: string) => value.normalize('NFC').replace(/[\p{Cc}\u200B-\u200F\u202A-\u202E\u2066-\u2069]/gu, ' ').replace(/\s+/gu, ' ').trim()
 const attr = (node: Tree.Element, name: string) => node.attrs.find((item) => item.name === name)?.value
 const blank = () => ({ text:'', links:[] as Passage['links'] })
@@ -109,16 +113,64 @@ function htmlDocument(input: string, url?: string) {
     const value = attr(node,'content')
     if (key && value && !metadata.has(key.toLowerCase())) metadata.set(key.toLowerCase(),value)
   }
+  for (const node of findNodes(tree,({tagName})=>tagName==='time')) {
+    const key=attr(node,'itemprop')?.toLowerCase(), value=attr(node,'datetime')
+    if(key && value && !metadata.has(key))metadata.set(key,value)
+  }
   const lookup = (...keys: string[]) => keys.map((key)=>observedDay(metadata.get(key))).find(Boolean)
   const body = findNodes(tree,({ tagName })=>tagName==='body')[0]
+  if (findNodes(tree,(node)=>node.tagName==='input' && attr(node,'type')==='password' ||
+    node.attrs.some(({name,value})=>name==='oncopy' || name==='onselectstart' || name==='style' && /(?:^|;)\s*(?:-webkit-)?user-select\s*:\s*none/iu.test(value))).length ||
+    /(?:noarchive|nosnippet)/iu.test(metadata.get('robots') ?? '') ||
+    findNodes(tree,({tagName})=>tagName==='style').some(({childNodes})=>childNodes.some((child)=>'value' in child &&
+      /(?:^|[}\s])(?:body|html|\*)\s*\{[^{}]{0,100}\buser-select\s*:\s*none/iu.test(child.value)))) throw new DocumentError('blocked')
   const content = body && findNodes(body,(node)=>node.tagName==='main' || node.tagName==='article' || attr(node,'role')==='main')
     .slice(0,24).find((node)=>plain(node,80).length >= 60)
   const lines = body ? htmlLines(content ?? body,url) : []
-  if (!title && lines[0] && challenge.test(lines[0].text)) throw new DocumentError('blocked')
+  if (lines[0] && challenge.test(lines[0].text)) throw new DocumentError('blocked')
+  const scripts = findNodes(tree,({tagName})=>tagName==='script')
+  if (scripts.some(({childNodes})=>childNodes.some((child)=>'value' in child &&
+    /(?:\.on(?:copy|selectstart)\s*=|addEventListener\s*\(\s*["'](?:copy|selectstart)["'])/iu.test(child.value))) ||
+    findNodes(tree,(node)=>/\b(?:g-recaptcha|h-captcha|cf-turnstile)\b/iu.test(attr(node,'class') ?? '')).length) throw new DocumentError('blocked')
+  const visible = lines.slice(0,16).map(({text})=>text).join(' ')
+  const noscript=findNodes(tree,({tagName})=>tagName==='noscript').slice(0,4).flatMap(({childNodes})=>childNodes.map((node)=>plain(node,240))).join(' ')
+  const appRoot=findNodes(tree,(node)=>/^(?:app|root|__next|__nuxt)$/u.test(attr(node,'id') ?? '')).length>0
+  if (visible.length<240 && (needJavascript.test(visible+' '+noscript) || scripts.length>0 && appRoot))
+    throw new DocumentError('javascript')
   const paged = findNodes(tree,({tagName,attrs})=>(tagName==='link' || tagName==='a') && attrs.some(({name,value})=>name==='rel' && /(?:^|\s)next(?:$|\s)/iu.test(value))).length>0
   return { title,lines,paged, published:lookup('article:published_time','datepublished','citation_publication_date','dcterms.issued'),
     revised:lookup('article:modified_time','datemodified','dcterms.modified'),
     effective:lookup('legislationdateentryintoforce','legislation:effective_date') }
+}
+
+function jsonDocument(text: string, url?: string, metadata?: boolean): ReturnType<typeof htmlDocument> & { identity?: string } {
+  let parsed: unknown
+  try { parsed=JSON.parse(text) } catch { throw new DocumentError('format') }
+  if (!parsed || typeof parsed!=='object' || Array.isArray(parsed)) throw new DocumentError('format')
+  const envelope=parsed as Record<string,unknown>
+  const doc=envelope.document && typeof envelope.document==='object' && !Array.isArray(envelope.document) ?
+    envelope.document as Record<string,unknown> : envelope
+  const string=(value: unknown)=>typeof value==='string' ? value : undefined
+  const title=string(doc.title)
+  const root=string(doc.text) ?? string(doc.content) ?? string(doc.body)
+  const parts=Array.isArray(doc.sections) ? doc.sections : Array.isArray(doc.articles) ? doc.articles : []
+  const lines:Line[]=root ? textLines(root) : []
+  for (const item of parts.slice(0,documentSectionLimit)) {
+    if (!item || typeof item!=='object') continue
+    const body=string(item.text) ?? string(item.content) ?? string(item.body)
+    if (!body) continue
+    const label=string(item.title) ?? string(item.heading)
+    const anchor=typeof item.anchor==='string' && marker.test(item.anchor) ? item.anchor : undefined
+    if(label)lines.push({text:tidy(label),heading:true,anchor})
+    const section=textLines(body)
+    const link=linkFor(string(item.url),label ?? 'Source',url)
+    if(link && section[0])section[0].links=[link,...section[0].links ?? []]
+    lines.push(...section)
+  }
+  if(!lines.length && !metadata)throw new DocumentError('metadata_only')
+  return {title,lines,paged:parts.length>documentSectionLimit || Boolean(doc.nextPage),
+    published:observedDay(string(doc.datePublished) ?? string(doc.published)),revised:observedDay(string(doc.dateModified) ?? string(doc.revisionDate) ?? string(doc.revised)),
+    effective:observedDay(string(doc.effectiveDate) ?? string(doc.effective)),identity:string(doc.identifier) ?? string(doc.documentNumber)}
 }
 
 function textLines(text: string, page?: number): Line[] {
@@ -145,6 +197,7 @@ function passagesFrom(lines: Line[]) {
     while (rest) {
       if (total >= documentTextLimit || passages.length >= documentSectionLimit) { partial=true; break }
       if (current.text.length >= 1100) flush()
+      if (passages.length >= documentSectionLimit) { partial=true; break }
       const size = Math.min(1300-current.text.length-(current.text ? 1 : 0),documentTextLimit-total)
       const boundary = rest.length > size ? rest.lastIndexOf(' ',size) : -1
       const used = boundary >= size * 0.65 ? boundary : size
@@ -160,13 +213,16 @@ function passagesFrom(lines: Line[]) {
   return { passages,partial }
 }
 
-export async function extractDocument(input: { mime: string; text: string; bytes?: Buffer; url?: string; name?: string },
-  signal: AbortSignal, readPdf?: PdfReader): Promise<IndexedDocument> {
+export async function extractDocument(input: { mime: string; text: string; bytes?: Buffer; url?: string; name?: string;
+  browser?: boolean; browserBlocked?: boolean; metadata?: boolean },
+  signal: AbortSignal, readPdf?: PdfReader, extras?: {docx?: DocxReader;render?: HtmlRenderer}): Promise<IndexedDocument> {
   const format = documentMimes.find((item)=>item===input.mime)
   if (!format) throw new DocumentError('format')
   let data: ReturnType<typeof htmlDocument>
   let pages: number | undefined
   let incomplete = false
+  let identity: string | undefined
+  let reader: DocumentInfo['reader'] = input.url ? 'static' : 'file'
   if (format === 'application/pdf') {
     if (input.bytes?.subarray(0,5).toString('ascii') !== '%PDF-') throw new DocumentError('format')
     if (!readPdf) throw new DocumentError('format')
@@ -178,21 +234,46 @@ export async function extractDocument(input: { mime: string; text: string; bytes
       if (lines[0] && pdf.links?.[index]) lines[0].links = [...lines[0].links ?? [],...pdf.links[index].flatMap((url)=>linkFor(url,url) ?? [])].slice(0,12)
       return lines
     }) }
+  } else if (format===docxMime) {
+    if(!extras?.docx || !input.bytes || input.bytes.length<4 || input.bytes.readUInt32LE()!==0x04034b50)throw new DocumentError('format')
+    const doc=await extras.docx(input.bytes,signal)
+    pages=doc.pages
+    incomplete=doc.partial
+    data={...emptyMetadata,title:doc.title,lines:doc.paragraphs.map(({links,anchor,...item})=>({...item,text:tidy(item.text),
+      anchor:anchor && marker.test(anchor) ? anchor : undefined,links:links?.flatMap((url)=>linkFor(url,url,input.url) ?? [])}))}
+  } else if (format==='application/json') {
+    const result=jsonDocument(input.text,input.url,input.metadata)
+    identity=result.identity
+    data=result
+    reader='api'
   } else if (format === 'text/plain') {
     data = { ...emptyMetadata, lines:textLines(input.text) }
-  } else data = htmlDocument(input.text,input.url)
+  } else {
+    try { data=htmlDocument(input.text,input.url) }
+    catch(error) {
+      if(!(error instanceof DocumentError) || error.reason!=='javascript' || !input.browser || !input.url)throw error
+      if(input.browserBlocked || new URL(input.url).protocol!=='https:')throw new DocumentError('blocked')
+      if(!extras?.render)throw new DocumentError('render_unavailable')
+      data=htmlDocument(await extras.render(input.text,signal),input.url)
+      reader='browser'
+      incomplete=true
+    }
+  }
   signal.throwIfAborted()
   const { passages,partial } = passagesFrom(data.lines)
-  if (!passages.some(({text})=>/[\p{L}\p{N}]/u.test(text))) throw new DocumentError('text')
+  if (!input.metadata && !passages.some(({text})=>/[\p{L}\p{N}]/u.test(text))) throw new DocumentError('text')
   const title = tidy(data.title || input.name || (input.url ? new URL(input.url).hostname : 'Document')).slice(0,180)
   try {
     assertNoMemorySecrets(title)
     for (const { text,heading } of passages) assertNoMemorySecrets((heading ?? '')+'\n'+text)
   } catch { throw new DocumentError('blocked') }
   const { published,revised,effective } = data
+  const identityClues=[data.title,identity,...data.lines.slice(0,6).filter(({heading,text})=>heading ||
+    /^(?:закон\s+республики|қазақстан\s+республикасының|(?:public\s+)?act\s+(?:no|of)|regulation\s+no)/iu.test(text))
+    .map(({text})=>text.slice(0,220))].flatMap((value)=>value ? [value] : [])
   return { info:{ title, url:input.url, origin:input.url ? isOfficial(input.url) ? 'publisher' : 'public' : 'import',
-    format,readAt:Date.now(),published,revised,effective,pages, coverage:partial || incomplete || data.paged ? 'partial' : 'extracted',
-    sections:passages.length, fingerprint:createHash('sha256').update(input.bytes ?? input.text).digest('hex') },passages }
+    format,reader,readAt:Date.now(),published,revised,effective,pages, coverage:partial || incomplete || data.paged ? 'partial' : 'extracted',
+    sections:passages.length, fingerprint:createHash('sha256').update(input.bytes ?? input.text).digest('hex') },passages,identityClues }
 }
 
 const emptyMetadata = { title:undefined, paged:false, published:undefined,revised:undefined,effective:undefined }

@@ -12,10 +12,13 @@ import { closeTestServer,TestMemory } from '../fixtures/resources.ts'
 const { chromium } = await import(process.env.MANSUR_TEST_PLAYWRIGHT ?? 'playwright')
 const password='synthetic research browser phrase'
 const source='https://adilet.zan.kz/rus/docs/Z2400000106'
+const alternate='https://old.adilet.zan.kz/rus/docs/Z2400000106'
 const calls=[]
 const transport=new PublicWebTransport(async()=>[{address:'93.184.215.14',family:4}],async(url)=>{
   calls.push(url.href)
-  const data='<title>Учебная фикстура</title><meta name="datePublished" content="2024-01-01"><main>'+
+  if(url.href===source)return {status:200,headers:{'content-type':'text/html'},
+    body:(async function*(){yield Buffer.from('<main id="root"></main><script>const ready=true</script>')})(),close(){}}
+  const data='<title>Учебная фикстура №106-VIII</title><meta name="datePublished" content="2024-01-01"><main>'+
     '<h2>Статья 1. Синтетический документ</h2><p>1. Пункт про условия проверки учебного документа.</p></main>'
   return {status:200,headers:{'content-type':'text/html'},body:(async function*(){yield Buffer.from(data)})(),close(){}}
 })
@@ -48,12 +51,17 @@ try {
   await button('Новый диалог').click()
   await button('Агенты').click()
   const panel=page.getByRole('dialog',{name:'Агенты'})
+  await panel.getByText('Укажите цель задачи.',{exact:true}).waitFor()
   await panel.locator('textarea').first().fill('Проверь условия учебного документа')
   await panel.getByLabel('Разрешённые публичные поисковые слова').fill(source)
   await panel.getByText('Запуск разрешает чтение именно этого адреса. Поисковый сервис вызван не будет.').waitFor()
+  await panel.getByText('Чтение разрешённых источников',{exact:true}).click()
+  await panel.getByLabel('Разрешить чтение официальных альтернатив при отказе').check()
+  await button('Подставить известные официальные адреса').click()
+  await panel.getByLabel('Адреса альтернатив, по одному в строке').fill(alternate)
   await button('Запустить задачу').click()
   await panel.getByText('Исследовательская цель · Доказательств недостаточно').waitFor()
-  await button('Открыть документ · Учебная фикстура').click()
+  await button('Открыть документ · Учебная фикстура №106-VIII').click()
   const library=panel.getByRole('region',{name:'Исследовательские материалы'})
   await library.getByText('Известный издатель · Текст извлечён в пределах файла · Фрагменты 1').waitFor()
   await library.getByLabel('Поиск по разделам').fill('проверки учебного')
@@ -68,7 +76,7 @@ try {
   const stored=db.academy.materials('local-owner')
   assert.equal(stored.length,1)
   assert.equal(stored[0].status,'proposed')
-  assert.equal(stored[0].source,source)
+  assert.equal(stored[0].source,alternate)
   await library.getByLabel('Документ HTML, TXT или PDF').setInputFiles({name:'local-guide.txt',mimeType:'text/plain',
     buffer:Buffer.from('Chapter 2. Camera calibration\nA local camera manual for browser testing.')})
   await button('Импортировать локально').click()
@@ -78,10 +86,10 @@ try {
   await button('Агенттер').click()
   await button('Зерттеу материалдары').click()
   await page.getByRole('region',{name:'Зерттеу материалдары'}).getByLabel('HTML, TXT немесе PDF құжаты').waitFor()
-  assert.deepEqual(calls,[source])
+  assert.deepEqual(calls,[source,alternate])
   assert.deepEqual(external,[])
   assert.deepEqual(faults,[])
-  console.log('Chromium 1366×768: exact public URL, distinct research outcome, indexed article, Academy proposal, local TXT import and Russian/Kazakh interface.')
+  console.log('Chromium 1366×768: explicit fallback, disabled-state explanation, distinct research outcome, indexed article, Academy proposal, local TXT import and Russian/Kazakh interface.')
 } finally {
   await browser?.close()
   await core.stop()
