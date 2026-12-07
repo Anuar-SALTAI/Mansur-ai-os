@@ -65,6 +65,7 @@ function TurnPair({ turn, locale, onSpeak, onRemember, agent }: { turn: Turn; lo
   )
 }
 
+const AccountabilityPanel = lazy(() => import('./ui/AccountabilityPanel').then(({ AccountabilityPanel }) => ({ default: AccountabilityPanel })))
 const AcademyPanel = lazy(() => import('./ui/AcademyPanel').then(({ AcademyPanel }) => ({ default: AcademyPanel })))
 
 export default function App() {
@@ -73,6 +74,7 @@ export default function App() {
   const [draft, setDraft] = useState('')
   const [memoryStoryConversation, setMemoryStoryConversation] = useState<string>()
   const [deleting, setDeleting] = useState(false)
+  const [accountabilityOpen,setAccountabilityOpen] = useState(false)
   const [academyOpen, setAcademyOpen] = useState(false)
   const [factoryOpen, setFactoryOpen] = useState(false)
   const [agentOpen, setAgentOpen] = useState(false)
@@ -559,12 +561,16 @@ export default function App() {
         draft={tasksOpen.draft} limit={remote ? 0 : chat.settings.billing.limits.requestCents} remote={remote} onUpdate={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setTasksOpen(undefined); if (id) void refreshAgentTurns(id) }} />}
       {agentOpen && chat.agents && chat.settings && <AgentPanel locale={locale} client={chat.agents} conversation={id}
-        remote={chat.settings.remoteFlags} onAcademy={!remote && chat.academy ? () => { setAgentOpen(false); setAcademyOpen(true) } : undefined} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
+        remote={chat.settings.remoteFlags}
+        onAccountability={!remote && chat.accountability ? () => { setAgentOpen(false); setAccountabilityOpen(true) } : undefined} onAcademy={!remote && chat.academy ? () => { setAgentOpen(false); setAcademyOpen(true) } : undefined} onFactory={chat.factory ? () => { setAgentOpen(false); setFactoryOpen(true) } : undefined}
         initialGoal={draft} cloudDialogue={cloud} internet={chat.settings.internet?.mode !== undefined && chat.settings.internet.mode !== 'off'}
         canUseMemory={chat.detail?.conversation.memoryEnabled === true && (!chat.settings.remoteFlags || chat.settings.remoteFlags.memory)} limitCents={chat.settings.billing.limits.requestCents}
         preferences={chat.settings.agentPreferences} initialTask={selectedAgent}
         onStarted={() => { if (id) void refreshAgentTurns(id) }}
         onClose={() => { setAgentOpen(false); if (id) void refreshAgentTurns(id); void chat.refreshSettings() }} />}
+      {accountabilityOpen && !remote && chat.accountability && <Suspense fallback={null}>
+        <AccountabilityPanel locale={locale} client={chat.accountability} onClose={()=>setAccountabilityOpen(false)}/>
+      </Suspense>}
       {academyOpen && !remote && chat.academy && <Suspense fallback={null}><AcademyPanel client={chat.academy} locale={locale}
         onClose={() => { setAcademyOpen(false); void chat.refreshSettings() }} /></Suspense>}
       {factoryOpen && chat.factory && <FactoryPanel locale={locale} client={chat.factory} remote={remote}

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { AccountabilityStore } from '../accountability/store.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { agentRoles, agentVersions, defaultAgentPreferences, type AgentAssignment, type AgentCard, type AgentControl, type AgentCost,
   type AgentEvidence, type AgentModelDiagnostics, type AgentOperation, type AgentPhase, type AgentPlan, type AgentPreferences, type AgentReport, type AgentRequest,
@@ -52,7 +53,12 @@ const chargeColumns = `coalesce(sum(CASE WHEN c.state IN ('settled','reconciled'
 export class AgentStore {
   readonly #db: DatabaseSync
   readonly #billing: Billing
-  constructor(db: DatabaseSync, billing: Billing) { this.#db = db; this.#billing = billing }
+  readonly #accountability?: AccountabilityStore
+  constructor(db: DatabaseSync, billing: Billing, accountability?: AccountabilityStore) {
+    this.#db = db
+    this.#billing = billing
+    this.#accountability = accountability
+  }
 
   #atomic<T>(write: () => T) {
     this.#db.exec('BEGIN IMMEDIATE')
@@ -84,7 +90,7 @@ export class AgentStore {
   }
 
   allowed(owner: string, role: AgentRole, generation: number) {
-    if (this.halted(owner)) return false
+    if (this.halted(owner) || this.#accountability?.held(owner,role)) return false
     const row = this.#control(owner, role)
     return (row?.revision ?? 0) === generation && (!row || row.state === 'active' && (row.until_at === null || row.until_at > Date.now()))
   }

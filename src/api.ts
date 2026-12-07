@@ -1,3 +1,4 @@
+import type { AccountabilityView } from '../shared/accountability'
 import type { AcademyBlock, AcademyView } from '../shared/academy'
 import type { FactoryCommand, FactoryDetail, FactoryView } from '../shared/factory'
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
@@ -71,6 +72,12 @@ export function conversationApi(token: string) {
         (await request('/autonomy', token, { method: 'PUT', body: JSON.stringify({ ...config, ...approvals }) })).json() as Promise<AutonomyView>,
       resume: async (id: string, revision: number, approvals: ScheduleApprovals) =>
         (await request('/autonomy/resume', token, { method: 'POST', body: JSON.stringify({ id, revision, ...approvals }) })).json() as Promise<AutonomyView>,
+    },
+    accountability: {
+      view: async () => (await request('/accountability', token)).json() as Promise<AccountabilityView>,
+      manage: async (command: Record<string, unknown>) => (await request('/accountability', token, {
+        method: 'POST', body: JSON.stringify(command),
+      })).json() as Promise<AccountabilityView>,
     },
     academy: {
       view: async () => (await request('/agent-academy', token)).json() as Promise<AcademyView>,

@@ -21,6 +21,7 @@ export function useChat(locale: Locale) {
   const pending = useRef<Pending | null>(null)
   const [memory, setMemory] = useState<Client['memory']>()
   const [voice, setVoice] = useState<Client['voice']>()
+  const [accountability,setAccountability] = useState<Client['accountability']>()
   const [academy, setAcademy] = useState<Client['academy']>()
   const [factory, setFactory] = useState<Client['factory']>()
   const [agents, setAgents] = useState<Client['agents']>()
@@ -60,6 +61,7 @@ export function useChat(locale: Locale) {
         setBackup(undefined)
         setRemote(undefined)
         setAgents(undefined)
+        setAccountability(undefined)
         setAcademy(undefined)
         setFactory(undefined)
         setAutonomy(undefined)
@@ -101,6 +103,7 @@ export function useChat(locale: Locale) {
     setBackup(configuration.remoteFlags ? undefined : api.backup)
     setRemote(api.remote)
     setAgents(api.agents)
+    setAccountability(configuration.remoteFlags ? undefined : api.accountability)
     setAcademy(api.academy)
     setFactory(api.factory)
     setAutonomy(api.autonomy)
@@ -302,6 +305,6 @@ export function useChat(locale: Locale) {
 
   const disconnect = () => run(async () => { if (client.current) { await client.current.remote.disconnect(); window.location.reload() } })
 
-  return { settings, voice, memory, backup, remote, disconnect, agents, academy, factory, autonomy, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
+  return { settings, voice, memory, backup, remote, disconnect, agents, accountability, academy, factory, autonomy, memoryActivity, clearMemoryActivity: () => setMemoryActivity(undefined), newReply, history, detail, active, error, budget, busy, stopping, authenticate, open, create, remove,
     olderConversations, olderTurns, send, stop, refreshSettings, refreshAgentTurns, saveConsentMode, setConversationConsent, saveReplyProfile, saveLimits, reconcile, saveInternet, researchStage }
 }

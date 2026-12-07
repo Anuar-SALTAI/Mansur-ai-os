@@ -1,3 +1,4 @@
+import type { AccountabilityStore } from '../accountability/store.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AgentCost } from '../../shared/agents.ts'
 import type { AcademyCase, AcademyCorpus, AcademyEvent, AcademyEventKind, AcademyGrant, AcademyPhase, AcademyProgram, AcademyProgress,
@@ -80,9 +81,15 @@ export const academyGroup = (id: string) => 'academy:' + id
 export class AcademyStore {
   readonly #db: DatabaseSync
   readonly #billing: Billing
-  constructor(db: DatabaseSync, billing: Billing) { this.#db = db; this.#billing = billing }
+  readonly #accountability?: AccountabilityStore
+  constructor(db: DatabaseSync, billing: Billing, accountability?: AccountabilityStore) {
+    this.#db = db
+    this.#billing = billing
+    this.#accountability = accountability
+  }
 
   #atomic<T>(work: () => T) {
+    if (this.#db.isTransaction) return work()
     this.#db.exec('BEGIN IMMEDIATE')
     try { const data = work(); this.#db.exec('COMMIT'); return data }
     catch (error) { this.#db.exec('ROLLBACK'); throw error }
@@ -102,6 +109,12 @@ export class AcademyStore {
     const row = this.#db.prepare(`SELECT ${programColumns} FROM academy_programs WHERE owner_id=? AND id=?`).get(owner,id) as ProgramRow | undefined
     if (!row) throw new CoreError('not_found')
     return asProgram(row)
+  }
+
+  activeProgram(owner: string, agent: string, version: string) {
+    const row = this.#db.prepare(`SELECT ${programColumns} FROM academy_programs WHERE owner_id=? AND agent=? AND agent_version=? AND state='approved'`)
+      .get(owner,agent,version) as ProgramRow|undefined
+    return row && asProgram(row)
   }
 
   createProgram(owner: string, id: string, agent: AgentAddress, data: ProgramData, suggestion?: {id: string; material: MaterialInput}) {
@@ -129,6 +142,15 @@ export class AcademyStore {
   setAgent(owner: string, agent: AgentAddress, state: 'preparation'|'evaluation'|'admitted'|'isolated') {
     this.#db.prepare("UPDATE factory_agents SET state=? WHERE owner_id=? AND id=? AND version=? AND builtin IS NULL AND state NOT IN ('paused','isolated','retired')")
       .run(state,owner,agent.id,agent.version)
+  }
+
+  isolateIncident(owner: string, agent: AgentAddress, reference: string, reason: string) {
+    this.#atomic(()=>{
+      this.#revoke(owner,agent.id,'revoked')
+      this.setAgent(owner,agent,'isolated')
+      this.event(owner,'incident',reference,agent,reason)
+      this.#accountability?.critical(owner,agent.id,agent.version,reference,Date.now())
+    })
   }
 
   retrain(owner: string, agent: AgentAddress) {
@@ -209,7 +231,10 @@ export class AcademyStore {
   }
 
   hasHold(owner: string, program: string) {
-    return Boolean(this.#db.prepare(`SELECT 1 ${costJoin} WHERE r.owner_id=? AND r.program=? AND c.state IN ('reserved','unconfirmed') LIMIT 1`).get(owner,program))
+    const group = this.program(owner,program).budgetGroup ?? program
+    return Boolean(this.#db.prepare(`SELECT 1 ${costJoin} WHERE r.owner_id=?
+      AND r.program IN (SELECT id FROM academy_programs WHERE owner_id=? AND (id=? OR json_extract(data,'$.budgetGroup')=?))
+      AND c.state IN ('reserved','unconfirmed') LIMIT 1`).get(owner,owner,group,group))
   }
 
   checkpoint(owner: string, run: string, result: AcademyResult) {
@@ -259,9 +284,12 @@ export class AcademyStore {
     if (current.state !== 'running') throw new CoreError('forbidden')
     if (amount + current.cost.spent + current.cost.held > job.budgetCents*NANOS_PER_CENT) throw new CoreError('budget_limit')
     if (job.phase !== 'production') {
-      const limit = this.program(owner,job.program).budgetCents*NANOS_PER_CENT
-      const cost = this.#db.prepare(`SELECT ${charges} ${costJoin} WHERE r.owner_id=? AND r.program=? AND r.phase!='production'`)
-        .get(owner,job.program) as AgentCost
+      const program = this.program(owner,job.program)
+      const group = program.budgetGroup ?? program.id
+      const limit = program.budgetCents*NANOS_PER_CENT
+      const cost = this.#db.prepare(`SELECT ${charges} ${costJoin} WHERE r.owner_id=? AND r.phase!='production'
+        AND r.program IN (SELECT id FROM academy_programs WHERE owner_id=? AND (id=? OR json_extract(data,'$.budgetGroup')=?))`)
+        .get(owner,owner,group,group) as AgentCost
       if (amount + cost.held + cost.spent > limit) throw new CoreError('budget_limit')
     }
     this.#billing.check(owner,amount,Date.now(),academyGroup(job.id))
@@ -295,11 +323,12 @@ export class AcademyStore {
         this.#revoke(owner,job.agent.id,'revoked')
         this.setAgent(owner,job.agent,'isolated')
         this.event(owner,'incident',job.id,job.agent,'critical_result')
+        this.#accountability?.critical(owner,job.agent.id,job.agent.version,job.id,Date.now())
       } else if (job.model !== MOCK_MODEL && (job.phase === 'exam' || job.phase === 'reassessment')) {
         this.setAgent(owner,job.agent,result?.passed && state === 'completed' ? 'evaluation' : 'preparation')
         this.event(owner,result?.passed && state === 'completed' ? 'awaiting_owner' : 'retraining',job.id,job.agent)
       }
-      if (state === 'cancelled') this.event(owner,'cancelled',job.id,job.agent)
+      this.event(owner,state,job.id,job.agent)
     })
   }
 

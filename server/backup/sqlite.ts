@@ -1,3 +1,4 @@
+import { removeAccountabilityDelivery } from '../accountability/store.ts'
 import { suspendRestoredAcademy } from '../academy/store.ts'
 import { suspendRestoredFactory } from '../factory/store.ts'
 import { suspendRestoredAgents } from '../agents/store.ts'
@@ -106,6 +107,7 @@ export async function snapshot(database: string, target: string, phrase: Uint8Ar
   {
     using db = new DatabaseSync(target)
     db.exec('PRAGMA secure_delete = ON; BEGIN IMMEDIATE;')
+    removeAccountabilityDelivery(db)
     stripRemoteTrust(db)
     db.exec('COMMIT;')
   }
@@ -132,6 +134,7 @@ export function markRestored(path: string, archivedAt: number) {
   suspendRestoredFactory(db)
   suspendRestoredAcademy(db)
   suspendRestoredSchedules(db)
+  removeAccountabilityDelivery(db, true)
   stripRemoteTrust(db)
   db.exec('COMMIT')
 }

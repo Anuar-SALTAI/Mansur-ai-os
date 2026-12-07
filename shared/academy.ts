@@ -23,7 +23,7 @@ export type ProgramContent = { title: string; objectives: string[]; knowledge: s
   modules: string[]; mistakes: string[]; criteria: string[]; exercises: AcademyCase[] }
 export type AcademyProgram = ProgramContent & {
   id: string; agent: AgentAddress; version: number; state: 'draft' | 'approved' | 'superseded';
-  materialRefs: MaterialRef[]; budgetCents: number; deadline: string; renewalDays: number; createdAt: number
+  materialRefs: MaterialRef[]; budgetCents: number; budgetGroup?: string; deadline: string; renewalDays: number; createdAt: number
 }
 export type AcademyCorpus = { id: string; program: string; version: number; cases: number; createdAt: number; technical?: boolean }
 export type AcademyFinding = { locale: Locale; kind: CaseKind; passed: boolean; critical: boolean; issues: string[] }
@@ -37,7 +37,7 @@ export type AcademyGrant = { id: string; agent: AgentAddress; exam: string; prog
   expiresAt: number; budgetCents: number; cloud: boolean; state: 'active' | 'expired' | 'revoked' }
 export type AcademyEventKind = 'program' | 'approved' | 'material' | 'verified' | 'ready' | 'study' | 'practice' | 'review' |
   'exam' | 'reassessment' | 'production' | 'awaiting_owner' | 'retraining' | 'admitted' | 'expired' | 'revoked' |
-  'interrupted' | 'incident' | 'cancelled' | 'restored' | 'technical_ready' | 'training' | 'corpus'
+  'interrupted' | 'incident' | 'cancelled' | 'restored' | 'technical_ready' | 'training' | 'corpus' | 'completed' | 'failed'
 export type AcademyEvent = { at: number; kind: AcademyEventKind; agent?: string; version?: string; reference: string; detail?: string }
 export type AcademyView = { asOf: number; agents: FactoryCard[]; models: ModelOption[]; reviewerModel?: string; programs: AcademyProgram[]; library: StudyMaterial[];
   corpora: AcademyCorpus[]; runs: AcademyRun[]; grants: AcademyGrant[]; events: AcademyEvent[];

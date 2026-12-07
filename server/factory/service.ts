@@ -216,7 +216,7 @@ export class AgentFactory {
 
   #allowed(owner: string, recipient: Assignment['recipient'], model: string, generation: number) {
     const coordinator = this.#memory.agents
-    if (!coordinator.allowed(owner, 'master', generation)) throw new CoreError('forbidden')
+    if (this.#memory.accountability.held(owner,recipient.id) || !coordinator.allowed(owner, 'master', generation)) throw new CoreError('forbidden')
     const row = this.#memory.factory.agent(owner, recipient.id, recipient.version)
     const passport = JSON.parse(row.passport) as FactoryPassport
     if (row.builtin || row.state !== 'preparation' || !passport.models.includes(model) || !passport.tools.includes('model.generate') ||

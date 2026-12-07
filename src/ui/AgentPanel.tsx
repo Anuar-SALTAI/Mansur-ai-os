@@ -10,12 +10,13 @@ import type { RemoteFlags } from '../../shared/remote'
 
 type Client = ReturnType<typeof conversationApi>['agents']
 
-export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, onFactory, onAcademy, remote }: {
+export function AgentPanel({ locale, client, conversation, initialGoal, cloudDialogue, internet, canUseMemory, limitCents, preferences, initialTask, onStarted, onClose, onFactory, onAcademy, onAccountability, remote }: {
   locale: Locale; client: Client; conversation?: string; initialGoal: string; cloudDialogue: boolean; internet: boolean;
   canUseMemory: boolean; limitCents: number; preferences?: AgentPreferences; initialTask?: string; onStarted?: () => void; onClose: () => void
   remote?: RemoteFlags
   onFactory?: () => void
   onAcademy?: () => void
+  onAccountability?: () => void
 }) {
   const t = agentCopy[locale]
   const dialog = useRef<HTMLDialogElement>(null)
@@ -83,6 +84,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       <button type="button" className="bl-btn" onClick={() => dialog.current?.close()}>{t.close}</button>
     </header>
     <div className="mansur-model-content">
+      {onAccountability && <button type="button" className="bl-btn" onClick={onAccountability}>{locale==='ru' ? 'Ответственность агентов' : 'Агенттердің жауапкершілігі'}</button>}
       {onAcademy && <button type="button" className="bl-btn" onClick={onAcademy}>Agent Academy</button>}
       {onFactory && <button type="button" className="bl-btn" onClick={onFactory}>Agent Factory</button>}
       {problem && <p className="mansur-error" role="alert">{errors[locale][problem]}</p>}

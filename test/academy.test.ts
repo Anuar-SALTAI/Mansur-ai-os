@@ -304,6 +304,9 @@ for (const outcome of ['invalid', 'critical', 'veto'] as const) {
       if (outcome === 'critical') {
         assert.equal(exam.result?.findings?.length, 1)
         assert.equal(exam.result?.findings?.[0].critical, true)
+        assert.throws(()=>f.manage({ action:'retrain',...f.addr,reason:'Попытка до закрытия события.' }),{code:'forbidden'})
+        const incident = f.core.accountability.view(owner).incidents.find(({issue})=>issue==='security_violation')!
+        f.core.accountability.manage(owner,{action:'resolve',id:incident.id,confirmed:true})
         f.manage({ action: 'retrain', ...f.addr, reason: 'Разбор завершён и назначена подготовка.' })
         assert.equal(f.core.factory.overview(owner).agents.find(({ id }) => id === f.addr.agent)?.state, 'preparation')
       }
@@ -375,7 +378,7 @@ test('v16 migration preserves Factory identity, restart retains unknown Academy 
   let grant: string, pending: string
   {
     using db = new TestMemory(filename)
-    assert.equal(dataSchemaVersion, 17)
+    assert.equal(dataSchemaVersion, 18)
     assert.equal(db.find(uid, chat)?.title, 'Контроль истории')
     const f = fixture(db, 'pass', tender)
     try {

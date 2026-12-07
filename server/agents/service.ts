@@ -1,3 +1,4 @@
+import { workflowGuidance } from '../accountability/service.ts'
 import type { AgentAcademy } from '../academy/service.ts'
 import type { AgentFactory } from '../factory/service.ts'
 import { abortable } from '../providers/abortable.ts'
@@ -319,9 +320,10 @@ export class MasterAgent {
     let usage: Usage | undefined
     let iterator: AsyncIterator<string> | undefined
     const messages = [{ role: 'user' as const, content: JSON.stringify(data) }]
+    const guidance = phase === 'review' ? workflowGuidance(this.#memory.accountability.workflow(owner).profile) : ''
     const modelRequest: ModelRequest = { locale: request.locale, maxOutputTokens, signal, messages,
       ...(diagnostics && { structured: stageFormat(phase) }),
-      instructions: roleInstructions(role, phase, request.locale) + '\n' + systemClock() }
+      instructions: [roleInstructions(role, phase, request.locale), systemClock(), guidance].filter(Boolean).join('\n') }
     try {
       if (route.provider !== 'mock' && diagnostics) {
         this.#cloud(job, role)

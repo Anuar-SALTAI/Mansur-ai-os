@@ -120,6 +120,19 @@ export class TelegramChannel implements ChannelAdapter<TelegramUpdate> {
       const message = notices[kind]
       if (message) await this.#send(bound, message + ' · MANSUR', signal)
     }
+    const owner = bound.principal.userId
+    const reports = this.#memory.accountability
+    for (const report of reports.pending(owner, entry.id)) {
+      if (signal.aborted || !channelAllows(bound.principal, 'notify') || this.#memory.agents.halted(owner)) return
+      if (!reports.claim(owner, report.id, entry.id)) continue
+      const { completed,failed,critical } = report.summary
+      const day = report.cadence === 'daily'
+      const kk = report.locale === 'kk'
+      const title = kk ? day ? 'Күндік есеп' : 'Апталық есеп' : day ? 'Ежедневный отчёт' : 'Еженедельный отчёт'
+      const result = kk ? `Аяқталған ${completed} · қате ${failed} · күрделі оқиға ${critical}` :
+        `Завершено ${completed} · ошибок ${failed} · критических инцидентов ${critical}`
+      await this.#send(bound, `${title} · MANSUR\n${result}`, signal)
+    }
   }
 
   async #send(bound: Bound, message: string, signal: AbortSignal) {

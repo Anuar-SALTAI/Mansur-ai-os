@@ -1,3 +1,4 @@
+import { Accountability } from './accountability/service.ts'
 import { AgentAcademy } from './academy/service.ts'
 import { AgentFactory } from './factory/service.ts'
 import { randomUUID } from 'node:crypto'
@@ -68,6 +69,7 @@ export class MansurCore {
   readonly agents: MasterAgent
   readonly factory: AgentFactory
   readonly academy: AgentAcademy
+  readonly accountability: Accountability
   readonly autonomy: Autonomy
   readonly #memory: Memory
   readonly #router: ModelRouter
@@ -80,9 +82,11 @@ export class MansurCore {
   constructor(memory: Memory, router: ModelRouter, timeoutMs?: number, voiceAvailability?: () => VoiceReport['available'], internet?: InternetTools) {
     this.#memory = memory
     this.factory = new AgentFactory(memory, router, (owner, id) => this.academy.invalidate(owner, id))
-    this.academy = new AgentAcademy(memory, router, this.factory)
+    this.academy = new AgentAcademy(memory, router, this.factory, (owner, id) => this.factory.halt(owner, id))
     this.agents = new MasterAgent(memory, router, internet, undefined, this.factory, this.academy)
-    this.autonomy = new Autonomy(memory, this.agents, internet)
+    this.accountability = new Accountability(memory, this.factory, this.academy)
+    this.autonomy = new Autonomy(memory, this.agents, internet, Date.now,
+      (owner, now, zone, halted) => this.accountability.tick(owner, now, zone, halted))
     this.#router = router
     this.#timeoutMs = timeoutMs
     this.#voiceAvailability = voiceAvailability

@@ -32,12 +32,14 @@ export class AgentAcademy {
   readonly #memory: Memory
   readonly #models: ModelRouter
   readonly #factory: AgentFactory
+  readonly #isolate?: (owner: string, agent: string) => void
   #job?: Job
 
-  constructor(memory: Memory, models: ModelRouter, factory: AgentFactory) {
+  constructor(memory: Memory, models: ModelRouter, factory: AgentFactory, isolate?: (owner: string, agent: string) => void) {
     this.#memory = memory
     this.#models = models
     this.#factory = factory
+    this.#isolate = isolate
   }
 
   #owner(user: Principal, local = false) {
@@ -47,7 +49,7 @@ export class AgentAcademy {
 
   #eligible(owner: string, agent: AgentAddress) {
     const row = this.#memory.factory.agent(owner,agent.id,agent.version)
-    if (row.builtin || row.state === 'isolated' || row.state === 'retired' || row.state === 'paused') throw new AcademyError('forbidden','role_unavailable')
+    if (this.#memory.accountability.held(owner,agent.id) || row.builtin || row.state === 'isolated' || row.state === 'retired' || row.state === 'paused') throw new AcademyError('forbidden','role_unavailable')
     return row
   }
 
@@ -260,16 +262,18 @@ export class AgentAcademy {
         full(body,['agent','version','reason'])
         const agent = { id: uuid(body.agent),version: safeText(body.version,24) }
         const current = this.#memory.factory.agent(owner,agent.id,agent.version)
-        if (current.builtin || current.state === 'retired' || (current.state === 'isolated' || current.state === 'paused') && body.action !== 'retrain') {
+        if (this.#memory.accountability.held(owner,agent.id) || current.builtin || current.state === 'retired' || (current.state === 'isolated' || current.state === 'paused') && body.action !== 'retrain') {
           throw new CoreError('forbidden')
         }
         const reason = safeText(body.reason,500)
-        store.revoke(owner,agent.id,reason)
         if (body.action === 'incident') {
-          store.setAgent(owner,agent,'isolated')
-          store.event(owner,'incident',agent.id,agent,reason)
-        } else if (body.action === 'retrain') store.retrain(owner,agent)
-        else store.setAgent(owner,agent,'preparation')
+          store.isolateIncident(owner,agent,randomUUID(),reason)
+          this.#isolate?.(owner,agent.id)
+        } else {
+          store.revoke(owner,agent.id,reason)
+          if (body.action === 'retrain') store.retrain(owner,agent)
+          else store.setAgent(owner,agent,'preparation')
+        }
         this.halt(owner,agent.id)
         return { id: agent.id }
       }
@@ -591,6 +595,7 @@ export class AgentAcademy {
       if (problem instanceof AcademyError) result = { ...result,blocked:problem.academyReason }
     } finally {
       store.finish(owner,job,state,state==='completed' || job.phase==='training' || result?.blocked ? result : undefined,error)
+      if (result?.critical && job.model!==MOCK_MODEL && this.#memory.accountability.held(owner,job.agent.id)) this.#isolate?.(owner,job.agent.id)
     }
   }
 }

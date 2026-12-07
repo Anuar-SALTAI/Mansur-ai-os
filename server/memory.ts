@@ -1,3 +1,4 @@
+import { AccountabilityStore, accountabilityMigration } from './accountability/store.ts'
 import { AcademyStore, academyMigration, interruptAcademy } from './academy/store.ts'
 import { FactoryStore, factoryMigration, interruptFactory } from './factory/store.ts'
 import { randomUUID } from 'node:crypto'
@@ -83,6 +84,7 @@ const migrations = [
   remoteMigration,
   factoryMigration,
   academyMigration,
+  accountabilityMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -114,6 +116,7 @@ export class Memory {
   readonly agents: AgentStore
   readonly factory: FactoryStore
   readonly academy: AcademyStore
+  readonly accountability: AccountabilityStore
   readonly autonomy: AutonomyStore
   readonly remote: RemoteStore
   readonly persistent: PersistentMemory
@@ -122,8 +125,9 @@ export class Memory {
   constructor(path: string) {
     this.#db = new DatabaseSync(path)
     this.billing = new Billing(this.#db)
-    this.agents = new AgentStore(this.#db, this.billing)
-    this.academy = new AcademyStore(this.#db, this.billing)
+    this.accountability = new AccountabilityStore(this.#db)
+    this.agents = new AgentStore(this.#db, this.billing, this.accountability)
+    this.academy = new AcademyStore(this.#db, this.billing, this.accountability)
     this.factory = new FactoryStore(this.#db, this.billing)
     this.autonomy = new AutonomyStore(this.#db)
     this.remote = new RemoteStore(this.#db)

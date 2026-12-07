@@ -227,6 +227,9 @@ export function integrationApi(options: {
       if (method === 'GET') return json(res, 200, gateway.view())
       if (method === 'POST') return json(res, 200, gateway.manage(await body(req)))
     }
+    if (url.pathname === API + '/accountability' && method === 'GET') return json(res, 200, options.core().accountability.view(principal))
+    if (url.pathname === API + '/accountability' && method === 'POST')
+      return json(res, 200, options.core().accountability.manage(principal, await body(req)))
     if (url.pathname === API + '/agent-academy' && method === 'GET') return json(res, 200, options.core().academy.view(principal))
     if (url.pathname === API + '/agent-academy' && method === 'POST')
       return json(res, 200, options.core().academy.manage(principal, await body(req, 64 * 1024)))

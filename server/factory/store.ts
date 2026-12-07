@@ -56,6 +56,7 @@ export class FactoryStore {
   constructor(db: DatabaseSync, billing: Billing) { this.db = db; this.billing = billing }
 
   #transaction<T>(work: () => T) {
+    if (this.db.isTransaction) return work()
     this.db.exec('BEGIN IMMEDIATE')
     try { const result = work(); this.db.exec('COMMIT'); return result }
     catch (error) { this.db.exec('ROLLBACK'); throw error }

@@ -23,12 +23,15 @@ export class Autonomy {
   readonly #tools?: InternetTools
   readonly #now: () => number
   #timer?: ReturnType<typeof setInterval>
+  readonly #accountabilityTick?: (owner: string, now: number, zone: string, halted: boolean) => void
 
-  constructor(memory: Memory, agents: MasterAgent, tools?: InternetTools, now = Date.now) {
+  constructor(memory: Memory, agents: MasterAgent, tools?: InternetTools, now = Date.now,
+    accountabilityTick?: (owner: string, now: number, zone: string, halted: boolean) => void) {
     this.#memory = memory
     this.#agents = agents
     this.#tools = tools
     this.#now = now
+    this.#accountabilityTick = accountabilityTick
   }
 
   get #store() { return this.#memory.autonomy }
@@ -180,6 +183,7 @@ export class Autonomy {
     this.finalize(startup)
     const halted = this.#memory.agents.halted(owner)
     this.#store.due(owner, now, this.#zone, startup || halted)
+    this.#accountabilityTick?.(owner, now, this.#zone, halted)
     if (startup || halted) return
     const active = this.#store.running(owner)[0]
     if (active) {
