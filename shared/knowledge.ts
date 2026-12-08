@@ -1,3 +1,5 @@
+import type { LearningScope } from './learning.ts'
+
 export const documentByteLimit = 2 * 1024 * 1024
 export const documentTextLimit = 300_000
 export const documentPageLimit = 160
@@ -9,7 +11,7 @@ export type ReadProblem = 'http' | 'timeout' | 'network' | 'blocked' | 'format' 
   'javascript' | 'render_unavailable' | 'identity' | 'metadata_only'
 export type ReadFailure = { target?: string; reason: ReadProblem; status?: number }
 export type SourceFallback = { urls: string[]; identifier: string; revised?: string; effective?: string }
-export type Passage = { number: number; heading?: string; page?: number; anchor?: string; text: string; links: { title: string; url: string }[] }
+export type Passage = { number: number; heading?: string; page?: number; anchor?: string; scopes?: LearningScope[]; text: string; links: { title: string; url: string }[] }
 export type DocumentInfo = {
   id: string; title: string; url?: string; origin: 'publisher' | 'public' | 'import'; format: DocumentMime;
   readAt: number; published?: string; revised?: string; effective?: string; fingerprint: string;

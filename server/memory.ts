@@ -1,3 +1,4 @@
+import { learningMigration } from './knowledge/learning-store.ts'
 import { KnowledgeStore, knowledgeMigration } from './knowledge/store.ts'
 import { AccountabilityStore, accountabilityMigration } from './accountability/store.ts'
 import { AcademyStore, academyMigration, interruptAcademy } from './academy/store.ts'
@@ -87,6 +88,7 @@ const migrations = [
   academyMigration,
   accountabilityMigration,
   knowledgeMigration,
+  learningMigration,
 ]
 export const dataSchemaVersion = migrations.length
 
@@ -166,6 +168,7 @@ export class Memory {
     this.#transaction(() => {
       this.#db.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'running'")
       this.billing.recoverInterrupted()
+      this.knowledge.learning.recover()
       interruptAgentWork(this.#db)
       interruptFactory(this.#db)
       interruptAcademy(this.#db)

@@ -6,6 +6,8 @@ import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
 
 import { knowledgeCopy } from '../knowledge-copy'
+import { learningCopy } from '../learning-copy'
+import { LearningPanel } from './LearningPanel'
 
 type Client = ReturnType<typeof conversationApi>
 
@@ -20,6 +22,7 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
   const [submitted,setSubmitted] = useState('')
   const [problem,setProblem] = useState('')
   const [busy,setBusy] = useState(false)
+  const [learning,setLearning] = useState<string>()
 
   useEffect(()=>{
     let active = true
@@ -103,6 +106,10 @@ export function KnowledgePanel({locale,client,academy,selected,onSelect,halted}:
       </details>)}
       {current.next !== undefined && <button className="bl-btn" type="button" disabled={busy}
         onClick={()=>void doWork(async()=>setView(await client.document(source.id,submitted,current.next)))}>{t.next}</button>}
+      <details onToggle={(event)=>{if(event.currentTarget.open)setLearning(source.id)}}>
+        <summary>{learningCopy[locale].title}</summary>
+        {learning===source.id && <LearningPanel key={source.id} source={source} locale={locale} client={client} academy={academy} halted={halted}/>}
+      </details>
       <details>
         <summary>{t.draft}</summary>
         {current.draft.study && <details>

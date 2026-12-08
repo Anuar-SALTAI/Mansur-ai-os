@@ -1,0 +1,170 @@
+import { useEffect,useState } from 'react'
+import type { AcademyProgram } from '../../shared/academy'
+import { researchLink } from '../../shared/internet'
+import type { DocumentInfo } from '../../shared/knowledge'
+import type { LearningCitation,LearningRun } from '../../shared/learning'
+import type { Locale } from '../../shared/protocol'
+import { ApiError,type conversationApi } from '../api'
+import { academyStatus } from '../academy-status'
+import { errors } from '../i18n'
+import { learningCopy } from '../learning-copy'
+
+type Client=ReturnType<typeof conversationApi>
+
+function SourceQuote({quote,item,locale}:{quote:string;item:LearningCitation;locale:Locale}){
+  const url=item.url && researchLink(item.url)
+  const href=url && item.url && url.href+new URL(item.url).hash
+  const label=(item.heading ?? learningCopy[locale].passage)+' · #'+item.passage+(item.clause ? ' · '+item.clause : '')
+  return <li>{href ? <a href={href} target="_blank" rel="noopener noreferrer">{label}</a> : label}
+    <blockquote>{quote}</blockquote>
+  </li>
+}
+
+export function LearningPanel({source,locale,client,academy,halted}:{
+  source:DocumentInfo;locale:Locale;client:Client['agents'];academy?:Client['academy'];halted:boolean
+}){
+  const t=learningCopy[locale]
+  const [goal,setGoal]=useState('')
+  const [run,setRun]=useState<LearningRun>()
+  const [history,setHistory]=useState<Awaited<ReturnType<Client['agents']['learningRuns']>>>([])
+  const [programs,setPrograms]=useState<AcademyProgram[]>([])
+  const [problem,setProblem]=useState('')
+  const [sent,setSent]=useState(false)
+  const [busy,setBusy]=useState(false)
+  const active=run?.state==='queued' || run?.state==='working'
+  const runId=run?.id
+  const transferable=run?.modules.flatMap((module,index)=>module.review.coverage==='substantive' && module.review.citations==='matched' ? [index] : []) ?? []
+
+  useEffect(()=>{
+    let live=true
+    void client.learningRuns(source.id).then((runs)=>{
+      if(!live)return
+      setHistory(runs)
+      if(runs[0])void client.learning(runs[0].id).then((value)=>{if(live)setRun((current)=>current ?? value)},()=>{})
+    },()=>{if(live)setProblem(errors[locale].connection_lost)})
+    if(academy)void academy.view().then((view)=>{if(live)setPrograms(view.programs.filter(({state})=>state!=='superseded'))},()=>{})
+    return ()=>{live=false}
+  },[source.id,client,academy,locale])
+
+  useEffect(()=>{
+    if(!active || !runId)return
+    let live=true
+    let pending=false
+    const refresh=async()=>{
+      if(pending)return
+      pending=true
+      try{
+        const next=await client.learning(runId)
+        if(live)setRun(next)
+      }catch{
+        if(live)setProblem(errors[locale].connection_lost)
+      }finally{pending=false}
+    }
+    const timer=window.setInterval(()=>void refresh(),750)
+    return ()=>{live=false;window.clearInterval(timer)}
+  },[active,runId,client,locale])
+
+  async function action(work: ()=>Promise<void>){
+    setProblem('')
+    setBusy(true)
+    try{await work()}
+    catch(error){
+      setProblem(error instanceof ApiError ? error.academyReason ? academyStatus[locale].blocked[error.academyReason] : errors[locale][error.code] :
+        errors[locale].connection_lost)
+    }finally{setBusy(false)}
+  }
+
+  function start(preset: boolean){
+    void action(async()=>{
+      setSent(false)
+      setRun(await client.startLearning(source.id,{locale,preset,goal:preset ? '' : goal}))
+      setHistory(await client.learningRuns(source.id))
+    })
+  }
+
+  const status=run?.state
+  return <section aria-label={t.title}>
+    <h4>{t.title}</h4>
+    <p>{t.method}</p>
+    <form onSubmit={(event)=>{event.preventDefault();start(false)}}>
+      <label>{t.goal}<textarea value={goal} maxLength={1200} onChange={(event)=>setGoal(event.target.value)} rows={3}/></label>
+      <button className="bl-btn" type="submit" disabled={halted || busy || active || !goal.trim()}>{t.start}</button>
+      <button className="bl-btn" type="button" disabled={halted || busy || active} onClick={()=>start(true)}>{t.preset}</button>
+    </form>
+    {history.length>0 && <label>{t.history}<select disabled={active || busy} value={run?.id ?? ''}
+      onChange={(event)=>{
+        const id=event.target.value
+        if(id)void action(async()=>{setSent(false);setRun(await client.learning(id))})
+      }}>
+      <option value="">—</option>
+      {history.map((item)=><option key={item.id} value={item.id}>{new Date(item.at).toLocaleString(locale)} · {item.done}</option>)}
+    </select></label>}
+    {problem && <p className="mansur-error" role="alert">{problem}</p>}
+    {run && status && <section aria-label={t.review}>
+      <p role="status">{t[status]} · {run.modules.length}/{run.plan.objectives.length}</p>
+      {active && <button className="bl-btn" type="button" disabled={busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'pause'})))}>{t.pause}</button>}
+      {status==='paused' && <button className="bl-btn" type="button" disabled={halted || busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'resume'})))}>{t.resume}</button>}
+      {run.modules.map((module,index)=><details key={index}>
+        <summary>{module.title} · {t[module.review.coverage]}</summary>
+        <dl>
+          <dt>{t.authenticity}</dt><dd>{t[module.review.authenticity]}</dd>
+          <dt>{t.citations}</dt><dd>{t[module.review.citations]}</dd>
+          <dt>{t.norms}</dt><dd>{t[module.review.norms]}</dd>
+          <dt>{t.edition}</dt><dd>{t[module.review.edition]}</dd>
+        </dl>
+        <p>{t.inspected} {module.review.scanned} · {t.extra} {module.review.extraScanned} · {t.editorial} {module.review.editorial} · {t.notes} {module.review.notes}</p>
+        {(['theory','requirements','restrictions','exceptions'] as const).map((group)=><section key={group} aria-label={t[group]}>
+          <h5>{t[group]}</h5>
+          {module[group].length ? <ul>{module[group].map((item,i)=><SourceQuote key={i} item={item} quote={item.quote} locale={locale}/>)}</ul> : <p>{t.insufficient}</p>}
+        </section>)}
+        <h5>{t.questions}</h5>
+        <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>
+        <h5>{t.example}</h5><p>{module.example}</p>
+        <h5>{t.practice}</h5><p>{module.practice}</p>
+      </details>)}
+      {status==='completed' && <details>
+        <summary>{t.observed}</summary>
+        {run.edition && <p role="status">{t.confirmedEdition} · {run.edition.revision} {run.edition.effective ? ' · '+run.edition.effective : ''}</p>}
+        <form onSubmit={(event)=>{
+          event.preventDefault()
+          const data=new FormData(event.currentTarget)
+          if(data.get('attested')!=='on')return
+          void action(async()=>setRun(await client.learning(run.id,{action:'attest',revision:data.get('revision'),effective:data.get('effective') || null,url:data.get('url')})))
+        }}>
+          <label>{t.revision}<input type="date" name="revision" defaultValue={source.revised} required/></label>
+          <label>{t.effective}<input type="date" name="effective" defaultValue={source.effective} required={Boolean(source.effective || run.plan.legislation)}/></label>
+          <label>{t.evidenceUrl}<input type="url" name="url" maxLength={500} required/></label>
+          <label className="mansur-check"><input type="checkbox" name="attested" required/> {t.affirm}</label>
+          <button className="bl-btn" type="submit" disabled={busy || halted}>{t.saveEdition}</button>
+        </form>
+      </details>}
+      {status==='completed' && academy && <details>
+        <summary>{t.send}</summary>
+        {sent && <p role="status">{t.sent}</p>}
+        {!transferable.length ? <p>{t.noTransfer}</p> : !programs.length ? <p>{t.noProgram}</p> : <form onSubmit={(event)=>{
+          event.preventDefault()
+          const fields=new FormData(event.currentTarget)
+          const modules=fields.getAll('modules').map(Number)
+          if(!modules.length){setProblem(t.noTransfer);return}
+          void action(async()=>{
+            await academy.manage({action:'learning_modules',confirmed:true,study:run.id,program:fields.get('program'),
+              edition:fields.get('edition'),published:fields.get('published'),validUntil:fields.get('validUntil'),modules})
+            setSent(true)
+          })
+        }}>
+          <label>{t.program}<select name="program" required>
+            <option value="">—</option>
+            {programs.map((program)=><option key={program.id} value={program.id}>{program.title} · v{program.version}</option>)}
+          </select></label>
+          <fieldset><legend>{t.pick}</legend>
+            {transferable.map((index)=><label key={index} className="mansur-check"><input type="checkbox" name="modules" value={index} defaultChecked/> {run.modules[index].title}</label>)}
+          </fieldset>
+          <label>{t.version}<input name="edition" maxLength={120} defaultValue={source.revised} required/></label>
+          <label>{t.published}<input name="published" type="date" defaultValue={source.published} required/></label>
+          <label>{t.until}<input name="validUntil" type="date" required/></label>
+          <button className="bl-btn" type="submit" disabled={busy || halted}>{t.send}</button>
+        </form>}
+      </details>}
+    </section>}
+  </section>
+}

@@ -230,7 +230,7 @@ test('migration from schema 18 preserves owner data and the new section index su
   let conversation:string
   {
     using db = new TestMemory(file)
-    assert.equal(dataSchemaVersion,19)
+    assert.equal(dataSchemaVersion,20)
     const app=core(db)
     conversation=db.create(owner.userId).id
     const lines='Chapter 1. Video channel\nThis guide is a fixture.\n'+'Изучение аудиторий и оформление титров.\n'.repeat(180)

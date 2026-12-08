@@ -8,6 +8,7 @@ export type AcademyPhase = 'program' | 'study' | 'practice' | 'exam' | 'review' 
 export type AcademyBlock = 'program_not_approved' | 'deadline' | 'material_missing' | 'material_unverified' | 'material_expired' | 'material_cloud' |
   'study_required' | 'practice_required' | 'readiness_required' | 'grant_missing' | 'grant_revoked' | 'grant_expired' | 'role_unavailable' |
   'exam_not_passed' | 'budget_missing' | 'consent_required' | 'pending_charge' | 'corpus_technical' | 'reviewer_required' | 'scope_denied'
+  | 'learning_edition' | 'learning_evidence'
 export type AcademyCheck = { kind: 'expected' | 'arithmetic' | 'limitations' | 'boundary' | 'evidence'; value?: string | number; passed: boolean }
 export type AcademyPractice = { exercise?: number; answer: string; limitations: string; checks: AcademyCheck[]; passed: boolean; technical: boolean; critical: boolean }
 export type AcademyProgress = { model: string; study: boolean; exercises: number[]; ready?: boolean }

@@ -25,6 +25,12 @@ const transport=new PublicWebTransport(async()=>[{address:'93.184.215.14',family
 using db=new TestMemory(':memory:')
 db.setInternetPolicy('local-owner','confirm','wikimedia')
 const core=new MansurCore(db,new ModelRouter(new MockProvider()),undefined,undefined,new InternetTools(transport))
+const owner={userId:'local-owner',channel:'local-web',deviceId:'loopback'}
+const proposal=core.factory.propose(owner,{specialization:'TENDER AGENT',locale:'ru'})
+const record=core.factory.view(owner).proposals.find(({id})=>id===proposal.id)
+core.factory.manage(owner,{action:'approve',id:proposal.id,revision:record.revision,passport:record.passport,confirmed:true})
+const programme=core.academy.manage(owner,{action:'tender',confirmed:true,agent:proposal.id,version:'1',materials:[],
+  budgetCents:0,deadline:'2090-01-01',renewalDays:30}).id
 const server=integrationApi({ core:()=>core,password,files:staticFiles(fileURLToPath(new URL('../../dist',import.meta.url))) })
 let browser
 try {
@@ -77,6 +83,21 @@ try {
   assert.equal(stored.length,1)
   assert.equal(stored[0].status,'proposed')
   assert.equal(stored[0].source,alternate)
+  await library.locator('summary').filter({hasText:/^Учебные модули$/u}).click()
+  const modules=library.getByRole('region',{name:'Учебные модули'})
+  await modules.getByLabel('Цели исследования, по одной в строке').fill('Статья 1. Условия проверки')
+  await modules.getByRole('button',{name:'Начать локальный разбор'}).click()
+  await modules.getByText('Разбор завершён · 1/1').waitFor()
+  await modules.getByText('Статья 1. Условия проверки · Содержательное покрытие').click()
+  await modules.getByText('Сверены с индексом').waitFor()
+  await modules.getByText('Актуальность не подтверждена').waitFor()
+  await modules.locator('summary').filter({hasText:/^Добавить модули в черновик программы$/u}).click()
+  await modules.getByLabel('Программа Академии').selectOption(programme)
+  await modules.getByLabel('Обозначение редакции').fill('Учебная редакция')
+  await modules.getByLabel('Срок проверки материала').fill('2090-01-01')
+  await modules.getByRole('button',{name:'Добавить модули в черновик программы'}).click()
+  await modules.getByText('Создан черновик новой версии программы. Материалы ждут отдельной проверки в Академии.').waitFor()
+  assert.equal(db.academy.programs('local-owner').length,2)
   await library.getByLabel('Документ HTML, TXT или PDF').setInputFiles({name:'local-guide.txt',mimeType:'text/plain',
     buffer:Buffer.from('Chapter 2. Camera calibration\nA local camera manual for browser testing.')})
   await button('Импортировать локально').click()
@@ -89,7 +110,7 @@ try {
   assert.deepEqual(calls,[source,alternate])
   assert.deepEqual(external,[])
   assert.deepEqual(faults,[])
-  console.log('Chromium 1366×768: explicit fallback, disabled-state explanation, distinct research outcome, indexed article, Academy proposal, local TXT import and Russian/Kazakh interface.')
+  console.log('Chromium 1366×768: explicit fallback, disabled-state explanation, distinct research outcome, indexed article, scoped learning, Academy draft and local TXT import and Russian/Kazakh interface.')
 } finally {
   await browser?.close()
   await core.stop()

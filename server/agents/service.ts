@@ -20,6 +20,7 @@ import { collectEvidence, InternetTools, type ToolName, type ToolOutcome } from 
 import { publicTarget } from '../internet/transport.ts'
 import { isOfficial,type Evidence } from '../internet/sources.ts'
 import { compareEdition,matchesIdentity } from '../knowledge/fallback.ts'
+import { ProfessionalLearning } from '../knowledge/learning-service.ts'
 import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { isProviderRequestId, ProviderError, type ModelRequest } from '../providers/model.ts'
@@ -54,6 +55,7 @@ export class MasterAgent {
   readonly #timeout: number
   readonly #factory?: AgentFactory
   readonly #academy?: AgentAcademy
+  readonly #learning: ProfessionalLearning
   #active?: Job
   #import?: AbortController
 
@@ -64,6 +66,7 @@ export class MasterAgent {
     this.#timeout = timeout
     this.#factory = factory
     this.#academy = academy
+    this.#learning = new ProfessionalLearning(memory)
   }
 
   #principal(principal: Principal, manage = false) {
@@ -190,8 +193,22 @@ export class MasterAgent {
   }
 
   removeDocument(principal: Principal, id: string) {
+    const owner=this.#knowledgeOwner(principal)
     if (!taskId(id)) throw new CoreError('invalid_request')
-    this.#memory.knowledge.remove(this.#knowledgeOwner(principal),id)
+    if (this.#learning.active(id)) throw new CoreError('busy')
+    this.#memory.knowledge.remove(owner,id)
+  }
+
+  documentLearning(principal: Principal,id: string,body?: Record<string,unknown>) {
+    const owner=this.#knowledgeOwner(principal)
+    if(!taskId(id))throw new CoreError('invalid_request')
+    return body ? this.#learning.start(owner,id,body) : this.#learning.list(owner,id)
+  }
+
+  study(principal: Principal,id: string,body?: Record<string,unknown>) {
+    const owner=this.#knowledgeOwner(principal)
+    if(!taskId(id))throw new CoreError('invalid_request')
+    return body ? this.#learning.manage(owner,id,body) : this.#learning.view(owner,id)
   }
 
   async importDocument(principal: Principal, mime: string, name: string, bytes: Buffer, signal: AbortSignal) {
@@ -303,7 +320,10 @@ export class MasterAgent {
       if (command.action === 'stop' || 'role' in command && command.role === 'master') {
         this.#factory?.halt(owner)
       }
-      if (command.action === 'stop') this.#import?.abort(new CoreError('forbidden'))
+      if (command.action === 'stop') {
+        this.#import?.abort(new CoreError('forbidden'))
+        void this.#learning.stop(owner).catch(()=>{console.error('[mansur] learning_storage_error')})
+      }
       if (command.action === 'stop' || 'role' in command && (command.role === 'master' || command.role === 'reviewer')) this.#academy?.halt(owner)
       if (command.action !== 'resume' && this.#active?.owner === owner) this.#active.controller.abort()
     }
@@ -337,7 +357,7 @@ export class MasterAgent {
     const active = this.#active
     active?.controller.abort()
     this.#import?.abort(new CoreError('forbidden'))
-    await active?.finished
+    await Promise.all([active?.finished,this.#learning.stop()])
   }
 
   #check(job: Job, role: AgentRole) {
@@ -560,7 +580,7 @@ export class MasterAgent {
           const indexed = page.document && this.#memory.knowledge.save(owner,page.document,request.goal,request.id)
           gaps ||= indexed?.document.coverage==='partial'
           const picked=indexed?.draft.study?.references.map(({quote})=>quote).join('\n')
-          const text = usableText(picked || (indexed ? indexed.passages.map(({text})=>text.slice(0,900)).join('\n') : page.text), 3000)
+          const text = usableText(indexed ? picked : page.text, 3000)
           const doc=indexed?.document
           const review=doc && {revised:doc.revised,effective:doc.effective,coverage:doc.coverage,sections:doc.sections,
             inspected:indexed?.draft.study?.scanned ?? 0,edition:doc.fallback?.edition}

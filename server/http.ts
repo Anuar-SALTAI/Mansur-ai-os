@@ -268,6 +268,12 @@ export function integrationApi(options: {
       try { return json(res,201,await options.core().agents.importDocument(principal,mime,name,bytes,controller.signal)) }
       finally { bytes.fill(0); res.off('close',cancel) }
     }
+    const learningPath=new RegExp('^'+API+'/research-documents/('+ID+')/learning$','u').exec(url.pathname)
+    if (learningPath && (method==='GET' || method==='POST'))
+      return json(res,method==='POST' ? 202 : 200,options.core().agents.documentLearning(principal,learningPath[1],method==='POST' ? await body(req) : undefined))
+    const studyPath=new RegExp('^'+API+'/professional-learning/('+ID+')$','u').exec(url.pathname)
+    if (studyPath && (method==='GET' || method==='POST'))
+      return json(res,200,options.core().agents.study(principal,studyPath[1],method==='POST' ? await body(req) : undefined))
     if (url.pathname.startsWith(API + '/research-documents/')) {
       const id = url.pathname.slice((API+'/research-documents/').length)
       if (method==='GET') return json(res,200,options.core().agents.document(principal,id,url.searchParams.get('q') ?? '',Number(url.searchParams.get('offset') ?? 0)))

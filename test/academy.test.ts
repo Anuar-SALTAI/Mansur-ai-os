@@ -378,7 +378,7 @@ test('v16 migration preserves Factory identity, restart retains unknown Academy 
   let grant: string, pending: string
   {
     using db = new TestMemory(filename)
-    assert.equal(dataSchemaVersion, 19)
+    assert.equal(dataSchemaVersion, 20)
     assert.equal(db.find(uid, chat)?.title, 'Контроль истории')
     const f = fixture(db, 'pass', tender)
     try {

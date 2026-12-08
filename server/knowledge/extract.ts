@@ -5,6 +5,7 @@ import { DocumentError } from '../errors.ts'
 import { element, excluded, findNodes, isOfficial, plain } from '../internet/sources.ts'
 import { publicTarget } from '../internet/transport.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
+import { classify, isLocatorHeading } from './meaning.ts'
 
 export type PdfText = { pages: string[]; links?: string[][]; partial: boolean; title?: string }
 export type PdfReader = (bytes: Buffer, signal: AbortSignal) => Promise<PdfText>
@@ -14,7 +15,6 @@ export type HtmlRenderer = (html: string,signal: AbortSignal) => Promise<string>
 export type IndexedDocument = { info: Omit<DocumentInfo,'id'|'task'>; passages: Passage[]; identityClues?: string[] }
 type Line = { text: string; heading?: boolean; page?: number; anchor?: string; links?: Passage['links'] }
 const block = /^(?:h[1-6]|p|li|tr|blockquote|pre|br|div|section|dt|dd)$/u
-const heading = /^(?:(?:статья|глава|раздел|article|chapter|section)\s+\d|\d+[.–-]\s*(?:бап|тарау|бөлім)(?=$|[^\p{L}])|#{1,6}\s)/iu
 const marker = /^[\p{L}\p{N}_.:-]{1,120}$/u
 const challenge = /^(?:access denied|just a moment|attention required|verify (?:that )?you are human|доступ запрещ[её]н|проверка браузера|требуется авторизация|authentication required)(?=$|[^\p{L}])/iu
 const needJavascript = /(?:enable|require[sd]?|without)\s+javascript|javascript\s+(?:is\s+)?(?:required|disabled)|(?:включите|требуется)\s+javascript|javascript[\s\p{P}]+қосу/iu
@@ -118,6 +118,9 @@ function htmlDocument(input: string, url?: string) {
     if(key && value && !metadata.has(key))metadata.set(key,value)
   }
   const lookup = (...keys: string[]) => keys.map((key)=>observedDay(metadata.get(key))).find(Boolean)
+  const identity=metadata.get('legislationidentifier') ?? metadata.get('documentnumber') ?? metadata.get('citation_document_number') ??
+    findNodes(tree,(node)=>/^(?:legislationidentifier|documentnumber)$/iu.test(attr(node,'itemprop') ?? '')).slice(0,4)
+      .map((node)=>attr(node,'content') ?? plain(node,160)).find(Boolean)
   const body = findNodes(tree,({ tagName })=>tagName==='body')[0]
   if (findNodes(tree,(node)=>node.tagName==='input' && attr(node,'type')==='password' ||
     node.attrs.some(({name,value})=>name==='oncopy' || name==='onselectstart' || name==='style' && /(?:^|;)\s*(?:-webkit-)?user-select\s*:\s*none/iu.test(value))).length ||
@@ -138,7 +141,7 @@ function htmlDocument(input: string, url?: string) {
   if (visible.length<240 && (needJavascript.test(visible+' '+noscript) || scripts.length>0 && appRoot))
     throw new DocumentError('javascript')
   const paged = findNodes(tree,({tagName,attrs})=>(tagName==='link' || tagName==='a') && attrs.some(({name,value})=>name==='rel' && /(?:^|\s)next(?:$|\s)/iu.test(value))).length>0
-  return { title,lines,paged, published:lookup('article:published_time','datepublished','citation_publication_date','dcterms.issued'),
+  return { title,lines,paged,identity, published:lookup('article:published_time','datepublished','citation_publication_date','dcterms.issued'),
     revised:lookup('article:modified_time','datemodified','dcterms.modified'),
     effective:lookup('legislationdateentryintoforce','legislation:effective_date') }
 }
@@ -188,9 +191,10 @@ function passagesFrom(lines: Line[]) {
     current = { ...current, text:'',links:[] }
   }
   for (const line of lines) {
-    if (line.heading || heading.test(line.text) || current.page !== line.page) {
+    const newHeading=classify(line.text)!=='editorial' && (line.heading || isLocatorHeading(line.text) || /^#{1,6}\s/u.test(line.text))
+    if (newHeading || current.page !== line.page) {
       flush()
-      current = { ...blank(),heading:line.heading || heading.test(line.text) ? line.text.slice(0,150) : current.heading,
+      current = { ...blank(),heading:newHeading ? line.text.slice(0,150) : current.heading,
         anchor:line.anchor, page:line.page }
     }
     let rest = line.text
@@ -268,12 +272,12 @@ export async function extractDocument(input: { mime: string; text: string; bytes
     for (const { text,heading } of passages) assertNoMemorySecrets((heading ?? '')+'\n'+text)
   } catch { throw new DocumentError('blocked') }
   const { published,revised,effective } = data
-  const identityClues=[data.title,identity,...data.lines.slice(0,6).filter(({heading,text})=>heading ||
-    /^(?:закон\s+республики|қазақстан\s+республикасының|(?:public\s+)?act\s+(?:no|of)|regulation\s+no)/iu.test(text))
+  const identityClues=[data.title,identity ?? data.identity,...data.lines.slice(0,32).filter(({heading,text},index)=>classify(text)!=='editorial' &&
+    (index<6 && heading || /^(?:закон\s+республики|қазақстан\s+республикасының|(?:public\s+)?act\s+(?:no|of)|regulation\s+no|(?:номер документа|құжат нөмірі)\s*[:·])/iu.test(text)))
     .map(({text})=>text.slice(0,220))].flatMap((value)=>value ? [value] : [])
   return { info:{ title, url:input.url, origin:input.url ? isOfficial(input.url) ? 'publisher' : 'public' : 'import',
     format,reader,readAt:Date.now(),published,revised,effective,pages, coverage:partial || incomplete || data.paged ? 'partial' : 'extracted',
     sections:passages.length, fingerprint:createHash('sha256').update(input.bytes ?? input.text).digest('hex') },passages,identityClues }
 }
 
-const emptyMetadata = { title:undefined, paged:false, published:undefined,revised:undefined,effective:undefined }
+const emptyMetadata = { title:undefined, paged:false, identity:undefined,published:undefined,revised:undefined,effective:undefined }

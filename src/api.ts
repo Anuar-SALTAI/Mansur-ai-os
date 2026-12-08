@@ -6,6 +6,7 @@ import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/au
 import type { RemoteCommand, RemoteView } from '../shared/remote'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { DocumentInfo, DocumentView, ReadProblem } from '../shared/knowledge'
+import type { LearningRun } from '../shared/learning'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
@@ -100,6 +101,12 @@ export function conversationApi(token: string) {
       })).json() as Promise<{ id: string }>,
     },
     agents: {
+      learningRuns: async (id: string) => (await request('/research-documents/'+encodeURIComponent(id)+'/learning',token)).json() as
+        Promise<{id:string;state:LearningRun['state'];at:number;done:number}[]>,
+      startLearning: async (id: string,values: {locale:Locale;goal:string;preset:boolean}) =>
+        (await request('/research-documents/'+encodeURIComponent(id)+'/learning',token,{method:'POST',body:JSON.stringify({...values,confirmed:true})})).json() as Promise<LearningRun>,
+      learning: async (id: string,values?: Record<string,unknown>) => (await request('/professional-learning/'+encodeURIComponent(id),token,
+        values && {method:'POST',body:JSON.stringify({...values,confirmed:true})})).json() as Promise<LearningRun>,
       documents: async () => (await request('/research-documents',token)).json() as Promise<DocumentInfo[]>,
       document: async (id: string, query = '', offset = 0) => {
         const params = new URLSearchParams({q:query,offset:String(offset)})

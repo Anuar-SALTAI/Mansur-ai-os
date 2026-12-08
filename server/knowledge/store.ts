@@ -1,3 +1,6 @@
+import { learningScope,sameLearningScope,type LearningScope } from '../../shared/learning.ts'
+import { LearningStore } from './learning-store.ts'
+import { bilingualQuery,isLocatorHeading } from './meaning.ts'
 import { studyDocument } from './study.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -26,11 +29,12 @@ export const knowledgeMigration = `
 
 const unpack = <T>(value: unknown) => JSON.parse(String(value)) as T
 const passagesFields = 'p.number, p.heading, p.page, p.anchor, p.text, p.links'
-type PassageRow = Omit<Passage,'links' | 'heading' | 'anchor' | 'page'> & { links: string; heading: string | null; anchor: string | null; page: number | null }
+type PassageRow = Omit<Passage,'links' | 'heading' | 'anchor' | 'page' | 'scopes'> & { links: string; heading: string | null; anchor: string | null; page: number | null }
 
 function tokens(query: string) {
-  const words = [...new Set(researchTokens(query).filter((term)=>term.length >= 3 || /^\d+$/u.test(term)))].slice(0,24)
-  const normalized = words.flatMap((term)=>['"'+term+'"', ...(term.length >= 7 && /^\p{L}+$/u.test(term) ? ['"'+term.slice(0,-2)+'"*'] : [])])
+  const original=researchTokens(query).filter((term)=>term.length>=3 || /^\d+$/u.test(term))
+  const normalized = original.slice(0,24).flatMap((term)=>['"'+term+'"', ...(term.length >= 7 && /^\p{L}+$/u.test(term) ? ['"'+term.slice(0,-2)+'"*'] : [])])
+  normalized.push(...bilingualQuery(query).map((term)=>'"'+term+'"'+(term.length>=5 && /^\p{L}+$/u.test(term) ? '*' : '')))
   return [...new Set(normalized)].join(' OR ')
 }
 
@@ -39,7 +43,8 @@ const passage = ({ links, heading, anchor, page, ...row }: PassageRow): Passage 
 
 export class KnowledgeStore {
   readonly #db: DatabaseSync
-  constructor(db: DatabaseSync) { this.#db=db }
+  readonly learning: LearningStore
+  constructor(db: DatabaseSync) { this.#db=db; this.learning=new LearningStore(db) }
 
   save(owner: string, input: IndexedDocument, query: string, task?: string) {
     if (task && !this.#db.prepare("SELECT 1 FROM agent_tasks WHERE id=? AND owner_id=? AND state='running'").get(task,owner))
@@ -73,11 +78,60 @@ export class KnowledgeStore {
     }
   }
 
+  info(owner: string,id: string) {
+    const row=this.#db.prepare('SELECT info FROM research_documents WHERE owner_id=? AND id=?').get(owner,id)
+    if(!row)throw new CoreError('not_found')
+    return unpack<DocumentInfo>(row.info)
+  }
+
+  *sections(owner: string,id: string) { yield* this.#outline(id,this.info(owner,id).sections) }
+
+  selection(owner: string,id: string,query: string,count: number) {
+    this.info(owner,id)
+    return this.#passages(id,query,0,count)
+  }
+
+  byNumber(owner: string,id: string,number: number) {
+    this.info(owner,id)
+    const row=this.#db.prepare(`SELECT ${passagesFields} FROM research_passages p WHERE p.document_id=? AND p.number=?`)
+      .get(id,number) as PassageRow|undefined
+    return row && passage(row)
+  }
+
   *#scan(id: string,count: number) {
     for(let offset=0;offset<count;offset+=24)yield this.#passages(id,'',offset,24)
   }
 
+  *#outline(id: string,count: number) {
+    const level={section:0,chapter:1,article:2}
+    let scopes:LearningScope[]=[]
+    let prior:string|undefined
+    for(const batch of this.#scan(id,count))yield batch.map((item)=>{
+      const title=item.heading
+      if(title && title!==prior){
+        if(/^(?:приложение|қосымша|annex|appendix)(?=$|[^\p{L}])/iu.test(title))scopes=[]
+        const scope=isLocatorHeading(title) ? learningScope(title) : undefined
+        if(scope)scopes=[...scopes.filter((item)=>level[item.kind]<level[scope.kind]),scope]
+        prior=title
+      }
+      return {...item,scopes}
+    })
+  }
+
   #passages(id: string, query: string, offset: number, count: number) {
+    const scope=learningScope(query)
+    if(scope) {
+      const total=Number(this.#db.prepare('SELECT count(*) AS count FROM research_passages WHERE document_id=?').get(id)?.count)
+      const page:Passage[]=[]
+      let matched=0
+      for(const batch of this.#outline(id,total))for(const part of batch){
+        if(part.scopes.some((candidate)=>sameLearningScope(candidate,scope)) && matched++>=offset){
+          page.push(part)
+          if(page.length>=count)return page
+        }
+      }
+      if(matched)return page
+    }
     const match = tokens(query)
     if (query && !match) return []
     const rows = match ? this.#db.prepare(`SELECT ${passagesFields} FROM research_fts JOIN research_passages p ON p.id=research_fts.rowid

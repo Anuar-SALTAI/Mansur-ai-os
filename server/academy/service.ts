@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash,randomUUID } from 'node:crypto'
 import { academyIntent, type AcademyCase, type AcademyFinding, type AcademyPractice, type AcademyPhase, type AcademyProgram,
   type AcademyResult, type AcademyRun, type AcademyView, type StudyMaterial } from '../../shared/academy.ts'
 import type { AgentAddress, FactoryPassport } from '../../shared/factory.ts'
@@ -9,6 +9,7 @@ import { AcademyError, CoreError } from '../errors.ts'
 import type { AgentFactory } from '../factory/service.ts'
 import { cents, exact, record, safeText, specializationKey } from '../factory/passport.ts'
 import type { Memory } from '../memory.ts'
+import { materialText,moduleCitations } from '../knowledge/lesson.ts'
 import { ProviderError, type ModelRequest } from '../providers/model.ts'
 import type { ModelRouter } from '../providers/router.ts'
 import { academyModel, corpusSchema, grade, programSchema, response, responseSchema, reviewSchema } from './model.ts'
@@ -225,12 +226,61 @@ export class AgentAcademy {
           category:publicSource ? 'public' : 'owner',cloud:false,text:draft.text }), 'research:'+document)
         return { id }
       }
+      case 'learning_modules': {
+        full(body,['study','program','modules','edition','published','validUntil'])
+        if(this.#memory.agents.halted(owner))throw new CoreError('forbidden')
+        const study=uuid(body.study)
+        const program=store.program(owner,uuid(body.program))
+        const knowledge=this.#memory.knowledge
+        const run=knowledge.learning.get(owner,study)
+        const source=knowledge.info(owner,run.document)
+        if(run.state!=='completed' || run.fingerprint!==source.fingerprint)throw new CoreError('conflict')
+        const published=day(body.published),validUntil=day(body.validUntil),edition=safeText(body.edition,120)
+        if(source.published && source.published!==published)throw new CoreError('conflict')
+        if(!Array.isArray(body.modules) || !body.modules.length || body.modules.length>run.modules.length ||
+          new Set(body.modules).size!==body.modules.length || body.modules.some((value)=>!Number.isInteger(value) || value<0 || value>=run.modules.length))
+          throw new CoreError('invalid_request')
+        const indexes=body.modules.toSorted((left,right)=>left-right)
+        const request=createHash('sha256').update(JSON.stringify([indexes,edition,published,validUntil])).digest('hex')
+        const existing=knowledge.learning.transferred(owner,study,program.id)
+        if(existing){
+          if(existing.request!==request)throw new CoreError('conflict')
+          return {id:existing.program}
+        }
+        const prior=this.#eligible(owner,program.agent)
+        if(program.state==='superseded' || endOfDay(program.deadline)<=Date.now())throw new CoreError('conflict')
+        const modules=indexes.map((index)=>run.modules[index])
+        if(modules.some((module)=>module.review.coverage!=='substantive' || module.review.citations!=='matched' ||
+          !moduleCitations(module).length || moduleCitations(module).some(({passage,quote})=>!knowledge.byNumber(owner,source.id,passage)?.text.includes(quote))))
+          throw new AcademyError('forbidden','learning_evidence')
+        const sourceReference=source.url && source.url.length<=300 ? source.url : 'SHA-256 '+source.fingerprint
+        const publicSource=sourceReference.startsWith('https:')
+        const materials=modules.map((module)=>({id:randomUUID(),origin:'learning:'+study,
+          data:readMaterial({title:module.title.slice(0,120),source:sourceReference,edition,
+            published,validUntil,specialization:(JSON.parse(prior.passport) as FactoryPassport).specialization,
+            category:publicSource ? 'public' : 'owner',cloud:false,text:materialText(module,run.plan.locale,source)})}))
+        const materialRefs=refs([...program.materialRefs,...materials.map(({id})=>({id,version:1}))])
+        const content=readProgram({title:program.title,objectives:program.objectives,knowledge:program.knowledge,
+          sources:[...new Set([...program.sources,sourceReference])],modules:[...new Set([...program.modules,...modules.map(({title})=>title)])],
+          mistakes:program.mistakes,criteria:program.criteria,exercises:program.exercises})
+        const id=randomUUID()
+        store.addLearningProgram(owner,id,program.agent,{...content,materialRefs,budgetCents:program.budgetCents,
+          budgetGroup:program.budgetGroup ?? program.id,deadline:program.deadline,renewalDays:program.renewalDays},materials,
+        ()=>knowledge.learning.recordTransfer(owner,study,program.id,id,request))
+        return {id}
+      }
       case 'verify_material':
       case 'revoke_material': {
         full(body,['id','version'])
         const ref = { id: uuid(body.id),version: numberBetween(body.version,1,Number.MAX_SAFE_INTEGER) }
         const item = store.material(owner,ref)
         if (body.action === 'verify_material' && endOfDay(item.validUntil) <= Date.now()) throw new CoreError('forbidden')
+        if (body.action==='verify_material' && item.origin.startsWith('learning:')) {
+          let edition
+          try { edition=this.#memory.knowledge.learning.get(owner,item.origin.slice('learning:'.length)).edition }
+          catch(error) { if(!(error instanceof CoreError && error.code==='not_found'))throw error }
+          if(!edition)throw new AcademyError('forbidden','learning_edition')
+        }
         store.decideMaterial(owner,ref,body.action === 'verify_material')
         if (body.action === 'revoke_material' && this.#job?.owner === owner && this.#job.config.materialRefs.some((used)=>keyOf(used)===keyOf(ref))) this.halt(owner)
         return { id: ref.id }

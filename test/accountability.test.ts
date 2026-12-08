@@ -274,7 +274,7 @@ test('schema 17 reopens with unchanged history, accounting metadata survives res
   const incident = randomUUID()
   {
     using db = new TestMemory(path)
-    assert.equal(dataSchemaVersion,19)
+    assert.equal(dataSchemaVersion,20)
     assert.equal(db.find(uid,conversation)?.title,'Синтетическая история')
     db.accountability.critical(uid,'master','0.6.1',incident,Date.now())
     db.accountability.configure(uid,{daily:true,weekly:true,telegram:true,hour:8,weekday:1,locale:'ru'},'UTC','synthetic-device',0)
