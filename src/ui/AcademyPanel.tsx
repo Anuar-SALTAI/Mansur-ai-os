@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { caseKinds, type AcademyCase, type AcademyCheck, type AcademyPhase, type AcademyView, type MaterialInput, type ProgramContent } from '../../shared/academy'
+import type { LearningModule } from '../../shared/learning'
+import { learningCopy } from '../learning-copy'
+import { LessonContent } from './LearningPanel'
 import type { AgentCost } from '../../shared/agents'
 import { MOCK_MODEL, type Locale } from '../../shared/protocol'
 import { ApiError, type conversationApi } from '../api'
@@ -97,6 +100,15 @@ function AcademyAction({label,confirm,back,disabled,immediate,onCommit}: {
     {error && <span role="alert">{error}</span>}
   </span>
 }
+
+function MaterialLesson({load,locale}:{load:()=>Promise<LearningModule | undefined>;locale:Locale}) {
+  const [module,setModule]=useState<LearningModule>()
+  const [failed,setFailed]=useState(false)
+  return module ? <LessonContent module={module} locale={locale}/> :
+    <><button className="bl-btn" type="button" onClick={()=>void load().then(setModule,()=>setFailed(true))}>{learningCopy[locale].fullLesson}</button>
+      {failed && <p role="alert">{tLoadError[locale]}</p>}</>
+}
+const tLoadError={ru:'Не удалось прочитать учебный модуль.',kk:'Оқу модулін ашу мүмкін болмады.'}
 
 export function AcademyPanel({ client, locale, onClose }: { client: Client; locale: Locale; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -247,6 +259,7 @@ export function AcademyPanel({ client, locale, onClose }: { client: Client; loca
         {view.library.map((item) => <details key={materialKey(item)}><summary>{item.title} · v{item.version} · {stateName(item.status)}</summary>
           <p>{item.category === 'public' ? <a href={item.source} target="_blank" rel="noreferrer">{item.source}</a> : item.source} · {item.edition} · {item.published} — {item.validUntil}</p>
           <p>{item.origin} · {m[item.category]} · {item.specialization}{item.cloud && ' · ' + t.transfer}</p><pre>{item.text}</pre>
+          {item.hasLesson && <MaterialLesson locale={locale} load={async ()=>(await client.material(item.id,item.version)).lesson}/>}
           {item.status === 'proposed' && action(t.verify, () => ({ action: 'verify_material', id: item.id, version: item.version }))}
           {item.status !== 'revoked' && action(t.revokeMaterial, () => ({ action: 'revoke_material', id: item.id, version: item.version }))}
         </details>)}

@@ -2,7 +2,7 @@ import { useEffect,useState } from 'react'
 import type { AcademyProgram } from '../../shared/academy'
 import { researchLink } from '../../shared/internet'
 import type { DocumentInfo } from '../../shared/knowledge'
-import type { LearningCitation,LearningRun } from '../../shared/learning'
+import type { LearningCitation,LearningEstimate,LearningModel,LearningModule,LearningRun } from '../../shared/learning'
 import type { Locale } from '../../shared/protocol'
 import { ApiError,type conversationApi } from '../api'
 import { academyStatus } from '../academy-status'
@@ -16,8 +16,46 @@ function SourceQuote({quote,item,locale}:{quote:string;item:LearningCitation;loc
   const href=url && item.url && url.href+new URL(item.url).hash
   const label=(item.heading ?? learningCopy[locale].passage)+' · #'+item.passage+(item.clause ? ' · '+item.clause : '')
   return <li>{href ? <a href={href} target="_blank" rel="noopener noreferrer">{label}</a> : label}
-    <blockquote>{quote}</blockquote>
+    <blockquote>{item.segments ? item.segments.map((segment,index)=><p key={index}>
+      <small>#{segment.passage}{segment.page ? ' · '+segment.page : ''}</small> {segment.quote}
+    </p>) : quote}</blockquote>
   </li>
+}
+
+export function LessonContent({module,locale}:{module:LearningModule;locale:Locale}) {
+  const t=learningCopy[locale]
+  const analysis=module.professional
+  return <>
+    {(['theory','requirements','restrictions','exceptions'] as const).map((group)=>module[group].length>0 &&
+      <section key={group} aria-label={t[group]}>
+        <h5>{t[group]}</h5>
+        <ul>{module[group].map((item,i)=><SourceQuote key={i} item={item} quote={item.quote} locale={locale}/>)}</ul>
+      </section>)}
+    {module.evidence?.some(({complete})=>!complete) && <details><summary>{t.incomplete}</summary>
+      <ul>{module.evidence.filter(({complete})=>!complete).map(({id,quote})=><SourceQuote key={id} item={quote} quote={quote.quote} locale={locale}/>)}</ul>
+    </details>}
+    {analysis && <>
+      <h5>{t.interpretation}</h5>
+      <ol>{analysis.explanations.map((item)=><li key={item.evidence}>
+        <p>{t.passage} {module.evidence?.find(({id})=>id===item.evidence)?.quote.segments?.map(({passage})=>'#'+passage).filter((x,i,items)=>items.indexOf(x)===i).join(', ')} · {item.interpretation}</p>
+        {item.items.length>0 && <ol>{item.items.map((point,index)=><li key={index}>{point}
+          {analysis.review.find(({id})=>id===item.evidence)?.items[index]===false && <small> · {t.rejected}</small>}
+        </li>)}</ol>}
+        <dl>{(['conditions','exceptions','consequences'] as const).map((key)=>item[key] &&
+          <div key={key}><dt>{t[key]}</dt><dd>{item[key]}</dd></div>)}</dl>
+        {analysis.review.filter(({id,supported,entireList,conditions,exceptions,conclusion})=>
+          id===item.evidence && !(supported && entireList && conditions && exceptions && conclusion))
+          .map(({id,reason})=><p key={id}>{t.rejected} · {reason}</p>)}
+      </li>)}</ol>
+      <h5>{t.exam}</h5>
+      {analysis.exercises.map((exercise,index)=><div key={index}>
+        <p>{exercise.scenario}</p><p>{exercise.question}</p><p>{exercise.answer}</p>
+      </div>)}
+    </>}
+    <h5>{t.questions}</h5>
+    <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>
+    {!analysis && module.practice && <><h5>{t.practice}</h5><p>{module.practice}</p></>}
+  </>
 }
 
 export function LearningPanel({source,locale,client,academy,halted}:{
@@ -31,9 +69,19 @@ export function LearningPanel({source,locale,client,academy,halted}:{
   const [problem,setProblem]=useState('')
   const [sent,setSent]=useState(false)
   const [busy,setBusy]=useState(false)
+  const [researcher,setResearcher]=useState<LearningModel>('gpt-6-luna')
+  const [preset,setPreset]=useState(true)
+  const [consent,setConsent]=useState(false)
+  const [estimate,setEstimate]=useState<{estimate:LearningEstimate;goal:string;locale:Locale;document:string;preset:boolean}>()
   const active=run?.state==='queued' || run?.state==='working'
   const runId=run?.id
-  const transferable=run?.modules.flatMap((module,index)=>module.review.coverage==='substantive' && module.review.citations==='matched' ? [index] : []) ?? []
+  const expectedCoverage=run?.approved ? 'substantive' : 'structural'
+  const transferable=run?.modules.flatMap((module,index)=>module.structureComplete && module.review.coverage===expectedCoverage && module.review.citations==='matched' ? [index] : []) ?? []
+  const reviewer=researcher==='gpt-6-luna' ? 'gpt-6.1-terra' : 'gpt-6-luna'
+  const cloudGoal=preset ? '' : goal
+  const quote=estimate?.goal===cloudGoal && estimate.locale===locale && estimate.document===source.id && estimate.preset===preset &&
+    estimate.estimate.researcher===researcher ? estimate.estimate : undefined
+  const usd=(nanos: number)=>new Intl.NumberFormat(locale,{style:'currency',currency:'USD',maximumFractionDigits:9}).format(nanos/1e9)
 
   useEffect(()=>{
     let live=true
@@ -91,6 +139,34 @@ export function LearningPanel({source,locale,client,academy,halted}:{
       <button className="bl-btn" type="submit" disabled={halted || busy || active || !goal.trim()}>{t.start}</button>
       <button className="bl-btn" type="button" disabled={halted || busy || active} onClick={()=>start(true)}>{t.preset}</button>
     </form>
+    {source.url?.startsWith('https:') && <details>
+      <summary>{t.professional}</summary>
+      <label className="mansur-check"><input type="checkbox" checked={preset}
+        onChange={(event)=>{setPreset(event.target.checked);setEstimate(undefined);setConsent(false)}}/> {t.preset}</label>
+      <label>{t.researcher}<select value={researcher} onChange={(event)=>{setResearcher(event.target.value as LearningModel);setEstimate(undefined);setConsent(false)}}>
+        <option value="gpt-6-luna">GPT-6 Luna</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option>
+      </select></label>
+      <p>{t.reviewer} · {reviewer}</p>
+      <button className="bl-btn" type="button" disabled={halted || busy || active || !preset && !goal.trim()} onClick={()=>void action(async()=>{
+        setConsent(false)
+        setEstimate({estimate:await client.estimateLearning(source.id,{locale,preset,goal:cloudGoal,researcher,reviewer}),
+          locale,preset,document:source.id,goal:cloudGoal})
+      })}>{t.estimate}</button>
+      {quote && <>
+        <p role="status">{t.approvedCost} {usd(quote.maximumNanos)} · {t.availableCost} {usd(quote.availableNanos)} · {t.callCount} {quote.calls}</p>
+        <label className="mansur-check"><input type="checkbox" checked={consent} onChange={(event)=>setConsent(event.target.checked)}/> {t.budgetConsent}</label>
+        <button className="bl-btn" type="button" disabled={halted || busy || active || !consent || quote.maximumNanos>quote.availableNanos}
+          onClick={()=>void action(async()=>{
+            setSent(false)
+            const run=await client.startLearning(source.id,{locale,preset,goal:cloudGoal,researcher,reviewer,cloudConsent:true,
+              quote:quote.quote,maximumNanos:quote.maximumNanos})
+            setRun(run)
+            setConsent(false)
+            setEstimate(undefined)
+            setHistory(await client.learningRuns(source.id))
+          })}>{t.launch}</button>
+      </>}
+    </details>}
     {history.length>0 && <label>{t.history}<select disabled={active || busy} value={run?.id ?? ''}
       onChange={(event)=>{
         const id=event.target.value
@@ -102,10 +178,12 @@ export function LearningPanel({source,locale,client,academy,halted}:{
     {problem && <p className="mansur-error" role="alert">{problem}</p>}
     {run && status && <section aria-label={t.review}>
       <p role="status">{t[status]} · {run.modules.length}/{run.plan.objectives.length}</p>
+      {run.approved && <p>{t.professional} · {run.approved.researcher} / {run.approved.reviewer} · {t.spent} {usd(run.cost.spent)} · {t.held} {usd(run.cost.held)}</p>}
+      {run.failure && <p role="alert">{errors[locale][run.failure]}</p>}
       {active && <button className="bl-btn" type="button" disabled={busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'pause'})))}>{t.pause}</button>}
-      {status==='paused' && <button className="bl-btn" type="button" disabled={halted || busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'resume'})))}>{t.resume}</button>}
+      {status==='paused' && (run.approved ? <p>{t.cloudStopped}</p> : <button className="bl-btn" type="button" disabled={halted || busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'resume'})))}>{t.resume}</button>)}
       {run.modules.map((module,index)=><details key={index}>
-        <summary>{module.title} · {t[module.review.coverage]}</summary>
+        <summary>{module.title} · {module.review.coverage==='substantive' && !module.professional ? t.structural : t[module.review.coverage]}</summary>
         <dl>
           <dt>{t.authenticity}</dt><dd>{t[module.review.authenticity]}</dd>
           <dt>{t.citations}</dt><dd>{t[module.review.citations]}</dd>
@@ -113,14 +191,7 @@ export function LearningPanel({source,locale,client,academy,halted}:{
           <dt>{t.edition}</dt><dd>{t[module.review.edition]}</dd>
         </dl>
         <p>{t.inspected} {module.review.scanned} · {t.extra} {module.review.extraScanned} · {t.editorial} {module.review.editorial} · {t.notes} {module.review.notes}</p>
-        {(['theory','requirements','restrictions','exceptions'] as const).map((group)=><section key={group} aria-label={t[group]}>
-          <h5>{t[group]}</h5>
-          {module[group].length ? <ul>{module[group].map((item,i)=><SourceQuote key={i} item={item} quote={item.quote} locale={locale}/>)}</ul> : <p>{t.insufficient}</p>}
-        </section>)}
-        <h5>{t.questions}</h5>
-        <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>
-        <h5>{t.example}</h5><p>{module.example}</p>
-        <h5>{t.practice}</h5><p>{module.practice}</p>
+        <LessonContent module={module} locale={locale}/>
       </details>)}
       {status==='completed' && <details>
         <summary>{t.observed}</summary>
@@ -148,7 +219,8 @@ export function LearningPanel({source,locale,client,academy,halted}:{
           if(!modules.length){setProblem(t.noTransfer);return}
           void action(async()=>{
             await academy.manage({action:'learning_modules',confirmed:true,study:run.id,program:fields.get('program'),
-              edition:fields.get('edition'),published:fields.get('published'),validUntil:fields.get('validUntil'),modules})
+              edition:fields.get('edition'),published:fields.get('published'),validUntil:fields.get('validUntil'),modules,
+              cloud:fields.get('cloud')==='on'})
             setSent(true)
           })
         }}>
@@ -162,6 +234,7 @@ export function LearningPanel({source,locale,client,academy,halted}:{
           <label>{t.version}<input name="edition" maxLength={120} defaultValue={source.revised} required/></label>
           <label>{t.published}<input name="published" type="date" defaultValue={source.published} required/></label>
           <label>{t.until}<input name="validUntil" type="date" required/></label>
+          {run.approved && run.edition && <label className="mansur-check"><input type="checkbox" name="cloud"/> {t.academyCloud}</label>}
           <button className="bl-btn" type="submit" disabled={busy || halted}>{t.send}</button>
         </form>}
       </details>}

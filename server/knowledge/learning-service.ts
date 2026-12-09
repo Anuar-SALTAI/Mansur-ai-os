@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { agentRoles } from '../../shared/agents.ts'
-import { learningModuleLimit,planLearning } from '../../shared/learning.ts'
+import type { DocumentInfo } from '../../shared/knowledge.ts'
+import { learningModuleLimit,planLearning,type LearningModule,type LearningObjective,type LearningPlan } from '../../shared/learning.ts'
 import { locales,type Locale } from '../../shared/protocol.ts'
 import { day } from '../academy/validation.ts'
 import { taskId } from '../agents/request.ts'
@@ -10,15 +12,20 @@ import { isOfficial } from '../internet/sources.ts'
 import { publicTarget } from '../internet/transport.ts'
 import type { Memory } from '../memory.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
+import { ProviderError } from '../providers/model.ts'
+import type { ModelRouter } from '../providers/router.ts'
 import { researchLesson } from './lesson.ts'
+import { estimateLearning,learningModel,ProfessionalSession } from './professional.ts'
 
 type Job={owner:string;id:string;document:string;controller:AbortController;finished:Promise<void>}
 
 export class ProfessionalLearning {
   readonly #memory: Memory
+  readonly #models: ModelRouter
+  readonly #quotes=new Map<string,{identity:string;expires:number}>()
   #job?: Job
 
-  constructor(memory: Memory){this.#memory=memory}
+  constructor(memory: Memory,models: ModelRouter){this.#memory=memory;this.#models=models}
   active(document: string) {return this.#job?.document===document}
 
   list(owner: string,document: string) {
@@ -40,20 +47,70 @@ export class ProfessionalLearning {
     return check
   }
 
-  start(owner: string,document: string,body: Record<string,unknown>) {
-    exact(body,['confirmed','locale','goal','preset'])
-    if(body.confirmed!==true || !locales.includes(body.locale as Locale) || typeof body.preset!=='boolean')throw new CoreError('invalid_request')
+  #plan(body: Record<string,unknown>) {
+    if(!locales.includes(body.locale as Locale) || typeof body.preset!=='boolean')throw new CoreError('invalid_request')
     const goal=safeText(body.goal,1200,body.preset ? 0 : 1)
-    if(this.#job)throw new CoreError('busy')
-    const check=this.#permission(owner)
-    const {knowledge,agents}=this.#memory
-    const source=knowledge.info(owner,document)
-    if(source.task && agents.row(owner,source.task)?.state==='running')throw new CoreError('busy')
     const plan=planLearning(body.locale as Locale,goal,body.preset)
     if(!plan.objectives.length || plan.objectives.length>learningModuleLimit || plan.objectives.some(({title})=>title.length>175))
       throw new CoreError('invalid_request')
-    const run=knowledge.learning.start(owner,document,source.fingerprint,plan)
-    this.#launch(owner,run.id,document,check)
+    return plan
+  }
+
+  #lesson(owner: string,source: DocumentInfo,plan: LearningPlan,objective: LearningObjective) {
+    const {knowledge}=this.#memory
+    const first=knowledge.selection(owner,source.id,objective.title,6)
+    return researchLesson(source,objective,plan.locale,first,()=>knowledge.sections(owner,source.id),
+      (number)=>knowledge.byNumber(owner,source.id,number))
+  }
+
+  #estimate(owner: string,source: DocumentInfo,body: Record<string,unknown>,plan: LearningPlan,modules: LearningModule[]) {
+    return estimateLearning(this.#memory,this.#models,owner,source,plan,modules,learningModel(body.researcher),learningModel(body.reviewer))
+  }
+
+  quote(owner: string,document: string,body: Record<string,unknown>) {
+    exact(body,['locale','goal','preset','researcher','reviewer'])
+    this.#permission(owner)
+    const plan=this.#plan(body),source=this.#memory.knowledge.info(owner,document)
+    const modules=plan.objectives.map((objective)=>this.#lesson(owner,source,plan,objective))
+    const estimate=this.#estimate(owner,source,body,plan,modules)
+    const now=Date.now()
+    for(const [key,ticket] of this.#quotes)if(ticket.expires<=now)this.#quotes.delete(key)
+    if(this.#quotes.size>=24)this.#quotes.delete(this.#quotes.keys().next().value!)
+    const quote=randomUUID()
+    this.#quotes.set(quote,{identity:estimate.quote,expires:now+10*60_000})
+    return {...estimate,quote}
+  }
+
+  start(owner: string,document: string,body: Record<string,unknown>) {
+    const cloud=Object.hasOwn(body,'quote')
+    exact(body,cloud ? ['confirmed','locale','goal','preset','researcher','reviewer','quote','maximumNanos','cloudConsent'] :
+      ['confirmed','locale','goal','preset'])
+    if(body.confirmed!==true || cloud && (body.cloudConsent!==true || !taskId(body.quote)))throw new CoreError('invalid_request')
+    const quote=cloud ? body.quote as string : undefined
+    const plan=this.#plan(body)
+    const {knowledge,agents}=this.#memory
+    const previous=quote && knowledge.learning.approvedRun(owner,document,quote)
+    if(previous){
+      if(previous.approved?.maximumNanos!==body.maximumNanos || previous.approved?.researcher!==body.researcher ||
+        previous.approved?.reviewer!==body.reviewer || JSON.stringify(previous.plan)!==JSON.stringify(plan))throw new CoreError('conflict')
+      return previous
+    }
+    if(this.#job)throw new CoreError('busy')
+    const check=this.#permission(owner)
+    const source=knowledge.info(owner,document)
+    if(source.task && agents.row(owner,source.task)?.state==='running')throw new CoreError('busy')
+    const local=cloud ? plan.objectives.map((objective)=>this.#lesson(owner,source,plan,objective)) : undefined
+    const estimate=local && this.#estimate(owner,source,body,plan,local)
+    const ticket=quote && this.#quotes.get(quote)
+    if(quote && estimate && local){
+      if(!ticket || ticket.expires<=Date.now() || ticket.identity!==estimate.quote || body.maximumNanos!==estimate.maximumNanos)
+        throw new CoreError('conflict')
+      this.#memory.billing.check(owner,estimate.maximumNanos,Date.now())
+      for(const module of local)for(const evidence of module.evidence ?? [])assertNoMemorySecrets(evidence.quote.quote)
+    }
+    const run=knowledge.learning.start(owner,document,source.fingerprint,plan,quote && estimate ? {...estimate,quote} : undefined)
+    if(quote)this.#quotes.delete(quote)
+    this.#launch(owner,run.id,document,check,local)
     return this.view(owner,run.id)
   }
 
@@ -82,13 +139,14 @@ export class ProfessionalLearning {
         knowledge.learning.pause(owner,id)
       } else if(body.action==='resume'){
         if(this.#job)throw new CoreError('busy')
+        if(run.approved)throw new CoreError('conflict')
         this.#launch(owner,id,run.document,this.#permission(owner))
       } else throw new CoreError('invalid_request')
     }
     return this.view(owner,id)
   }
 
-  #launch(owner: string,id: string,document: string,check: ()=>void) {
+  #launch(owner: string,id: string,document: string,check: ()=>void,local?: LearningModule[]) {
     const {knowledge}=this.#memory
     knowledge.learning.claim(owner,id)
     const controller=new AbortController()
@@ -97,20 +155,38 @@ export class ProfessionalLearning {
     job.finished=(async()=>{
       try{
         const source=knowledge.info(owner,document)
-        for(;;){
-          await yieldTurn(undefined,{signal:controller.signal})
+        const initial=knowledge.learning.get(owner,id)
+        const deadline=AbortSignal.timeout(15*60_000)
+        const signal=AbortSignal.any([controller.signal,deadline])
+        const preflight=()=>{
+          if(deadline.aborted)throw new CoreError('timeout')
+          signal.throwIfAborted()
           check()
+          if(knowledge.learning.get(owner,id).state!=='working')throw new CoreError('conflict')
+        }
+        const session=initial.approved && new ProfessionalSession(this.#memory,this.#models,owner,{...initial,approved:initial.approved},signal,preflight)
+        const questions=await session?.questions()
+        for(;;){
+          await yieldTurn(undefined,{signal})
+          preflight()
           const run=knowledge.learning.get(owner,id)
           const objective=run.plan.objectives[run.modules.length]
           if(source.fingerprint!==run.fingerprint || run.state!=='working' || !objective)throw new CoreError('conflict')
-          const first=knowledge.selection(owner,document,objective.title,6)
-          const module=researchLesson(source,objective,run.plan.locale,first,
-            ()=>knowledge.sections(owner,document),(number)=>knowledge.byNumber(owner,document,number))
+          let module=local?.[run.modules.length] ?? this.#lesson(owner,source,run.plan,objective)
+          if(session && questions){
+            const indexed=this.#lesson.bind(this,owner,source,run.plan,objective)
+            module=await session.lesson(module,questions[run.modules.length],(ids)=>{
+              const evidence=indexed().evidence ?? []
+              return evidence.filter(({id,complete})=>complete && ids.some((needed)=>Math.abs(needed-id)===1))
+            })
+          }
           knowledge.learning.checkpoint(owner,run,module)
           if(run.modules.length+1===run.plan.objectives.length)return
         }
       } catch(error) {
-        knowledge.learning.pause(owner,id,!controller.signal.aborted && !(error instanceof CoreError && error.code==='forbidden'))
+        if(controller.signal.aborted || error instanceof CoreError && error.code==='forbidden')knowledge.learning.pause(owner,id)
+        else knowledge.learning.fail(owner,id,error instanceof CoreError || error instanceof ProviderError ? error.code :
+          error instanceof Error && error.name==='TimeoutError' ? 'timeout' : 'server_error')
       } finally {this.#job=undefined}
     })()
     void job.finished.catch(()=>{console.error('[mansur] learning_storage_error')})

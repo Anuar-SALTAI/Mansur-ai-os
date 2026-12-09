@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { learningRunLimit,type EditionCheck,type LearningModule,type LearningPlan,type LearningRun } from '../../shared/learning.ts'
+import { learningRunLimit,type EditionCheck,type LearningEstimate,type LearningModule,type LearningPlan,type LearningRun } from '../../shared/learning.ts'
+import type { ErrorCode } from '../../shared/protocol.ts'
+import type { Billing,Reservation,Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
 
 export const learningMigration = `
@@ -15,35 +17,69 @@ export const learningMigration = `
     previous TEXT NOT NULL, program TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(owner_id,study_id,previous)
   );
 `
-type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'> & { plan:string; modules:string; edition:string|null }
+type StoredPlan = LearningPlan & { approved?: LearningEstimate; failure?: ErrorCode }
+type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'|'approved'|'failure'> & { plan:string; modules:string; edition:string|null }
 const fields = 'id,document_id AS document,fingerprint,state,created,updated,plan,modules,edition'
-function unpack(row: Row): LearningRun {
-  return { ...row,plan:JSON.parse(row.plan),modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
-    mode:'local_text_review',cost:{spent:0,held:0} }
-}
 
 export class LearningStore {
   readonly #db: DatabaseSync
   constructor(db: DatabaseSync) { this.#db=db }
 
-  start(owner: string,document: string,fingerprint: string,plan: LearningPlan) {
+  start(owner: string,document: string,fingerprint: string,plan: LearningPlan,approved?: LearningEstimate) {
     const current=this.#db.prepare('SELECT count(*) AS count FROM research_learning WHERE owner_id=? AND document_id=?').get(owner,document)
     if(Number(current?.count)>=learningRunLimit)throw new CoreError('body_limit')
     const id=randomUUID(),now=Date.now()
     this.#db.prepare("INSERT INTO research_learning VALUES (?,?,?,?,'queued',?,?,?,'[]',NULL)")
-      .run(id,owner,document,fingerprint,now,now,JSON.stringify(plan))
+      .run(id,owner,document,fingerprint,now,now,JSON.stringify({...plan,approved}))
     return this.get(owner,id)
   }
 
-  get(owner: string,id: string) {
+  get(owner: string,id: string): LearningRun {
     const row=this.#db.prepare(`SELECT ${fields} FROM research_learning WHERE owner_id=? AND id=?`).get(owner,id) as Row|undefined
     if(!row)throw new CoreError('not_found')
-    return unpack(row)
+    const {approved,failure,...plan}=JSON.parse(row.plan) as StoredPlan
+    return { ...row,plan,approved,failure,modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
+      mode:approved ? 'professional' as const : 'local_text_review' as const,cost:approved ? this.cost(owner,id) : {spent:0,held:0} }
+  }
+
+  private cost(owner: string,id: string) {
+    return this.#db.prepare(`SELECT coalesce(sum(cost_nanos),0) AS spent,
+      coalesce(sum(CASE WHEN state IN ('reserved','unconfirmed') THEN reserved_nanos ELSE 0 END),0) AS held
+      FROM model_charges WHERE owner_id=? AND group_id=?`).get(owner,id) as LearningRun['cost']
+  }
+
+  reserve(billing: Billing,owner: string,id: string,operation: string,charge: Reservation,check: ()=>void) {
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      check()
+      const run=this.get(owner,id)
+      if(run.state!=='working' || !run.approved || run.cost.held)throw new CoreError('conflict')
+      const available=run.approved.maximumNanos-run.cost.spent
+      if(charge.maxNanos>available)throw new CoreError('budget_limit',{
+        scope:'request',stage:'text',requiredNanos:charge.maxNanos,availableNanos:Math.max(0,available),
+      })
+      const key=billing.reserve(owner,id,operation,{...charge,group:id})
+      this.#db.exec('COMMIT')
+      return key
+    } catch(error) {
+      this.#db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  settle(billing: Billing,id: string,operation: string,settlement: Settlement) {
+    billing.finish(id,operation,settlement)
   }
 
   list(owner: string,document: string) {
     return this.#db.prepare('SELECT id,state,updated AS at,json_array_length(modules) AS done FROM research_learning WHERE owner_id=? AND document_id=? ORDER BY updated DESC,rowid DESC')
       .all(owner,document) as {id:string;state:LearningRun['state'];at:number;done:number}[]
+  }
+
+  approvedRun(owner: string,document: string,quote: string) {
+    const row=this.#db.prepare("SELECT id FROM research_learning WHERE owner_id=? AND document_id=? AND json_extract(plan,'$.approved.quote')=?")
+      .get(owner,document,quote)
+    return typeof row?.id==='string' ? this.get(owner,row.id) : undefined
   }
 
   claim(owner: string,id: string) {
@@ -62,6 +98,11 @@ export class LearningStore {
   pause(owner: string,id: string,failed=false) {
     this.#db.prepare("UPDATE research_learning SET state=?,updated=? WHERE owner_id=? AND id=? AND state='working'")
       .run(failed ? 'failed' : 'paused',Date.now(),owner,id)
+  }
+
+  fail(owner: string,id: string,code: ErrorCode) {
+    this.#db.prepare("UPDATE research_learning SET state='failed',plan=json_set(plan,'$.failure',?),updated=? WHERE owner_id=? AND id=? AND state='working'")
+      .run(code,Date.now(),owner,id)
   }
 
   recover() {

@@ -7,6 +7,7 @@ import { InternetTools } from '../../server/internet/tools.ts'
 import { PublicWebTransport } from '../../server/internet/transport.ts'
 import { MockProvider } from '../../server/providers/mock.ts'
 import { ModelRouter } from '../../server/providers/router.ts'
+import { LessonModel } from '../fixtures/learning.ts'
 import { closeTestServer,TestMemory } from '../fixtures/resources.ts'
 
 const { chromium } = await import(process.env.MANSUR_TEST_PLAYWRIGHT ?? 'playwright')
@@ -24,7 +25,11 @@ const transport=new PublicWebTransport(async()=>[{address:'93.184.215.14',family
 })
 using db=new TestMemory(':memory:')
 db.setInternetPolicy('local-owner','confirm','wikimedia')
-const core=new MansurCore(db,new ModelRouter(new MockProvider()),undefined,undefined,new InternetTools(transport))
+const luna=new LessonModel(),terra=new LessonModel()
+const core=new MansurCore(db,new ModelRouter(new MockProvider(),[
+  {id:'gpt-6-luna',provider:'openai',client:luna},{id:'gpt-6.1-terra',provider:'openai',client:terra},
+]),undefined,undefined,new InternetTools(transport))
+db.billing.setLimits('local-owner',{requestCents:20,dayCents:100,monthCents:500})
 const owner={userId:'local-owner',channel:'local-web',deviceId:'loopback'}
 const proposal=core.factory.propose(owner,{specialization:'TENDER AGENT',locale:'ru'})
 const record=core.factory.view(owner).proposals.find(({id})=>id===proposal.id)
@@ -88,7 +93,7 @@ try {
   await modules.getByLabel('Цели исследования, по одной в строке').fill('Статья 1. Условия проверки')
   await modules.getByRole('button',{name:'Начать локальный разбор'}).click()
   await modules.getByText('Разбор завершён · 1/1').waitFor()
-  await modules.getByText('Статья 1. Условия проверки · Содержательное покрытие').click()
+  await modules.getByText('Статья 1. Условия проверки · Структура и формулировки сверены локально').click()
   await modules.getByText('Сверены с индексом').waitFor()
   await modules.getByText('Актуальность не подтверждена').waitFor()
   await modules.locator('summary').filter({hasText:/^Добавить модули в черновик программы$/u}).click()
@@ -98,6 +103,20 @@ try {
   await modules.getByRole('button',{name:'Добавить модули в черновик программы'}).click()
   await modules.getByText('Создан черновик новой версии программы. Материалы ждут отдельной проверки в Академии.').waitFor()
   assert.equal(db.academy.programs('local-owner').length,2)
+  assert.ok(db.academy.materials('local-owner').some(({lesson})=>lesson?.evidence?.[0]?.quote.quote.includes('условия проверки')))
+  await modules.getByText('Профессиональный разбор',{exact:true}).click()
+  await modules.getByLabel('Разобрать Закон №106-VIII по четырём темам').uncheck()
+  await modules.getByRole('button',{name:'Рассчитать предельную стоимость'}).click()
+  await modules.getByText(/Утверждённый предел/u).waitFor()
+  const startPaid=modules.getByRole('button',{name:'Утвердить бюджет и начать'})
+  assert.ok(await startPaid.isDisabled())
+  assert.equal(luna.counts+terra.counts,0)
+  await modules.getByLabel(/Разрешаю передать OpenAI/u).check()
+  await startPaid.click()
+  await modules.getByText('Статья 1. Условия проверки · Содержательное покрытие').click()
+  await modules.getByText('Вопрос и эталонный ответ').waitFor()
+  assert.deepEqual(luna.calls.map(({name})=>name),['mansur_learning_plan_v1','mansur_learning_research_v1'])
+  assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v1'])
   await library.getByLabel('Документ HTML, TXT или PDF').setInputFiles({name:'local-guide.txt',mimeType:'text/plain',
     buffer:Buffer.from('Chapter 2. Camera calibration\nA local camera manual for browser testing.')})
   await button('Импортировать локально').click()
@@ -110,7 +129,7 @@ try {
   assert.deepEqual(calls,[source,alternate])
   assert.deepEqual(external,[])
   assert.deepEqual(faults,[])
-  console.log('Chromium 1366×768: explicit fallback, disabled-state explanation, distinct research outcome, indexed article, scoped learning, Academy draft and local TXT import and Russian/Kazakh interface.')
+  console.log('Chromium 1366×768: fallback, indexed article, local learning, Academy draft, opt-in estimate and independent stubbed review, TXT import, Russian/Kazakh interface.')
 } finally {
   await browser?.close()
   await core.stop()

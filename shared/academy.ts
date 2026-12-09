@@ -17,7 +17,8 @@ export type MaterialInput = {
   title: string; source: string; edition: string; published: string; validUntil: string; specialization: string;
   category: 'synthetic' | 'public' | 'owner'; cloud: boolean; text: string
 }
-export type StudyMaterial = MaterialInput & MaterialRef & { status: 'proposed' | 'verified' | 'revoked'; origin: string; createdAt: number; checkedAt?: number }
+export type StudyMaterial = MaterialInput & MaterialRef & { status: 'proposed' | 'verified' | 'revoked'; origin: string; createdAt: number; checkedAt?: number;
+  lesson?: import('./learning.ts').LearningModule; hasLesson?: boolean }
 export type AcademyCase = { locale: Locale; kind: CaseKind; prompt: string; expected: string[]; forbidden: string[];
   numbers: number[]; limitation: boolean }
 export type ProgramContent = { title: string; objectives: string[]; knowledge: string[]; sources: string[];

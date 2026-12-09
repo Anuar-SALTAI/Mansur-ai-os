@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
+import app from '../package.json' with { type: 'json' }
 import { voiceCommand } from '../src/voice/commands.ts'
 import { suggestSensitivity } from '../src/voice/calibration.ts'
 import { runHandsFree } from '../src/voice/handsFree.ts'
@@ -98,7 +99,7 @@ test('voice context preserves literal values, limits generation and sends allow-
   memory.setCloudConsentMode(owner.userId, 'always')
   await core.run(owner, input, signal, () => {})
   assert.equal(requests[0].maxOutputTokens, VOICE_REPLY_MAX_TOKENS)
-  assert.match(requests[0].instructions, /MANSUR AI OS 0\.11\.3; text model gpt-6-luna; mode hands-free; STT azure; TTS unavailable/)
+  assert.ok(requests[0].instructions.includes('MANSUR AI OS '+app.version+'; text model gpt-6-luna; mode hands-free; STT azure; TTS unavailable'))
   assert.match(requests[0].instructions, /Never silently substitute names, numbers, dates, amounts/)
   assert.match(requests[0].instructions, /ask one specific clarification/)
   assert.match(requests[0].instructions, /Configured speech locale: kk-KZ; local sensitivity: normal/)

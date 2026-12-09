@@ -1,12 +1,12 @@
 import type { AccountabilityView } from '../shared/accountability'
-import type { AcademyBlock, AcademyView } from '../shared/academy'
+import type { AcademyBlock, AcademyView, StudyMaterial } from '../shared/academy'
 import type { FactoryCommand, FactoryDetail, FactoryView } from '../shared/factory'
 import type { AgentControl, AgentPreferences, AgentRequest, AgentTask, AgentView } from '../shared/agents'
 import type { AutonomyView, ScheduleConfig, ScheduleDetails } from '../shared/autonomy'
 import type { RemoteCommand, RemoteView } from '../shared/remote'
 import type { InternetMode, InternetProvider, ResearchInput } from '../shared/internet'
 import type { DocumentInfo, DocumentView, ReadProblem } from '../shared/knowledge'
-import type { LearningRun } from '../shared/learning'
+import type { LearningEstimate, LearningModel, LearningRun } from '../shared/learning'
 import type { BackupProblem, BackupRequest, BackupResponse } from '../shared/backup'
 import type { MemoryActivity, MemoryCategory, MemoryDraft, MemoryEntry, MemoryPage, MemoryPolicy, MemoryPreview, MemoryRevision, MemorySource } from '../shared/persistent-memory'
 import { API, type BudgetLimit, type CloudConsentMode, type Conversation, type ConversationDetail, type ConversationPage, type ErrorCode, type Limits, type Locale, type ReplyProfile, type Settings, type TurnEvent } from '../shared/protocol'
@@ -85,6 +85,8 @@ export function conversationApi(token: string) {
     },
     academy: {
       view: async () => (await request('/agent-academy', token)).json() as Promise<AcademyView>,
+      material: async (id: string,version: number) =>
+        (await request('/agent-academy/materials/'+encodeURIComponent(id)+'/'+version,token)).json() as Promise<StudyMaterial>,
       manage: async (command: Record<string, unknown>) => (await request('/agent-academy', token, {
         method: 'POST', body: JSON.stringify(command),
       })).json() as Promise<{ id: string }>,
@@ -103,7 +105,10 @@ export function conversationApi(token: string) {
     agents: {
       learningRuns: async (id: string) => (await request('/research-documents/'+encodeURIComponent(id)+'/learning',token)).json() as
         Promise<{id:string;state:LearningRun['state'];at:number;done:number}[]>,
-      startLearning: async (id: string,values: {locale:Locale;goal:string;preset:boolean}) =>
+      estimateLearning: async (id: string,values: {locale:Locale;goal:string;preset:boolean;researcher:LearningModel;reviewer:LearningModel}) =>
+        (await request('/research-documents/'+encodeURIComponent(id)+'/learning/quote',token,{method:'POST',body:JSON.stringify(values)})).json() as Promise<LearningEstimate>,
+      startLearning: async (id: string,values: {locale:Locale;goal:string;preset:boolean;researcher?:LearningModel;reviewer?:LearningModel;
+        quote?:string;maximumNanos?:number;cloudConsent?:true}) =>
         (await request('/research-documents/'+encodeURIComponent(id)+'/learning',token,{method:'POST',body:JSON.stringify({...values,confirmed:true})})).json() as Promise<LearningRun>,
       learning: async (id: string,values?: Record<string,unknown>) => (await request('/professional-learning/'+encodeURIComponent(id),token,
         values && {method:'POST',body:JSON.stringify({...values,confirmed:true})})).json() as Promise<LearningRun>,

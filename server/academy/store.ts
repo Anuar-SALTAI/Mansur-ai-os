@@ -128,7 +128,7 @@ export class AcademyStore {
   }
 
   addLearningProgram(owner: string,id: string,agent: AgentAddress,data: ProgramData,
-    materials: {id:string;data:MaterialInput;origin:string}[],link: ()=>void) {
+    materials: {id:string;data:MaterialInput & Pick<StudyMaterial,'lesson'>;origin:string}[],link: ()=>void) {
     this.#atomic(()=>{
       for(const item of materials)this.#insertMaterial(owner,item.id,1,item.data,item.origin)
       this.createProgram(owner,id,agent,data)

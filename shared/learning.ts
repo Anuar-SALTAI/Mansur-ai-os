@@ -1,4 +1,4 @@
-import type { Locale } from './protocol.ts'
+import type { ErrorCode,Locale } from './protocol.ts'
 
 export const learningModuleLimit = 6
 export const learningRunLimit = 12
@@ -9,13 +9,24 @@ export type LearningPlan = { locale: Locale; objectives: LearningObjective[]; le
 export type LearningKind = 'rule' | 'definition' | 'requirement' | 'restriction' | 'exception' | 'editorial' | 'note'
 export type LearningCitation = {
   passage: number; kind: LearningKind; quote: string; url?: string; heading?: string; page?: number; clause?: string
+  segments?: {passage:number;quote:string;page?:number;url?:string}[]
 }
+export type LessonEvidence = { id: number; quote: LearningCitation; complete: boolean; listItems: string[] }
+export type LessonExplanation = { evidence: number; interpretation: string; conditions: string; exceptions: string; consequences: string; items: string[] }
+export type LessonExercise = { scenario: string; question: string; answer: string; evidence: number[] }
+export type LessonReview = { id: number; supported: boolean; entireList: boolean; items: boolean[];
+  conditions: boolean; exceptions: boolean; conclusion: boolean; reason: string }
+export type LearningModel = 'gpt-6-luna' | 'gpt-6.1-terra'
+export type LearningEstimate = { quote: string; maximumNanos: number; availableNanos: number; calls: number;
+  researcher: LearningModel; reviewer: LearningModel; researcherTariff: string; reviewerTariff: string }
 export type LearningModule = {
   title: string; scope?: LearningScope; theory: LearningCitation[]; requirements: LearningCitation[]; restrictions: LearningCitation[]
   exceptions: LearningCitation[]; controls: string[]; example: string; practice: string
+  evidence?: LessonEvidence[]; structureComplete?: boolean
+  professional?: { explanations: LessonExplanation[]; exercises: LessonExercise[]; review: LessonReview[]; reviewer: LearningModel }
   review: {
     authenticity: 'publisher' | 'public' | 'import'; citations: 'matched' | 'insufficient'; norms: 'grounded' | 'insufficient'
-    coverage: 'substantive' | 'partial' | 'missing'; aspects: { question: string; status: 'supported' | 'missing'; passages: number[] }[]
+    coverage: 'substantive' | 'structural' | 'partial' | 'missing'; aspects: { question: string; status: 'supported' | 'missing'; passages: number[] }[]
     edition: 'unconfirmed' | 'different' | 'declared_match'; scanned: number; extraScanned: number; editorial: number; notes: number;
   }
 }
@@ -23,7 +34,8 @@ export type EditionCheck = { revision: string; effective?: string; url: string; 
 export type LearningRun = {
   id: string; document: string; fingerprint: string; created: number; updated: number; plan: LearningPlan
   modules: LearningModule[]; state: 'queued' | 'working' | 'paused' | 'completed' | 'failed'; edition?: EditionCheck
-  mode: 'local_text_review'; cost: { spent: 0; held: 0 }
+  mode: 'local_text_review' | 'professional'; cost: { spent: number; held: number }
+  approved?: LearningEstimate; failure?: ErrorCode
 }
 
 const scopeNumber = '\\d{1,3}(?:[-–‑.]\\d{1,3})?'

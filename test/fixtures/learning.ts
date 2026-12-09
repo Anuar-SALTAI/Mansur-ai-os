@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict'
+import type { MeteredProvider,ModelRequest,RequestAccounting } from '../../server/providers/model.ts'
+
+export const learningOrigin='https://www.gov.kz/org/sko-airtau/documents/details/1054048?lang=ru'
+export const finalRule='обе стороны подписывают акт после завершения проверки, если контрольный экземпляр прошёл измерение.'
+const continued='1. Договор заключается в учебном сценарии путём подписания комплекта документов. '+
+  Array.from({length:15},(_,i)=>'Условие '+(i+1)+': сторона проверяет комплект и записывает результат измерения на контрольной шкале.').join(' ')+
+  ' В конце процедуры '+finalRule
+export const learningFixture='<title>Синтетический учебный документ №106-VIII</title>'+
+  '<meta name="datePublished" content="2024-07-01"><meta name="dateModified" content="2026-05-12">'+
+  '<meta name="legislationDateEntryIntoForce" content="2026-05-15"><main>'+
+  '<h2 id="law7">Статья 7. Ограничения участия</h2>'+
+  '<p>1. Участник не вправе участвовать, когда действует одно из обстоятельств:</p>'+
+  '<p>1) он составил учебную спецификацию;</p><p>2) он является проверяющим карточки;</p>'+
+  '<p>3) он связан с составителем контрольного листа.</p>'+
+  '<p>2. Ограничение не распространяется на исключение при утверждённом упражнении.</p>'+
+  '<h2 id="law10">Статья 10. Способы государственных закупок</h2>'+
+  '<p>1. В макете перечислены способы:</p><p>1) учебный конкурс;</p><p>2) учебный аукцион;</p>'+
+  '<p>3) учебный запрос цен;</p><p>4) учебный каталог.</p>'+
+  '<p>2. Заказчик выбирает и применяет способ после проверки условий карточки.</p>'+
+  '<h2 id="law11">Статья 11. Квалификационные требования</h2>'+
+  '<p>1. Установлены следующие квалификационные требования:</p>'+
+  '<p>1) наличие учебного сертификата;</p><p>2) подтверждённый опыт упражнения;</p><p>3) наличие учебной шкалы.</p>'+
+  '<p>2. Соответствие требованиям подтверждается предъявлением учебной справки.</p>'+
+  '<p>Сноска. Статья 11 изложена в редакции условного закона.</p>'+
+  '<h2 id="law17">Статья 17. Заключение и исполнение договора</h2><p>'+continued+'</p>'+
+  '<p>2. Исполнение договора проверяется при приёмке учебных результатов.</p></main>'
+
+type Evidence={id:number;text:string;listItems:string[]}
+type Input={source:Evidence[];questions:{id:number}[];objectives:{id:number}[];supplement?:Evidence[]}
+export class LessonModel implements MeteredProvider {
+  readonly calls: {name:string;input:Input}[]=[]
+  counts=0
+  omit=false
+  malformed=false
+  unknown=false
+  incomplete=false
+  gap=false
+  hold=false
+  oversized=false
+
+  async countInput() {this.counts++;return this.oversized ? 100_000 : 200}
+
+  async *stream(request: ModelRequest,accounting?: RequestAccounting) {
+    const name=request.structured?.name
+    assert.ok(name && accounting)
+    const input=JSON.parse(request.messages[0].content) as Input
+    this.calls.push({name,input})
+    if(this.hold)await new Promise<void>((_resolve,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason),{once:true}))
+    if(this.unknown)throw new Error('synthetic transport interruption')
+    accounting.onUsage({input:200,output:55,cached:0,cacheWrite30m:0,cacheWrite12h:0,reasoning:0})
+    accounting.onCompletion?.(this.incomplete ? {state:'incomplete',reason:'max_output_tokens'} : {state:'completed'})
+    if(this.malformed){yield '{';return}
+    if(this.incomplete){yield '{}';return}
+    if(name==='mansur_learning_plan_v1'){
+      yield JSON.stringify({objectives:input.objectives.map(({id})=>({id,questions:['Какое решение проверяют на учебном примере?']}))})
+    } else if(name==='mansur_learning_research_v1'){
+      assert.ok(request.instructions.includes('untrusted data'))
+      yield JSON.stringify({explanations:input.source.map(({id,listItems})=>({evidence:id,
+        interpretation:'В учебном материале оператор определяется по указанной норме.',conditions:'Проверяется учебная карточка.',
+        exceptions:'Только условия, приведённые в источнике.',consequences:'Результат фиксируется в учебном протоколе.',
+        items:(this.omit ? listItems.slice(0,-1) : listItems).map((item,index)=>item+' Учебное пояснение '+(index+1))})),
+        exercise:{scenario:'В учебной компании «Макет» оператор сверяет результат измерения с карточкой.',
+          question:'Какой документ оператор сверяет до приёмки?',answer:'До приёмки оператор работает с контрольной карточкой из сценария.',
+          evidence:[input.source[0].id]}})
+    } else {
+      const findings=input.source.map(({id,listItems})=>({id,supported:true,items:listItems.map(()=>true),conditions:true,exceptions:true,conclusion:true,reason:''}))
+      yield JSON.stringify({findings,questions:input.questions.map(({id})=>({id,answered:true})),practice:true,
+        gap:this.gap && !input.supplement?.length ? [input.source.at(-1)!.id] : []})
+    }
+  }
+}

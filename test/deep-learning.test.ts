@@ -94,7 +94,7 @@ test('four law-shaped modules read substantive articles, omit editorial notes, r
     assert.deepEqual(done.cost,{spent:0,held:0})
     assert.equal(fetches,1)
     for(const module of done.modules){
-      assert.equal(module.review.coverage,'substantive',JSON.stringify(module))
+      assert.equal(module.review.coverage,'structural',JSON.stringify(module))
       assert.equal(module.review.citations,'matched')
       assert.equal(module.review.norms,'grounded')
       assert.equal(module.review.edition,'unconfirmed')

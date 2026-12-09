@@ -66,7 +66,7 @@ export class MasterAgent {
     this.#timeout = timeout
     this.#factory = factory
     this.#academy = academy
-    this.#learning = new ProfessionalLearning(memory)
+    this.#learning = new ProfessionalLearning(memory,models)
   }
 
   #principal(principal: Principal, manage = false) {
@@ -203,6 +203,12 @@ export class MasterAgent {
     const owner=this.#knowledgeOwner(principal)
     if(!taskId(id))throw new CoreError('invalid_request')
     return body ? this.#learning.start(owner,id,body) : this.#learning.list(owner,id)
+  }
+
+  learningQuote(principal: Principal,id: string,body: Record<string,unknown>) {
+    const owner=this.#knowledgeOwner(principal)
+    if(!taskId(id))throw new CoreError('invalid_request')
+    return this.#learning.quote(owner,id,body)
   }
 
   study(principal: Principal,id: string,body?: Record<string,unknown>) {

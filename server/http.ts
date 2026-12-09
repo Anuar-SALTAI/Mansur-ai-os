@@ -232,6 +232,8 @@ export function integrationApi(options: {
     if (url.pathname === API + '/accountability' && method === 'GET') return json(res, 200, options.core().accountability.view(principal))
     if (url.pathname === API + '/accountability' && method === 'POST')
       return json(res, 200, options.core().accountability.manage(principal, await body(req)))
+    const academyMaterial=new RegExp('^'+API+'/agent-academy/materials/('+ID+')/(\\d+)$','u').exec(url.pathname)
+    if(academyMaterial && method==='GET')return json(res,200,options.core().academy.learningMaterial(principal,academyMaterial[1],Number(academyMaterial[2])))
     if (url.pathname === API + '/agent-academy' && method === 'GET') return json(res, 200, options.core().academy.view(principal))
     if (url.pathname === API + '/agent-academy' && method === 'POST')
       return json(res, 200, options.core().academy.manage(principal, await body(req, 64 * 1024)))
@@ -268,6 +270,9 @@ export function integrationApi(options: {
       try { return json(res,201,await options.core().agents.importDocument(principal,mime,name,bytes,controller.signal)) }
       finally { bytes.fill(0); res.off('close',cancel) }
     }
+    const learningQuote=new RegExp('^'+API+'/research-documents/('+ID+')/learning/quote$','u').exec(url.pathname)
+    if(learningQuote && method==='POST')
+      return json(res,200,options.core().agents.learningQuote(principal,learningQuote[1],await body(req)))
     const learningPath=new RegExp('^'+API+'/research-documents/('+ID+')/learning$','u').exec(url.pathname)
     if (learningPath && (method==='GET' || method==='POST'))
       return json(res,method==='POST' ? 202 : 200,options.core().agents.documentLearning(principal,learningPath[1],method==='POST' ? await body(req) : undefined))
