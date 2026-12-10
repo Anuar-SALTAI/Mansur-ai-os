@@ -1,38 +1,29 @@
 import { createHash,randomUUID } from 'node:crypto'
 import type { DocumentInfo } from '../../shared/knowledge.ts'
-import type { LearningEstimate,LearningModel,LearningModule,LearningPlan,LessonEvidence,LessonExercise,LessonExplanation,LessonReview } from '../../shared/learning.ts'
-import type { Usage } from '../../shared/protocol.ts'
-import { array,flag,object,readStructured,string } from '../agents/schema.ts'
+import type { LearningCheckpoint,LearningDiagnostic,LearningEstimate,LearningModel,LearningModule,LearningPhase,LearningPlan,LessonEvidence,LessonExercise,LessonExplanation,LessonReview } from '../../shared/learning.ts'
+import type { ErrorCode,Usage } from '../../shared/protocol.ts'
+import { readStructured,StructuredError,type Schema } from '../agents/schema.ts'
 import type { Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
 import { safeText } from '../factory/passport.ts'
 import type { Memory } from '../memory.ts'
 import { abortable } from '../providers/abortable.ts'
-import { ProviderError,type ModelRequest,type RequestAccounting } from '../providers/model.ts'
+import { isProviderRequestId,ProviderError,type ModelRequest,type RequestAccounting } from '../providers/model.ts'
 import type { ModelRouter } from '../providers/router.ts'
 import { currentTariff,maximumCost,outputTokenLimit,usageCost } from '../tariffs.ts'
 
-const idSchema={type:'integer',minimum:1,maximum:5000} as const
-const planSchema=object({objectives:array(object({id:idSchema,questions:array(string(160,5),2)}),6)})
-const researchSchema=object({
-  explanations:array(object({evidence:idSchema,interpretation:string(420,10),conditions:string(260),exceptions:string(260),
-    consequences:string(260),items:array(string(160,3),40)}),5),
-  exercise:object({scenario:string(520,20),question:string(280,10),answer:string(650,20),evidence:array(idSchema,5)}),
-})
-const reviewSchema=object({
-  findings:array(object({id:idSchema,supported:flag,items:array(flag,40),conditions:flag,exceptions:flag,conclusion:flag,reason:string(210)}),5),
-  questions:array(object({id:idSchema,answered:flag}),6),practice:flag,gap:array(idSchema,5),
-})
+import { learningKeys,planFormat,researchFormat,reviewFormat } from './professional-schema.ts'
 
 const phases={
-  plan:{name:'mansur_learning_plan_v1',schema:planSchema,input:3200,output:1100},
-  research:{name:'mansur_learning_research_v1',schema:researchSchema,input:8400,output:4200},
-  review:{name:'mansur_learning_review_v1',schema:reviewSchema,input:10_000,output:2200},
-}
-type Phase=keyof typeof phases
+  plan:{name:'mansur_learning_plan_v2',input:3200,output:1100},
+  research:{name:'mansur_learning_research_v2',input:8400,output:4200},
+  review:{name:'mansur_learning_review_v2',input:10_000,output:2200},
+} satisfies Record<LearningPhase,{name:string;input:number;output:number}>
+type Location={module:number;batch:number}
+
 type Batch={evidence:LessonEvidence[]}
 type ApprovedRun={id:string;plan:LearningPlan;approved:LearningEstimate}
-const sourceData=(items: LessonEvidence[])=>items.map(({id,quote,listItems})=>({id,text:quote.quote,listItems}))
+const sourceData=(items: LessonEvidence[])=>items.map(({id,quote,listItems})=>({id,key:learningKeys.unit(id),text:quote.quote,listItems}))
 const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value))
 
 export function learningModel(value: unknown): LearningModel {
@@ -94,8 +85,9 @@ export class ProfessionalSession {
     this.memory=memory;this.router=router;this.owner=owner;this.run=run;this.signal=signal;this.check=check
   }
 
-  private async call(phase: Phase,instructions: string,data: unknown) {
-    const {name,schema,input,output}=phases[phase]
+  private async call<T>(phase: LearningPhase,schema: Schema,decode: (text:string)=>T,
+    instructions: string,data: unknown,location?: Location,checkOutput?: (value:T)=>void) {
+    const {name,input,output}=phases[phase]
     const reviewer=phase==='review'
     const model=reviewer ? this.run.approved.reviewer : this.run.approved.researcher
     const expected=reviewer ? this.run.approved.reviewerTariff : this.run.approved.researcherTariff
@@ -109,37 +101,66 @@ export class ProfessionalSession {
       messages:[{role:'user',content:safeText(JSON.stringify(data),40_000)}],structured:{name,schema}}
     this.check()
     const operation=randomUUID(),openedAt=Date.now()
-    const store=this.memory.knowledge.learning, billing=this.memory.billing
+    const store=this.memory.knowledge.learning,billing=this.memory.billing
     const charge=store.reserve(billing,this.owner,this.run.id,operation,{model,tariffVersion:tariff.version,
       maxNanos:maximumCost(tariff,input,output),openedAt},this.check)
     let usage: Usage | undefined
+    let requestId: string | undefined
     let settlement: Settlement='released'
     let completion: Parameters<NonNullable<RequestAccounting['onCompletion']>>[0] | undefined
     let iterator: AsyncIterator<string> | undefined
     let done=false
     let count=0
+    let requestPhase: LearningDiagnostic['request']='input'
+    let failure: Pick<LearningDiagnostic,'code'|'issue'> | undefined
+    const noteId=(id: string)=>{
+      if(!isProviderRequestId(id))return
+      requestId=id
+      billing.noteRequest(charge,id)
+    }
     try {
-      count=await abortable(()=>route.client!.countInput(request),signal)
+      count=await abortable(()=>route.client!.countInput(request,(id)=>{if(isProviderRequestId(id))requestId=id}),signal)
       this.check()
       signal.throwIfAborted()
-      if(!Number.isSafeInteger(count) || count<1 || count>input || outputTokenLimit(tariff,count,output)!==output)throw new CoreError('body_limit')
+      if(!Number.isSafeInteger(count) || count<1 || count>input || outputTokenLimit(tariff,count,output)!==output)
+        throw new StructuredError({path:'$.input_tokens',reason:'value',expected:{type:'integer',min:1,max:input},
+          received:Number.isSafeInteger(count) ? {type:'integer',size:count} : {type:typeof count}},'body_limit')
+      requestPhase='generation'
+      requestId=undefined
       settlement='unconfirmed'
-      iterator=route.client.stream(request,{clientRequestId:charge,onRequestId:(key)=>billing.noteRequest(charge,key),
-        onUsage:(value)=>{usage=value},onCompletion:(value)=>{completion=value}})[Symbol.asyncIterator]()
+      iterator=route.client.stream(request,{clientRequestId:charge,onRequestId:noteId,
+        onUsage:({input,cached,cacheWrite30m,cacheWrite12h,output,reasoning})=>{usage={input,cached,cacheWrite30m,cacheWrite12h,output,reasoning}},
+        onCompletion:({state,reason})=>{completion={state,reason}}})[Symbol.asyncIterator]()
       let text=''
       for(;;){
         const next=await abortable(()=>iterator!.next(),signal)
         if(next.done){done=true;break}
         text+=next.value
-        if(text.length>30_000)throw new CoreError('response_limit')
+        if(text.length>30_000)throw new StructuredError({path:'$',reason:'length',expected:{type:'string',max:30_000},
+          received:{type:'string',size:text.length}},'response_limit')
       }
       this.check()
-      if(completion?.state!=='completed')throw new CoreError('provider_incomplete')
-      if(!usage || usageCost(tariff,usage,count,output)===undefined)throw new CoreError('provider_incomplete')
-      return safeText(text,30_000,0)
+      if(completion?.state!=='completed')throw new StructuredError({path:'$.status',reason:'incomplete'},'provider_incomplete')
+      if(!usage || usageCost(tariff,usage,count,output)===undefined)throw new StructuredError({path:'$.usage',reason:'usage'},'provider_incomplete')
+      const value=decode(safeText(text,30_000,0))
+      checkOutput?.(value)
+      return value
     } catch(error) {
-      if(error instanceof ProviderError && error.rejected)settlement='released'
-      if(signal.aborted && !this.signal.aborted)throw new CoreError('timeout')
+      if(error instanceof ProviderError){
+        if(error.requestId){
+          requestId=error.requestId
+          if(requestPhase==='generation')noteId(error.requestId)
+        }
+        if(error.rejected)settlement='released'
+      }
+      const code:ErrorCode=signal.aborted && !this.signal.aborted ? 'timeout' :
+        error instanceof CoreError || error instanceof ProviderError ? error.code :
+        this.signal.aborted ? 'provider_incomplete' : 'server_error'
+      const issue=error instanceof StructuredError ? error.issue :
+        code==='provider_schema_rejected' ? {path:'$.text.format.schema',reason:'rejected' as const} :
+        completion?.state==='incomplete' ? {path:'$.status',reason:'incomplete' as const} : undefined
+      failure={code,issue}
+      if(code==='timeout')throw new CoreError(code)
       throw error
     } finally {
       if(!done && iterator?.return)void Promise.resolve().then(()=>iterator?.return?.()).catch(()=>{})
@@ -147,65 +168,94 @@ export class ProfessionalSession {
         const costNanos=usageCost(tariff,usage,count,output)
         if(costNanos!==undefined)settlement={costNanos,usage}
       }
-      store.settle(billing,this.run.id,operation,settlement)
+      const diagnostic=failure && {...failure,...location,phase,model,schema:name,request:requestPhase,requestId,completion,
+        usage:typeof settlement==='object' ? settlement.usage : undefined,
+        costNanos:typeof settlement==='object' ? settlement.costNanos : settlement==='released' ? 0 : null}
+      store.settle(billing,this.owner,this.run.id,operation,settlement,diagnostic)
     }
   }
 
   async questions() {
-    const objectives=this.run.plan.objectives.map(({title,scope,aspects},index)=>({id:index+1,title,scope,aspects}))
-    const {objectives:result}=readStructured(planSchema,await this.call('plan','Decompose every supplied objective. Add at most two specific questions per objective about conditions, exceptions, application or consequence. Preserve each objective id.',
-      {locale:this.run.plan.locale,objectives}))
-    if(result.length!==objectives.length || new Set(result.map(({id})=>id)).size!==objectives.length ||
-      result.some(({id})=>!objectives.some((item)=>item.id===id)))throw new CoreError('provider_schema_invalid')
-    return objectives.map(({id,aspects})=>[...new Set([...aspects,...result.find((item)=>item.id===id)!.questions])])
+    const key=learningKeys.objective
+    const objectives=this.run.plan.objectives.map(({title,scope,aspects},index)=>({id:key(index+1),title,scope,aspects}))
+    const format=planFormat(objectives.map((_,index)=>index+1))
+    const {objectives:result}=await this.call('plan',format,(text)=>readStructured(format,text,true),
+      'Use exactly the supplied objective keys. Each key maps to an array containing zero to two new questions. Each question has 5–160 characters. Use an empty array if the supplied questions already cover the objective.',
+      {locale:this.run.plan.locale,objectives},undefined,({objectives:answers})=>{
+        for(const {id} of objectives)for(const [index,text] of answers[id].entries())
+          textLength(text,5,'$.objectives.'+id+'['+index+']')
+      })
+    const questions=objectives.map(({id,aspects})=>[...new Set([...aspects,...result[id]])])
+    this.memory.knowledge.learning.saveQuestions(this.owner,this.run.id,questions)
+    return questions
   }
 
-  async lesson(module: LearningModule,questions: string[],read: (ids: number[])=>LessonEvidence[]) {
+  async lesson(module: LearningModule,moduleNumber: number,questions: string[],read: (ids: number[])=>LessonEvidence[]) {
     const statements:LessonExplanation[]=[],exercises:LessonExercise[]=[],reviews:LessonReview[]=[]
-    const questionData=questions.map((text,index)=>({id:index+1,text}))
+    const questionData=questions.map((text,index)=>({id:learningKeys.question(index+1),text}))
     const answered=new Map<number,number[]>()
     let practice=true
-    for(const {evidence} of lessonBatches(module)){
+    for(const [index,{evidence}] of lessonBatches(module).entries()){
+      const location={module:moduleNumber,batch:index+1}
       const ids=new Set(evidence.map(({id})=>id))
       const common={locale:this.run.plan.locale,goal:module.title,questions:questionData,source:sourceData(evidence)}
-      const study=async (supplement:LessonEvidence[]=[])=>readStructured(researchSchema,await this.call('research',
-        'Explain every source unit independently. Each explanation must cite its exact numeric evidence id. Give a separate substantive summary in order for each list item. Distinguish conditions, exceptions, and consequences. Use empty fields if absent. Give one concrete fictional scenario with a specific question, worked model answer, and exact evidence ids. Do not claim the source says anything that is absent.',
-        {...common,supplement:sourceData(supplement)}))
-      const inspect=async (draft: Awaited<ReturnType<typeof study>>,supplement: LessonEvidence[]=[])=>{
-        const explanationIds=new Set(draft.explanations.map(({evidence})=>evidence))
-        if(explanationIds.size!==ids.size || draft.explanations.length!==ids.size || draft.explanations.some((item)=>!ids.has(item.evidence)) ||
-          !draft.exercise.evidence.length || draft.exercise.evidence.some((id)=>!ids.has(id)))throw new CoreError('provider_schema_invalid')
-        const result=readStructured(reviewSchema,await this.call('review','Independently verify each explanation and each numbered item against the supplied verbatim evidence. A heading or omission is a failure. Verify all applicable preconditions, exceptions and consequences, and whether the worked answer is meaningful and supported. For absent elements, pass only if the draft did not invent them. Return one finding per source id, one boolean per list item in order, and one result per question (false if this batch does not answer it). If more context is necessary, place the current evidence ids in gap. Never waive an omission.',
-          {...common,draft,supplement:sourceData(supplement)}))
-        if(result.findings.length!==ids.size || new Set(result.findings.map(({id})=>id)).size!==ids.size ||
-          result.findings.some(({id})=>!ids.has(id)) || result.gap.some((id)=>!ids.has(id)) ||
-          result.questions.length!==questions.length || new Set(result.questions.map(({id})=>id)).size!==questions.length ||
-          result.questions.some(({id})=>id>questions.length))throw new CoreError('provider_schema_invalid')
-        return result
+      const draftFormat=researchFormat(evidence)
+      const assessmentFormat=reviewFormat(evidence,questions.map((_,i)=>i+1))
+      const study=(supplement:LessonEvidence[]=[])=>this.call('research',draftFormat,(text)=>readStructured(draftFormat,text,true),
+        'Copy each source key to explanations. For each numbered list, give exactly one distinct explanation per item in source order. Short items fit 160 characters. If an item cannot be explained, put an empty string at that position. Use empty fields for absent conditions, exceptions or consequences. Keep each explanation to 420 characters and each condition, exception or consequence to 260. Give one specific fictional scenario, question and worked answer within the declared lengths. Exercise evidence must contain one or more distinct numeric source ids from this batch. Supplement is context only. Do not invent source content.',
+        {...common,supplement:sourceData(supplement)},location,(draft)=>{
+          const references=new Set<number>()
+          for(const [i,id] of draft.exercise.evidence.entries()){
+            if(references.has(id))throw new StructuredError({path:'$.exercise.evidence['+i+']',reason:'duplicate',
+              expected:{type:'integer',max:1},received:{type:'integer',size:2}})
+            references.add(id)
+          }
+          for(const key of ['scenario','question','answer'] as const)
+            textLength(draft.exercise[key],key==='question' ? 10 : 20,'$.exercise.'+key)
+          for(const {id} of evidence){
+            const key=learningKeys.unit(id)
+            textLength(draft.explanations[key].interpretation,10,'$.explanations.'+key+'.interpretation')
+          }
+        })
+      const inspect=(draft: Awaited<ReturnType<typeof study>>,supplement: LessonEvidence[]=[])=>this.call('review',
+        assessmentFormat,(text)=>readStructured(assessmentFormat,text,true),
+        'Use exactly the keys supplied for source findings and questions. For each list item in order, return true only for a distinct, supported explanation. An empty explanation or an omission fails. Verify all applicable preconditions, exceptions and consequences, and whether the worked answer is meaningful and supported. A question is true only if this batch answers it. Set needsContext on a source finding only if more context is necessary. Supplement is context only. Never waive an omission.',
+        {...common,draft,supplement:sourceData(supplement)},location)
+      const normalize=(draft:Awaited<ReturnType<typeof study>>,assessment:Awaited<ReturnType<typeof inspect>>):LearningCheckpoint=>{
+        const explanations=evidence.map(({id})=>({evidence:id,...draft.explanations[learningKeys.unit(id)]}))
+        const review=evidence.map(({id,listItems},position)=>{
+          const {supported,items,conditions,exceptions,conclusion,reason,needsContext}=assessment.findings[learningKeys.unit(id)]
+          const distinct=new Set(explanations[position].items.map((text)=>text.trim().normalize('NFKC').toLowerCase()))
+          return {id,supported:supported && !needsContext,items,entireList:items.every(Boolean) &&
+            [...distinct].every((text)=>Array.from(text).length>=3) && distinct.size===listItems.length,conditions,exceptions,conclusion,reason}
+        })
+        return {...location,explanations,exercise:draft.exercise,review,practice:assessment.practice,
+          passages:evidence.map(({id,quote})=>({id,numbers:[...new Set(quote.segments?.map(({passage})=>passage) ?? [quote.passage])]})),
+          questions:questions.map((_,i)=>({id:i+1,answered:assessment.questions[learningKeys.question(i+1)]}))}
+      }
+      const record=(batch: LearningCheckpoint)=>{
+        this.check()
+        this.memory.knowledge.learning.saveReviewedBatch(this.owner,this.run.id,batch)
+        return batch
       }
       let draft=await study()
       let assessment=await inspect(draft)
-      if(this.#readAgain && assessment.gap.length){
-        const supplement=read(assessment.gap).filter(({id})=>!ids.has(id)).slice(0,2)
+      let batch=record(normalize(draft,assessment))
+      const gap=evidence.filter(({id})=>assessment.findings[learningKeys.unit(id)].needsContext).map(({id})=>id)
+      if(this.#readAgain && gap.length){
+        const supplement=read(gap).filter(({id})=>!ids.has(id)).slice(0,2)
         if(supplement.length && bytes(sourceData(supplement))<=2600){
           this.#readAgain=false
           draft=await study(supplement)
           assessment=await inspect(draft,supplement)
+          batch=record(normalize(draft,assessment))
         }
       }
-      const batchReview=assessment.findings.map(({id,supported,items,conditions,exceptions,conclusion,reason})=>{
-        const expected=evidence.find((unit)=>unit.id===id)!.listItems.length
-        const explanation=draft.explanations.find((item)=>item.evidence===id)!
-        return {id,supported:supported && !assessment.gap.includes(id),items,
-          entireList:items.length===expected &&
-          items.every(Boolean) && explanation.items.length===expected && new Set(explanation.items.map((text)=>text.trim())).size===expected,
-        conditions,exceptions,conclusion,reason}
-      })
-      reviews.push(...batchReview)
-      statements.push(...draft.explanations)
-      exercises.push(draft.exercise)
-      practice &&= assessment.practice
-      if(batchReview.every(passed))for(const {id,answered:yes} of assessment.questions){
+      reviews.push(...batch.review)
+      statements.push(...batch.explanations)
+      exercises.push(batch.exercise)
+      practice &&= batch.practice
+      if(batch.review.every(passed))for(const {id,answered:yes} of batch.questions){
         if(yes)answered.set(id,[...new Set([...(answered.get(id) ?? []),...evidence.map(({quote})=>quote.passage)])])
       }
     }
@@ -216,6 +266,11 @@ export class ProfessionalSession {
     return {...module,professional:{explanations:statements,exercises,review:reviews,reviewer:this.run.approved.reviewer},
       review:{...module.review,coverage,aspects}} satisfies LearningModule
   }
+}
+
+function textLength(text:string,min:number,path:string) {
+  const size=Array.from(text.trim()).length
+  if(size<min)throw new StructuredError({path,reason:'length',expected:{type:'string',min},received:{type:'string',size}})
 }
 
 function passed(review: LessonReview) {

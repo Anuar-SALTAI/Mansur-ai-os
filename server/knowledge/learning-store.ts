@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { learningRunLimit,type EditionCheck,type LearningEstimate,type LearningModule,type LearningPlan,type LearningRun } from '../../shared/learning.ts'
+import { learningRunLimit,type EditionCheck,type LearningCheckpoint,type LearningDiagnostic,type LearningEstimate,type LearningModule,
+  type LearningPlan,type LearningProgress,type LearningRun } from '../../shared/learning.ts'
 import type { ErrorCode } from '../../shared/protocol.ts'
 import type { Billing,Reservation,Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
@@ -17,8 +18,8 @@ export const learningMigration = `
     previous TEXT NOT NULL, program TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(owner_id,study_id,previous)
   );
 `
-type StoredPlan = LearningPlan & { approved?: LearningEstimate; failure?: ErrorCode }
-type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'|'approved'|'failure'> & { plan:string; modules:string; edition:string|null }
+type StoredPlan = LearningPlan & Pick<LearningRun,'approved'|'failure'|'diagnostic'|'progress'>
+type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'|'approved'|'failure'|'diagnostic'|'progress'> & { plan:string; modules:string; edition:string|null }
 const fields = 'id,document_id AS document,fingerprint,state,created,updated,plan,modules,edition'
 
 export class LearningStore {
@@ -37,8 +38,8 @@ export class LearningStore {
   get(owner: string,id: string): LearningRun {
     const row=this.#db.prepare(`SELECT ${fields} FROM research_learning WHERE owner_id=? AND id=?`).get(owner,id) as Row|undefined
     if(!row)throw new CoreError('not_found')
-    const {approved,failure,...plan}=JSON.parse(row.plan) as StoredPlan
-    return { ...row,plan,approved,failure,modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
+    const {approved,failure,diagnostic,progress,...plan}=JSON.parse(row.plan) as StoredPlan
+    return { ...row,plan,approved,failure,diagnostic,progress,modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
       mode:approved ? 'professional' as const : 'local_text_review' as const,cost:approved ? this.cost(owner,id) : {spent:0,held:0} }
   }
 
@@ -67,8 +68,17 @@ export class LearningStore {
     }
   }
 
-  settle(billing: Billing,id: string,operation: string,settlement: Settlement) {
-    billing.finish(id,operation,settlement)
+  settle(billing: Billing,owner: string,id: string,operation: string,settlement: Settlement,diagnostic?: LearningDiagnostic) {
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      billing.finish(id,operation,settlement)
+      if(diagnostic)this.#db.prepare("UPDATE research_learning SET plan=json_set(plan,'$.diagnostic',json(?)) WHERE owner_id=? AND id=?")
+        .run(JSON.stringify(diagnostic),owner,id)
+      this.#db.exec('COMMIT')
+    } catch(error) {
+      this.#db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   list(owner: string,document: string) {
@@ -90,9 +100,26 @@ export class LearningStore {
   checkpoint(owner: string,run: LearningRun,module: LearningModule) {
     const modules=[...run.modules,module]
     const state=modules.length===run.plan.objectives.length ? 'completed' : 'working'
-    const changed=this.#db.prepare(`UPDATE research_learning SET modules=?,state=?,updated=? WHERE owner_id=? AND id=?
+    const changed=this.#db.prepare(`UPDATE research_learning SET modules=?,state=?,updated=?,
+      plan=CASE WHEN json_type(plan,'$.progress')='object' THEN json_set(plan,'$.progress.batches',json('[]')) ELSE plan END WHERE owner_id=? AND id=?
       AND state='working' AND json_array_length(modules)=?`).run(JSON.stringify(modules),state,Date.now(),owner,run.id,run.modules.length)
     if(!changed.changes)throw new CoreError('conflict')
+  }
+
+  private saveProgress(owner: string,id: string,progress: LearningProgress) {
+    if(!this.#db.prepare("UPDATE research_learning SET plan=json_set(plan,'$.progress',json(?)),updated=? WHERE owner_id=? AND id=? AND state='working'")
+      .run(JSON.stringify(progress),Date.now(),owner,id).changes)throw new CoreError('conflict')
+  }
+
+  saveQuestions(owner: string,id: string,questions: string[][]) {
+    this.saveProgress(owner,id,{questions,batches:[]})
+  }
+
+  saveReviewedBatch(owner:string,id:string,batch:LearningCheckpoint) {
+    const run=this.get(owner,id)
+    if(batch.module!==run.modules.length+1)throw new CoreError('conflict')
+    const earlier=run.progress?.batches?.filter((item)=>item.batch!==batch.batch) ?? []
+    this.saveProgress(owner,id,{questions:run.progress?.questions,batches:[...earlier,batch]})
   }
 
   pause(owner: string,id: string,failed=false) {

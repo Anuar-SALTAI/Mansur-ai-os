@@ -1,4 +1,5 @@
-import type { ErrorCode,Locale } from './protocol.ts'
+import type { ProviderCompletion,StructuredIssue } from './agents.ts'
+import type { ErrorCode,Locale,Usage } from './protocol.ts'
 
 export const learningModuleLimit = 6
 export const learningRunLimit = 12
@@ -17,6 +18,18 @@ export type LessonExercise = { scenario: string; question: string; answer: strin
 export type LessonReview = { id: number; supported: boolean; entireList: boolean; items: boolean[];
   conditions: boolean; exceptions: boolean; conclusion: boolean; reason: string }
 export type LearningModel = 'gpt-6-luna' | 'gpt-6.1-terra'
+export type LearningPhase = 'plan' | 'research' | 'review'
+export type LearningDiagnostic = {
+  phase: LearningPhase; model: LearningModel; schema: string; module?: number; batch?: number
+  code: ErrorCode; issue?: StructuredIssue; requestId?: string; request: 'input' | 'generation'
+  completion?: ProviderCompletion; usage?: Usage; costNanos: number | null
+}
+export type LearningCheckpoint = {
+  module: number; batch: number; explanations: LessonExplanation[]; exercise: LessonExercise
+  review: LessonReview[]; questions: { id: number; answered: boolean }[]; practice: boolean
+  passages: {id:number;numbers:number[]}[]
+}
+export type LearningProgress = { questions?: string[][]; batches: LearningCheckpoint[] }
 export type LearningEstimate = { quote: string; maximumNanos: number; availableNanos: number; calls: number;
   researcher: LearningModel; reviewer: LearningModel; researcherTariff: string; reviewerTariff: string }
 export type LearningModule = {
@@ -35,7 +48,7 @@ export type LearningRun = {
   id: string; document: string; fingerprint: string; created: number; updated: number; plan: LearningPlan
   modules: LearningModule[]; state: 'queued' | 'working' | 'paused' | 'completed' | 'failed'; edition?: EditionCheck
   mode: 'local_text_review' | 'professional'; cost: { spent: number; held: number }
-  approved?: LearningEstimate; failure?: ErrorCode
+  approved?: LearningEstimate; failure?: ErrorCode; diagnostic?: LearningDiagnostic; progress?: LearningProgress
 }
 
 const scopeNumber = '\\d{1,3}(?:[-–‑.]\\d{1,3})?'

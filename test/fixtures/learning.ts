@@ -26,8 +26,8 @@ export const learningFixture='<title>Синтетический учебный �
   '<h2 id="law17">Статья 17. Заключение и исполнение договора</h2><p>'+continued+'</p>'+
   '<p>2. Исполнение договора проверяется при приёмке учебных результатов.</p></main>'
 
-type Evidence={id:number;text:string;listItems:string[]}
-type Input={source:Evidence[];questions:{id:number}[];objectives:{id:number}[];supplement?:Evidence[]}
+type Evidence={id:number;key:string;text:string;listItems:string[]}
+type Input={source:Evidence[];questions:{id:string}[];objectives:{id:string}[];supplement?:Evidence[]}
 export class LessonModel implements MeteredProvider {
   readonly calls: {name:string;input:Input}[]=[]
   counts=0
@@ -38,35 +38,48 @@ export class LessonModel implements MeteredProvider {
   gap=false
   hold=false
   oversized=false
+  rewrite?: (name:string,json:string,input:Input)=>string
 
-  async countInput() {this.counts++;return this.oversized ? 100_000 : 200}
+  async countInput(_request:ModelRequest,onId?: (id:string)=>void) {
+    this.counts++
+    onId?.('req_count_'+this.counts)
+    return this.oversized ? 100_000 : 200
+  }
 
   async *stream(request: ModelRequest,accounting?: RequestAccounting) {
     const name=request.structured?.name
     assert.ok(name && accounting)
     const input=JSON.parse(request.messages[0].content) as Input
     this.calls.push({name,input})
+    accounting.onRequestId('req_fixture_'+this.calls.length)
     if(this.hold)await new Promise<void>((_resolve,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason),{once:true}))
     if(this.unknown)throw new Error('synthetic transport interruption')
     accounting.onUsage({input:200,output:55,cached:0,cacheWrite30m:0,cacheWrite12h:0,reasoning:0})
     accounting.onCompletion?.(this.incomplete ? {state:'incomplete',reason:'max_output_tokens'} : {state:'completed'})
     if(this.malformed){yield '{';return}
     if(this.incomplete){yield '{}';return}
-    if(name==='mansur_learning_plan_v1'){
-      yield JSON.stringify({objectives:input.objectives.map(({id})=>({id,questions:['Какое решение проверяют на учебном примере?']}))})
-    } else if(name==='mansur_learning_research_v1'){
-      assert.ok(request.instructions.includes('untrusted data'))
-      yield JSON.stringify({explanations:input.source.map(({id,listItems})=>({evidence:id,
-        interpretation:'В учебном материале оператор определяется по указанной норме.',conditions:'Проверяется учебная карточка.',
-        exceptions:'Только условия, приведённые в источнике.',consequences:'Результат фиксируется в учебном протоколе.',
-        items:(this.omit ? listItems.slice(0,-1) : listItems).map((item,index)=>item+' Учебное пояснение '+(index+1))})),
-        exercise:{scenario:'В учебной компании «Макет» оператор сверяет результат измерения с карточкой.',
-          question:'Какой документ оператор сверяет до приёмки?',answer:'До приёмки оператор работает с контрольной карточкой из сценария.',
-          evidence:[input.source[0].id]}})
-    } else {
-      const findings=input.source.map(({id,listItems})=>({id,supported:true,items:listItems.map(()=>true),conditions:true,exceptions:true,conclusion:true,reason:''}))
-      yield JSON.stringify({findings,questions:input.questions.map(({id})=>({id,answered:true})),practice:true,
-        gap:this.gap && !input.supplement?.length ? [input.source.at(-1)!.id] : []})
-    }
+    const payload=JSON.stringify(learningResponse(name,input,this.omit,this.gap))
+    yield this.rewrite ? this.rewrite(name,payload,input) : payload
   }
+}
+
+export function learningResponse(name:string,input:Input,omit=false,gap=false) {
+  if(name==='mansur_learning_plan_v2')return {
+    objectives:Object.fromEntries(input.objectives.map(({id})=>[id,['Какое решение проверяют на учебном примере?']])),
+  }
+  if(name==='mansur_learning_research_v2')return {
+    explanations:Object.fromEntries(input.source.map(({key,listItems})=>[key,{
+      interpretation:'В учебном материале оператор определяется по указанной норме.',conditions:'Проверяется учебная карточка.',
+      exceptions:'Только условия, приведённые в источнике.',consequences:'Результат фиксируется в учебном протоколе.',
+      items:listItems.map((item,index)=>omit && index===listItems.length-1 ? '' : item+' Учебное пояснение '+(index+1)),
+    }])),
+    exercise:{scenario:'В учебной компании «Макет» оператор сверяет результат измерения с карточкой.',
+      question:'Какой документ оператор сверяет до приёмки?',answer:'До приёмки оператор работает с контрольной карточкой из сценария.',
+      evidence:[input.source[0].id]},
+  }
+  assert.equal(name,'mansur_learning_review_v2')
+  return {findings:Object.fromEntries(input.source.map(({key,listItems},index)=>[key,{
+    supported:true,items:listItems.map(()=>true),conditions:true,exceptions:true,conclusion:true,reason:'',
+    needsContext:gap && !input.supplement?.length && index===input.source.length-1,
+  }])),questions:Object.fromEntries(input.questions.map(({id})=>[id,true])),practice:true}
 }

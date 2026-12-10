@@ -115,8 +115,17 @@ try {
   await startPaid.click()
   await modules.getByText('Статья 1. Условия проверки · Содержательное покрытие').click()
   await modules.getByText('Вопрос и эталонный ответ').waitFor()
-  assert.deepEqual(luna.calls.map(({name})=>name),['mansur_learning_plan_v1','mansur_learning_research_v1'])
-  assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v1'])
+  assert.deepEqual(luna.calls.map(({name})=>name),['mansur_learning_plan_v2','mansur_learning_research_v2'])
+  assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v2'])
+  luna.rewrite=(name,json)=>name==='mansur_learning_plan_v2' ? '{"objectives":{"o99":[]}}' : json
+  await modules.getByRole('button',{name:'Рассчитать предельную стоимость'}).click()
+  await modules.getByLabel(/Разрешаю передать OpenAI/u).check()
+  await startPaid.click()
+  await modules.getByRole('alert').filter({hasText:'Структура ответа не соответствует схеме этапа.'}).waitFor()
+  await modules.getByText('Диагностика этапа',{exact:true}).click()
+  await modules.getByText('$.objectives.o1',{exact:true}).waitFor()
+  await modules.getByText(/Идентификатор запроса.*req_fixture_3/u).waitFor()
+  assert.equal(terra.calls.length,1)
   await library.getByLabel('Документ HTML, TXT или PDF').setInputFiles({name:'local-guide.txt',mimeType:'text/plain',
     buffer:Buffer.from('Chapter 2. Camera calibration\nA local camera manual for browser testing.')})
   await button('Импортировать локально').click()
@@ -129,7 +138,7 @@ try {
   assert.deepEqual(calls,[source,alternate])
   assert.deepEqual(external,[])
   assert.deepEqual(faults,[])
-  console.log('Chromium 1366×768: fallback, indexed article, local learning, Academy draft, opt-in estimate and independent stubbed review, TXT import, Russian/Kazakh interface.')
+  console.log('Chromium 1366×768: fallback, indexed article, local learning, Academy draft, opt-in estimate and independent stubbed review, safe schema diagnostics, TXT import, Russian/Kazakh interface.')
 } finally {
   await browser?.close()
   await core.stop()

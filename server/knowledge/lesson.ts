@@ -4,6 +4,9 @@ import type { Locale } from '../../shared/protocol.ts'
 import { aspectRanks, classify, isLocatorHeading, semanticRank } from './meaning.ts'
 import { reconstruct } from './structure.ts'
 
+const asksForList=/(?:перечисл|перечень|перечня|список|списка|атал(?:ған|ады)|тізім)/iu
+const inlineList=/(?::\s*)([^:\n]+(?:,\s+|\s+(?:и|және)\s+)[^:\n]+)$/iu
+
 function auditScope(part: Passage,objective: LearningObjective) {
   if(!objective.scope)return true
   if(part.heading && classify(part.heading)==='editorial')return false
@@ -24,13 +27,21 @@ export function researchLesson(source: DocumentInfo,objective: LearningObjective
   const relevant=objective.scope ? evidence :
     evidence.filter(({quote})=>rank(quote.quote)>=3 || scores.some((score)=>score(quote.quote)>=3))
   const references=relevant.filter(({complete})=>complete).map(({quote})=>quote)
+  const contiguous=parts.every((part,index)=>!index || part.number===parts[index-1].number+1)
+  const complete=verified && (!objective.scope || contiguous) && source.coverage==='extracted' && relevant.every(({complete})=>complete)
   const status=objective.aspects.map((question,index)=>{
-    const matches=references.filter(({quote})=>scores[index](quote)>=3)
+    const topic=semanticRank(question)
+    // Enumeration questions often share their only subject with a neighbouring
+    // question. The complete list and its own lead-in supply the missing signal.
+    const matches=asksForList.test(question) && objective.scope
+      ? (complete ? relevant.filter((item)=>{
+          const lead=item.quote.segments?.[0].quote ?? ''
+          return topic(lead.split(':')[0])>=3 && (item.listItems.length>0 || inlineList.test(lead))
+        }).map(({quote})=>quote) : [])
+      : references.filter(({quote})=>scores[index](quote)>=3)
     const passages=[...new Set(matches.flatMap(({segments})=>segments?.map(({passage})=>passage) ?? []))]
     return {question,status:matches.length ? 'supported' as const : 'missing' as const,passages}
   })
-  const contiguous=parts.every((part,index)=>!index || part.number===parts[index-1].number+1)
-  const complete=verified && (!objective.scope || contiguous) && source.coverage==='extracted' && relevant.every(({complete})=>complete)
   const coverage=!relevant.length ? 'missing' : objective.scope && complete && status.every(({status})=>status==='supported') ? 'structural' : 'partial'
   const kk=locale==='kk'
   const example=references.find(({kind})=>kind==='exception' || kind==='restriction') ?? references.find(({kind})=>kind==='requirement') ?? references[0]

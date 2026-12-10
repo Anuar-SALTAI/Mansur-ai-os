@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { remoteDefaults } from '../shared/remote.ts'
 import { MansurCore } from '../server/core.ts'
 import { extractDocument } from '../server/knowledge/extract.ts'
 import { reconstruct,verifyCitation } from '../server/knowledge/structure.ts'
+import { OpenAIProvider } from '../server/providers/openai.ts'
 import { MockProvider } from '../server/providers/mock.ts'
 import { ModelRouter } from '../server/providers/router.ts'
-import { finalRule,learningFixture,learningOrigin,LessonModel } from './fixtures/learning.ts'
-import { TestMemory } from './fixtures/resources.ts'
+import { finalRule,learningFixture,learningOrigin,learningResponse,LessonModel } from './fixtures/learning.ts'
+import { tempDirectory,TestMemory } from './fixtures/resources.ts'
 
 const owner={userId:'local-owner',channel:'local-web',deviceId:'loopback'} as const
 const researcher='gpt-6-luna',reviewer='gpt-6.1-terra'
@@ -211,4 +213,211 @@ test('the reviewer can trigger one bounded re-read of neighbouring indexed units
     assert.equal(done.modules[0].review.coverage,'partial')
     assert.equal(done.modules[0].professional?.explanations.length,7)
   } finally {await core.stop()}
+})
+
+test('Kazakh article 10 counts five complete entries even when two questions share the topic word',async()=>{
+  using db=new TestMemory(':memory:')
+  const methods='<p>1. Сатып алу мынадай тәсілдермен жүзеге асырылады:</p>'+
+    '<p>1) оқу конкурсы;</p><p>2) оқу аукционы;</p><p>3) оқу каталогы;</p>'+
+    '<p>4) оқу бағаларын сұрату;</p><p>5) оқу тексерісі.</p>'+
+    '<p>2. Тапсырыс беруші тәсілді таңдайды және карточкадағы шарт бойынша қолданады.</p>'
+  const base='<title>Синтетикалық жаттығу</title><main><h2>10-бап. Мемлекеттік сатып алу тәсілдері</h2>'
+  const {core,document}=await open(db,base+methods+'</main>',learningOrigin)
+  try{
+    const done=await finish(core,launch(core,document.id,{...plan,locale:'kk'}).id)
+    const module=done.modules[0]
+    assert.equal(module.evidence?.find(({listItems})=>listItems.length)?.listItems.length,5)
+    assert.equal(module.review.aspects[0].status,'supported')
+    assert.ok(module.review.aspects[0].passages.length)
+    const broken=await extractDocument({text:base+methods.replace('<p>3) оқу каталогы;</p>','')+'</main>',mime:'text/html',url:learningOrigin},signal)
+    const other=db.knowledge.save(owner.userId,broken,'').document
+    const partial=await finish(core,launch(core,other.id,{...plan,locale:'kk'}).id)
+    assert.equal(partial.modules[0].review.aspects[0].status,'missing')
+    assert.equal(partial.modules[0].review.coverage,'partial')
+  }finally{await core.stop()}
+})
+
+test('nested list numbering closes inner sequences and recognizes inserted amendments without hiding gaps',async()=>{
+  using db=new TestMemory(':memory:')
+  const html='<title>Учебный макет</title><main><h2>Статья 7. Ограничения участия</h2>'+
+    '<p>1. Участник не вправе участвовать в следующих случаях:</p>'+
+    '<p>1) проверяемый участник подпадает под такие условия:</p>'+
+    '<p>1) совпадает маркировка;</p><p>2) совпадает номер карты.</p>'+
+    '<p>2) участник заполнил журнал;</p><p>2‑1) участник относится к вставному пункту;</p>'+
+    '<p>3) действует запрет на участие.</p>'+
+    '<p>2. Ограничение не распространяется на исключения по учебной карточке.</p>'+
+    '<h2>Статья 11. Квалификационные требования</h2>'+
+    '<p>1. Установлены следующие квалификационные требования:</p>'+
+    '<p>1) предоставить подтверждение, если действуют следующие условия:</p>'+
+    '<p>а) карточка действительна;</p><p>б) номер подтверждения совпадает.</p>'+
+    '<p>2) представить учебную справку.</p><p>2. Соответствие подтверждается проверкой документа.</p></main>'
+  const {core,document}=await open(db,html,learningOrigin)
+  try {
+    const done=await finish(core,launch(core,document.id,plan).id)
+    const [,article7,article11]=done.modules
+    assert.deepEqual(article7.evidence?.[0].listItems,['1)','1)','2)','2)','2‑1)','3)'])
+    assert.deepEqual(article11.evidence?.[0].listItems,['1)','а)','б)','2)'])
+    assert.ok(article7.structureComplete && article11.structureComplete)
+    const broken=html.replace('2) совпадает номер карты.','3) совпадает номер карты.')
+      .replace('б) номер подтверждения совпадает.','в) номер подтверждения совпадает.')
+    const partial=await extractDocument({text:broken,mime:'text/html',url:learningOrigin},signal)
+    const other=db.knowledge.save(owner.userId,partial,'').document
+    const rejected=await finish(core,launch(core,other.id,plan).id)
+    assert.equal(rejected.modules[1].structureComplete,false)
+    assert.equal(rejected.modules[1].review.coverage,'partial')
+    assert.equal(rejected.modules[2].structureComplete,false)
+  }finally{await core.stop()}
+})
+
+test('invalid structured responses expose only safe field diagnostics and settle each charged stage once',async()=>{
+  const cases=[
+    {phase:'plan',issue:'required',path:'$.objectives.o4',change:()=>JSON.stringify({objectives:{o1:[],o2:[],o3:[],o99:[]}})},
+    {phase:'plan',issue:'count',path:'$.objectives.o1',change:()=>JSON.stringify({objectives:{
+      o1:['Қандай талап тексеріледі?','Қай жерден қараймыз?','Қандай ерекшелік бар?'],o2:[],o3:[],o4:[],
+    }})},
+    {phase:'research',issue:'identifier',path:'$.exercise.evidence[0]',change:(json:string)=>json.replace(/"evidence":\[\d+\]/u,'"evidence":[107]')},
+    {phase:'research',issue:'duplicate',path:'$.exercise.evidence[1]',change:(json:string)=>json.replace(/"evidence":\[(\d+)\]/u,'"evidence":[$1,$1]')},
+    {phase:'research',issue:'length',path:'$.explanations.u1.interpretation',change:(json:string)=>json.replace(
+      /"interpretation":"[^"]+"/u,'"interpretation":"'+('Ә'.repeat(421))+'"')},
+    {phase:'research',issue:'count',path:'$.explanations.u1.items',change:(json:string)=>json.replace(/"items":\[[^\]]+\]/u,'"items":[]')},
+    {phase:'review',issue:'type',path:'$.questions.q1',change:(json:string)=>json.replace('"q1":true','"q1":"true"')},
+    {phase:'review',issue:'duplicate',path:'$.questions.q1',change:(json:string)=>json.replace('"q1":true','"q1":false,"q\\u0031":true')},
+    {phase:'review',issue:'extra',path:'$.findings',change:(json:string)=>json.replace('"findings":{','"findings":{"Личная пометка оператора":"Пробный текст",')},
+    {phase:'review',issue:'count',path:'$.findings.u1.items',change:(json:string)=>json.replace(/"items":\[/u,'"items":[false,')},
+  ] as const
+  for(const scenario of cases){
+    using db=new TestMemory(':memory:')
+    db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+    const {core,document,luna,terra}=await open(db,learningFixture,learningOrigin)
+    const selected=scenario.phase==='review' ? terra : luna
+    selected.rewrite=(name,json)=>name===('mansur_learning_'+scenario.phase+'_v2') ? scenario.change(json) : json
+    try{
+      const quote=core.agents.learningQuote(owner,document.id,settings)
+      const done=await finish(core,launch(core,document.id,accepted(quote)).id)
+      assert.equal(done.failure,'provider_schema_invalid',JSON.stringify(done.diagnostic))
+      assert.equal(done.diagnostic?.phase,scenario.phase)
+      assert.equal(done.diagnostic?.model,scenario.phase==='review' ? reviewer : researcher)
+      assert.equal(done.diagnostic?.schema,'mansur_learning_'+scenario.phase+'_v2')
+      assert.equal(done.diagnostic?.issue?.reason,scenario.issue)
+      assert.equal(done.diagnostic?.issue?.path,scenario.path)
+      assert.match(done.diagnostic?.requestId ?? '',/^req_fixture_/u)
+      assert.equal(done.diagnostic?.usage?.output,55)
+      assert.ok((done.diagnostic?.costNanos ?? 0)>0)
+      assert.equal(done.cost.held,0)
+      assert.equal(done.cost.spent,db.billing.report(owner.userId).month.costNanos)
+      assert.equal(done.modules.length,0)
+      assert.ok(!JSON.stringify(done.diagnostic).includes('Личная пометка оператора'))
+      assert.equal(launch(core,document.id,accepted(quote)).id,done.id)
+      assert.equal(luna.calls.length+terra.calls.length,{plan:1,research:2,review:3}[scenario.phase])
+    }finally{await core.stop()}
+  }
+})
+
+test('an approved plan, completed modules and reviewed batches survive a later SQLite checkpoint failure and restart',async()=>{
+  using dir=tempDirectory('mansur-learning-stability-')
+  const path=join(dir.path,'learning.sqlite')
+  const html='<title>Учебное пособие</title><main><h2>Глава 1. Проверка</h2>'+
+    '<p>1. Проверка датчика выполняется на учебной шкале.</p><h2>Глава 2. Калибровка</h2>'+
+    Array.from({length:7},(_,i)=>'<p>'+(i+1)+'. Калибровка датчика выполняется на проверочной шкале '+(i+1)+'.</p>').join('')+'</main>'
+  let id='',evidenceRequestCount=0
+  {
+    using db=new TestMemory(path)
+    db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+    const {core,document,luna}=await open(db,html,learningOrigin)
+    luna.rewrite=(name,json)=>{
+      if(name==='mansur_learning_research_v2' && ++evidenceRequestCount===3)return '{"explanations":{}}'
+      return json
+    }
+    try{
+      const custom={...settings,preset:false,goal:'Глава 1. Проверка датчика\nГлава 2. Калибровка датчика'}
+      const quote=core.agents.learningQuote(owner,document.id,custom)
+      const done=await finish(core,launch(core,document.id,{...accepted(quote),...custom}).id)
+      id=done.id
+      assert.equal(done.failure,'provider_schema_invalid')
+      assert.equal(done.diagnostic?.module,2)
+      assert.equal(done.diagnostic?.batch,2)
+      assert.equal(done.modules.length,1)
+      assert.equal(done.progress?.questions?.length,2)
+      assert.equal(done.progress?.batches.length,1)
+      assert.equal(done.progress?.batches[0].module,2)
+      assert.equal(done.progress?.batches[0].explanations.length,5)
+      assert.equal(done.cost.held,0)
+    }finally{await core.stop()}
+  }
+  {
+    using db=new TestMemory(path)
+    db.recoverInterrupted()
+    const {core,luna,terra}=await open(db)
+    try{
+      const prior=core.agents.study(owner,id)
+      assert.equal(prior.state,'failed')
+      assert.equal(prior.modules.length,1)
+      assert.equal(prior.progress?.batches[0].explanations.length,5)
+      assert.equal(prior.diagnostic?.requestId,'req_fixture_4')
+      assert.equal(prior.cost.spent,db.billing.report(owner.userId).month.costNanos)
+      assert.throws(()=>core.agents.study(owner,id,{confirmed:true,action:'resume'}),{code:'conflict'})
+      assert.equal(luna.calls.length+terra.calls.length,0)
+    }finally{await core.stop()}
+  }
+})
+
+test('Responses API transport handles bounded format repair, schema rejection and incomplete output without retry',async()=>{
+  using db=new TestMemory(':memory:')
+  db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+  const calls:string[]=[]
+  const schemas=new Map<string,unknown>()
+  let rejectSchema=true
+  const fetchFixture:typeof fetch=async (url,options)=>{
+    const req=JSON.parse(String(options?.body))
+    const {name,schema,strict}=req.text.format
+    const endpoint=new URL(String(url)).pathname
+    assert.equal(strict,true)
+    calls.push(req.model+' '+endpoint+' '+name)
+    const headers={'x-request-id':'req_responses_'+calls.length}
+    if(endpoint.endsWith('/input_tokens')){
+      schemas.set(name,schema)
+      return Response.json({input_tokens:200},{headers})
+    }
+    assert.deepEqual(schema,schemas.get(name))
+    assert.equal(req.stream,false)
+    assert.equal(req.store,false)
+    const message=JSON.parse(req.input[0].content)
+    if(name==='mansur_learning_review_v2' && rejectSchema)return Response.json({error:{code:'invalid_json_schema',param:'text.format.schema',
+      message:'PRIVATE diagnostic content from provider'}},{status:400,headers})
+    const incomplete=name==='mansur_learning_review_v2'
+    const text=name==='mansur_learning_plan_v2' ? '\uFEFF```json\n{"objectives":{"o1":["Қандай тәсіл берілген?",],"o2":[],"o3":[],"o4":[],},}\n```' :
+      JSON.stringify(learningResponse(name,message))
+    return Response.json({status:incomplete ? 'incomplete' : 'completed',incomplete_details:incomplete ? {reason:'max_output_tokens'} : null,
+      model:req.model,service_tier:'default',output:[{type:'message',content:[{type:'output_text',text}]}],
+      usage:{input_tokens:200,output_tokens:71,total_tokens:271,input_tokens_details:{cached_tokens:0},output_tokens_details:{reasoning_tokens:3}}},{headers})
+  }
+  const core=new MansurCore(db,new ModelRouter(new MockProvider(),[
+    {id:researcher,provider:'openai',client:new OpenAIProvider('synthetic-test-value',researcher,fetchFixture)},
+    {id:reviewer,provider:'openai',client:new OpenAIProvider('synthetic-test-value',reviewer,fetchFixture)},
+  ]))
+  const {document}=db.knowledge.save(owner.userId,await extractDocument({text:learningFixture,mime:'text/html',url:learningOrigin},signal),'')
+  try{
+    const quote=core.agents.learningQuote(owner,document.id,settings)
+    assert.equal(calls.length,0)
+    const done=await finish(core,launch(core,document.id,accepted(quote)).id)
+    assert.equal(done.failure,'provider_schema_rejected',JSON.stringify(done.diagnostic))
+    assert.equal(done.diagnostic?.requestId,'req_responses_6')
+    assert.equal(done.diagnostic?.issue?.path,'$.text.format.schema')
+    assert.equal(done.diagnostic?.costNanos,0)
+    assert.equal(done.cost.held,0)
+    assert.ok(done.cost.spent>0)
+    assert.equal(done.progress?.questions?.[0].at(-1),'Қандай тәсіл берілген?')
+    assert.equal(calls.length,6)
+    assert.ok(!JSON.stringify(done.diagnostic).includes('PRIVATE diagnostic'))
+    rejectSchema=false
+    const newQuote=core.agents.learningQuote(owner,document.id,settings)
+    const second=await finish(core,launch(core,document.id,accepted(newQuote)).id)
+    assert.equal(second.failure,'output_token_limit')
+    assert.equal(second.diagnostic?.requestId,'req_responses_12')
+    assert.equal(second.diagnostic?.completion?.reason,'max_output_tokens')
+    assert.equal(second.diagnostic?.usage?.reasoning,3)
+    assert.ok((second.diagnostic?.costNanos ?? 0)>0)
+    assert.equal(second.cost.held,0)
+    assert.equal(calls.length,12)
+  }finally{await core.stop()}
 })

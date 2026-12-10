@@ -100,9 +100,11 @@ export class OpenAIProvider implements MeteredProvider {
       prompt_cache_options: { ttl: '30m' as const }, max_output_tokens: request.maxOutputTokens }
   }
 
-  async countInput(request: ModelRequest) {
+  async countInput(request: ModelRequest,onRequestId?: (id: string)=>void) {
     try {
-      const count = await this.#client.responses.inputTokens.count(this.#input(request), { signal: request.signal })
+      const {data:count,request_id}=await this.#client.responses.inputTokens
+        .count(this.#input(request),{signal:request.signal}).withResponse()
+      if(request_id)onRequestId?.(request_id)
       return count.input_tokens
     } catch (error) {
       return upstreamError(error)

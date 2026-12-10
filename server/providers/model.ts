@@ -25,7 +25,7 @@ export interface ModelProvider {
 }
 
 export interface MeteredProvider extends ModelProvider {
-  countInput(request: ModelRequest): Promise<number>
+  countInput(request: ModelRequest,onRequestId?: (id: string)=>void): Promise<number>
 }
 
 export class ProviderError extends Error {

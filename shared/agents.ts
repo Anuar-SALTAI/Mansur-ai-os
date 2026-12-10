@@ -63,3 +63,9 @@ export const defaultAgentPreferences: AgentPreferences = {
   allowTerra: false, autoCloud: false, autoWeb: false, budgetCents: 0,
 }
 export type AgentTurnProgress = { phase?: AgentPhase; role?: AgentRole; cost: AgentCost; error?: ErrorCode }
+export type StructuredIssue = {
+  path: string
+  reason: 'empty' | 'json' | 'type' | 'required' | 'extra' | 'length' | 'count' | 'value' | 'identifier' | 'duplicate' | 'rejected' | 'incomplete' | 'usage'
+  expected?: { type: string; min?: number; max?: number }
+  received?: { type: string; size?: number }
+}

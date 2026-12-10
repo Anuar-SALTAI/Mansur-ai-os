@@ -1,11 +1,12 @@
-import type { AgentPhase } from '../../shared/agents.ts'
+import type { AgentPhase, StructuredIssue } from '../../shared/agents.ts'
+import type { ErrorCode } from '../../shared/protocol.ts'
 import { CoreError } from '../errors.ts'
 
-type Schema =
+export type Schema =
   | { type: 'string'; minLength?: number; maxLength: number }
   | { type: 'boolean' | 'null' }
-  | { type: 'integer' | 'number'; minimum: number; maximum: number }
-  | { type: 'array'; items: Schema; maxItems: number }
+  | { type: 'integer' | 'number'; minimum?: number; maximum?: number; enum?: readonly number[] }
+  | { type: 'array'; items: Schema; minItems?: number; maxItems: number }
   | { type: 'object'; properties: Record<string, Schema>; required: readonly string[]; additionalProperties: false }
   | { anyOf: readonly Schema[] }
 
@@ -26,7 +27,8 @@ const optionalText = (maxLength: number) => ({ anyOf: [string(maxLength), { type
 const nullable = <S extends Schema>(schema: S) => ({ anyOf: [schema, { type: 'null' }] as const })
 export const flag = { type: 'boolean' } as const
 const integer = (minimum: number, maximum: number) => ({ type: 'integer' as const, minimum, maximum })
-export const array = <I extends Schema>(items: I, maxItems: number) => ({ type: 'array' as const, items, maxItems })
+export const array = <I extends Schema>(items: I, maxItems: number, minItems?: number) =>
+  ({ type: 'array' as const, items, maxItems, ...(minItems===undefined ? {} : {minItems}) })
 const claimId = integer(1, 1024)
 const claims = object({ claims: array(object({ id: claimId, quote: string(320, 12) }), 8) })
 const schemas = {
@@ -51,37 +53,108 @@ export function stageFormat(phase: AgentPhase) {
   return { name: 'mansur_' + phase + (phase === 'review' ? '_v2' : '_v1'), schema: schemas[phase] }
 }
 
-function matches(schema: Schema, value: unknown): boolean {
-  if ('anyOf' in schema) return schema.anyOf.some((choice) => matches(choice, value))
-  switch (schema.type) {
-    case 'boolean': return typeof value === 'boolean'
-    case 'null': return value === null
-    case 'number': return typeof value === 'number' && Number.isFinite(value) && value >= schema.minimum && value <= schema.maximum
-    case 'integer': return typeof value === 'number' && Number.isSafeInteger(value) && value >= schema.minimum && value <= schema.maximum
-    case 'string': {
-      if (typeof value !== 'string') return false
-      const length = Array.from(value).length
-      return length >= (schema.minLength ?? 0) && length <= schema.maxLength
+export class StructuredError extends CoreError {
+  readonly issue: StructuredIssue
+  constructor(issue: StructuredIssue,code: ErrorCode='provider_schema_invalid') {
+    super(code)
+    this.issue=issue
+  }
+}
+
+function describe(value: unknown) {
+  if(value===null)return {type:'null'}
+  if(Array.isArray(value))return {type:'array',size:value.length}
+  if(typeof value==='object')return {type:'object',size:Object.keys(value).length}
+  if(typeof value==='string')return {type:'string',size:Array.from(value).length}
+  if(typeof value==='number' && Number.isSafeInteger(value))return {type:'integer'}
+  return {type:typeof value}
+}
+
+function mismatch(schema: Schema,value: unknown,path='$'): StructuredIssue | undefined {
+  const received=describe(value)
+  if('anyOf' in schema){
+    const alternatives=schema.anyOf.map((choice)=>mismatch(choice,value,path))
+    if(alternatives.includes(undefined))return
+    return alternatives.find((item)=>item?.reason!=='type') ??
+      {path,reason:'type',expected:{type:schema.anyOf.map((entry)=>'type' in entry ? entry.type : 'union').join(' | ')},received}
+  }
+  const expected={type:schema.type}
+  if(received.type!==schema.type && !(schema.type==='number' && received.type==='integer'))return {path,reason:'type',expected,received}
+  if(schema.type==='number' || schema.type==='integer'){
+    if(schema.enum && !schema.enum.includes(value as number))return {path,reason:'identifier',expected,received}
+    if(!Number.isFinite(value) || (value as number)<(schema.minimum ?? -Infinity) || (value as number)>(schema.maximum ?? Infinity))
+      return {path,reason:'value',expected:{...expected,min:schema.minimum,max:schema.maximum},received}
+  }
+  if(schema.type==='string' && (received.size!<(schema.minLength ?? 0) || received.size!>schema.maxLength))
+    return {path,reason:'length',expected:{...expected,min:schema.minLength ?? 0,max:schema.maxLength},received}
+  if(schema.type==='array'){
+    const items=value as unknown[]
+    if(items.length<(schema.minItems ?? 0) || items.length>schema.maxItems)
+      return {path,reason:'count',expected:{...expected,min:schema.minItems ?? 0,max:schema.maxItems},received}
+    for(const [index,item] of items.entries()){
+      const issue=mismatch(schema.items,item,path+'['+index+']')
+      if(issue)return issue
     }
-    case 'array': return Array.isArray(value) && value.length <= schema.maxItems && value.every((item) => matches(schema.items, item))
-    case 'object': {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-      const record = value as Record<string, unknown>
-      return Object.keys(record).length === schema.required.length &&
-        schema.required.every((key) => Object.hasOwn(record, key) && matches(schema.properties[key], record[key]))
+  }
+  if(schema.type==='object'){
+    const record=value as Record<string,unknown>
+    const size=Object.keys(record).length
+    const dimensions={...expected,min:schema.required.length,max:schema.required.length}
+    const missing=schema.required.find((key)=>!Object.hasOwn(record,key))
+    if(missing!==undefined)return {path:path+'.'+missing,reason:'required',expected:{type:'type' in schema.properties[missing] ? schema.properties[missing].type : 'union'},received:{type:'missing'}}
+    // The name of an unknown property can contain document text or a secret.
+    if(size!==schema.required.length)return {path,reason:'extra',expected:dimensions,received}
+    for(const key of schema.required){
+      const issue=mismatch(schema.properties[key],record[key],path+'.'+key)
+      if(issue)return issue
     }
   }
 }
 
-export function readStructured<S extends Schema>(schema: S, text: string): Value<S> {
-  const trimmed = text.trim()
-  if (!trimmed) throw new CoreError('provider_empty')
-  // Accept only a single enclosing Markdown fence. Repair adds no provider calls
-  // and never extracts a substring from a partial response or explanatory prose.
-  const payload = /^```(?:json)?[^\S\r\n]*\r?\n([\s\S]+?)\r?\n```$/iu.exec(trimmed)?.[1] ?? trimmed
-  let value: unknown
-  try { value = JSON.parse(payload) } catch { throw new CoreError('provider_json_invalid') }
-  if (!matches(schema, value)) throw new CoreError('provider_schema_invalid')
+type JsonFrame={kind:'['|'{';schema?:Schema;path:string;index:number;keys:Set<string>;key?:string}
+
+// JSON.parse discards all but the last value of a duplicate member. Scan only
+// syntactically valid JSON, and report paths built from the expected schema.
+function rejectDuplicates(payload: string,schema: Schema) {
+  const frames: JsonFrame[]=[]
+  const tokens=payload.match(/"(?:[^"\\]|\\[\s\S])*"|[{},:[\]]/gu) ?? []
+  for(const [index,token] of tokens.entries()){
+    const parent=frames.at(-1)
+    if(token==='{' || token==='['){
+      const key=parent?.key
+      const known=parent?.schema && 'type' in parent.schema ? parent.schema : undefined
+      const member=known?.type==='object' && key!==undefined && Object.hasOwn(known.properties,key) ? key : undefined
+      frames.push({kind:token,keys:new Set(),index:0,
+        schema:!parent ? schema : known?.type==='array' ? known.items : known?.type==='object' && member ? known.properties[member] : undefined,
+        path:!parent ? '$' : parent.kind==='[' ? parent.path+'['+parent.index+']' : parent.path+(member ? '.'+member : '')})
+    } else if(token==='}' || token===']')frames.pop()
+    else if(token===',' && parent?.kind==='[')parent.index++
+    else if(token.startsWith('"') && tokens[index+1]===':' && parent?.kind==='{'){
+      const key=JSON.parse(token) as string
+      const known=parent.schema && 'type' in parent.schema && parent.schema.type==='object' && Object.hasOwn(parent.schema.properties,key)
+      if(parent.keys.has(key))throw new StructuredError({path:parent.path+(known ? '.'+key : ''),reason:'duplicate',
+        expected:{type:'member',min:1,max:1},received:{type:'member',size:2}})
+      parent.keys.add(key)
+      parent.key=key
+    }
+  }
+}
+
+export function readStructured<S extends Schema>(schema: S,text: string,repairDelimiters=false): Value<S> {
+  const trimmed=text.trim()
+  if(!trimmed)throw new StructuredError({path:'$',reason:'empty',expected:{type:'object'},received:{type:'empty'}},'provider_empty')
+  const enclosed=/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]+?)\r?\n```$/iu.exec(trimmed)?.[1] ?? trimmed
+  // The sole extra repair is a trailing delimiter immediately after a value.
+  // Quoted text, identifiers, and missing fields are never modified.
+  const payload=repairDelimiters ? enclosed.replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/gu,(token,offset:number)=>
+    token.startsWith(',') && !/[{[,:]\s*$/u.test(enclosed.slice(0,offset)) ? '' : token) : enclosed
+  let value:unknown
+  try{value=JSON.parse(payload)}catch{
+    throw new StructuredError({path:'$',reason:'json',expected:{type:'json'},received:{type:'invalid'}},'provider_json_invalid')
+  }
+  rejectDuplicates(payload,schema)
+  const issue=mismatch(schema,value)
+  if(issue)throw new StructuredError(issue)
   return value as Value<S>
 }
 

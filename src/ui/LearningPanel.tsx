@@ -2,7 +2,7 @@ import { useEffect,useState } from 'react'
 import type { AcademyProgram } from '../../shared/academy'
 import { researchLink } from '../../shared/internet'
 import type { DocumentInfo } from '../../shared/knowledge'
-import type { LearningCitation,LearningEstimate,LearningModel,LearningModule,LearningRun } from '../../shared/learning'
+import type { LearningCitation,LearningDiagnostic,LearningEstimate,LearningModel,LearningModule,LearningRun } from '../../shared/learning'
 import type { Locale } from '../../shared/protocol'
 import { ApiError,type conversationApi } from '../api'
 import { academyStatus } from '../academy-status'
@@ -56,6 +56,25 @@ export function LessonContent({module,locale}:{module:LearningModule;locale:Loca
     <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>
     {!analysis && module.practice && <><h5>{t.practice}</h5><p>{module.practice}</p></>}
   </>
+}
+
+function Diagnostic({diagnostic,locale,usd}:{diagnostic:LearningDiagnostic;locale:Locale;usd:(nanos:number)=>string}){
+  const t=learningCopy[locale]
+  const {issue,usage,completion}=diagnostic
+  return <details>
+    <summary>{t.diagnostics}</summary>
+    <p>{t.steps[diagnostic.phase]} · {t.request[diagnostic.request]} · {diagnostic.model} · <code>{diagnostic.schema}</code></p>
+    {diagnostic.module && <p>{t.module} {diagnostic.module} · {t.batch} {diagnostic.batch}</p>}
+    {issue && <p>{t.issues[issue.reason]} · {t.field} <code>{issue.path}</code>
+      {issue.expected && <> · {t.expected} {issue.expected.type} {issue.expected.min!==undefined && ' ≥ '+issue.expected.min}
+        {issue.expected.max!==undefined && ' ≤ '+issue.expected.max}</>}
+      {issue.received && <> · {t.received} {issue.received.type} {issue.received.size}</>}
+    </p>}
+    {completion && <p>{completion.state}{completion.reason && ' · '+completion.reason}</p>}
+    {diagnostic.requestId && <p>{t.requestId} <code>{diagnostic.requestId}</code></p>}
+    {usage && <p>{t.tokens} {usage.input} / {usage.output} / {usage.reasoning}</p>}
+    <p>{diagnostic.costNanos===null ? t.unknownCost : t.spent+' '+usd(diagnostic.costNanos)}</p>
+  </details>
 }
 
 export function LearningPanel({source,locale,client,academy,halted}:{
@@ -180,6 +199,18 @@ export function LearningPanel({source,locale,client,academy,halted}:{
       <p role="status">{t[status]} · {run.modules.length}/{run.plan.objectives.length}</p>
       {run.approved && <p>{t.professional} · {run.approved.researcher} / {run.approved.reviewer} · {t.spent} {usd(run.cost.spent)} · {t.held} {usd(run.cost.held)}</p>}
       {run.failure && <p role="alert">{errors[locale][run.failure]}</p>}
+      {run.diagnostic && <Diagnostic diagnostic={run.diagnostic} locale={locale} usd={usd}/>}
+      {run.failure && run.approved && <p>{t.repeat}</p>}
+      {Boolean(run.progress?.batches.length) && <details><summary>{t.checkedBatches}</summary>
+        {run.progress?.batches.map((batch)=><section key={batch.batch}>
+          <h5>{t.module} {batch.module} · {t.batch} {batch.batch}</h5>
+          {batch.explanations.map(({evidence,interpretation})=><p key={evidence}>
+            {batch.passages.find(({id})=>id===evidence)?.numbers.map((number)=>'#'+number).join(', ')} · {interpretation}
+            {batch.review.some(({id,supported,entireList,conditions,exceptions,conclusion})=>id===evidence &&
+              !(supported && entireList && conditions && exceptions && conclusion)) && ' · '+t.rejected}
+          </p>)}
+        </section>)}
+      </details>}
       {active && <button className="bl-btn" type="button" disabled={busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'pause'})))}>{t.pause}</button>}
       {status==='paused' && (run.approved ? <p>{t.cloudStopped}</p> : <button className="bl-btn" type="button" disabled={halted || busy} onClick={()=>void action(async()=>setRun(await client.learning(run.id,{action:'resume'})))}>{t.resume}</button>)}
       {run.modules.map((module,index)=><details key={index}>

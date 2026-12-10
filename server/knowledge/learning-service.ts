@@ -175,7 +175,7 @@ export class ProfessionalLearning {
           let module=local?.[run.modules.length] ?? this.#lesson(owner,source,run.plan,objective)
           if(session && questions){
             const indexed=this.#lesson.bind(this,owner,source,run.plan,objective)
-            module=await session.lesson(module,questions[run.modules.length],(ids)=>{
+            module=await session.lesson(module,run.modules.length+1,questions[run.modules.length],(ids)=>{
               const evidence=indexed().evidence ?? []
               return evidence.filter(({id,complete})=>complete && ids.some((needed)=>Math.abs(needed-id)===1))
             })
