@@ -217,6 +217,18 @@ export class MasterAgent {
     return body ? this.#learning.manage(owner,id,body) : this.#learning.view(owner,id)
   }
 
+  learningDiagnostics(principal:Principal,id:string) {
+    const owner=this.#knowledgeOwner(principal)
+    if(!taskId(id))throw new CoreError('invalid_request')
+    return this.#learning.diagnostics(owner,id)
+  }
+
+  learningSynthesis(principal:Principal,id:string,body:Record<string,unknown>,estimate:boolean) {
+    const owner=this.#knowledgeOwner(principal)
+    if(!taskId(id))throw new CoreError('invalid_request')
+    return estimate ? this.#learning.synthesisQuote(owner,id,body) : this.#learning.startSynthesis(owner,id,body)
+  }
+
   async importDocument(principal: Principal, mime: string, name: string, bytes: Buffer, signal: AbortSignal) {
     const owner = this.#knowledgeOwner(principal)
     if (this.#memory.agents.halted(owner)) throw new CoreError('forbidden')

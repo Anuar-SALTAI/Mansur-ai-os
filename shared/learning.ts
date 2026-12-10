@@ -18,7 +18,21 @@ export type LessonExercise = { scenario: string; question: string; answer: strin
 export type LessonReview = { id: number; supported: boolean; entireList: boolean; items: boolean[];
   conditions: boolean; exceptions: boolean; conclusion: boolean; reason: string }
 export type LearningModel = 'gpt-6-luna' | 'gpt-6.1-terra'
-export type LearningPhase = 'plan' | 'research' | 'review'
+export type LearningPhase = 'plan' | 'research' | 'review' | 'synthesis'
+export type LearningEvidenceRef = {id:number;quote:string;passages:number[]}
+export type SynthesisStatus = 'missing' | 'partial' | 'supported' | 'conflict'
+export type SynthesisFinding = {status:SynthesisStatus;reason:string;refs:LearningEvidenceRef[];blockedByBatch?:true}
+export type LearningSynthesis = {
+  questions: (SynthesisFinding & {question:string;answer:string})[]
+  exercises: (SynthesisFinding & {number:number})[]
+  connections: {kind:'condition'|'exception'|'consequence'|'conflict';text:string;refs:LearningEvidenceRef[]}[]
+}
+export type LearningReuse = {run:string;module:number}
+export type LearningLocalCheck = {
+  module:number;title:string;verified:number;indexed:number;reviewed:number;canReview:boolean
+  questions:{text:string;fragment:boolean;passages:number[]}[]
+  exercises:{number:number;passages:number[];unlinked:boolean}[]
+}
 export type LearningDiagnostic = {
   phase: LearningPhase; model: LearningModel; schema: string; module?: number; batch?: number
   code: ErrorCode; issue?: StructuredIssue; requestId?: string; request: 'input' | 'generation'
@@ -36,7 +50,8 @@ export type LearningModule = {
   title: string; scope?: LearningScope; theory: LearningCitation[]; requirements: LearningCitation[]; restrictions: LearningCitation[]
   exceptions: LearningCitation[]; controls: string[]; example: string; practice: string
   evidence?: LessonEvidence[]; structureComplete?: boolean
-  professional?: { explanations: LessonExplanation[]; exercises: LessonExercise[]; review: LessonReview[]; reviewer: LearningModel }
+  professional?: { explanations: LessonExplanation[]; exercises: LessonExercise[]; review: LessonReview[]; reviewer: LearningModel;
+    batches?: {units:number[];practice:boolean;questions?:LearningCheckpoint['questions']}[];synthesis?:LearningSynthesis }
   review: {
     authenticity: 'publisher' | 'public' | 'import'; citations: 'matched' | 'insufficient'; norms: 'grounded' | 'insufficient'
     coverage: 'substantive' | 'structural' | 'partial' | 'missing'; aspects: { question: string; status: 'supported' | 'missing'; passages: number[] }[]
@@ -48,7 +63,7 @@ export type LearningRun = {
   id: string; document: string; fingerprint: string; created: number; updated: number; plan: LearningPlan
   modules: LearningModule[]; state: 'queued' | 'working' | 'paused' | 'completed' | 'failed'; edition?: EditionCheck
   mode: 'local_text_review' | 'professional'; cost: { spent: number; held: number }
-  approved?: LearningEstimate; failure?: ErrorCode; diagnostic?: LearningDiagnostic; progress?: LearningProgress
+  approved?: LearningEstimate; failure?: ErrorCode; diagnostic?: LearningDiagnostic; progress?: LearningProgress; reuse?: LearningReuse
 }
 
 const scopeNumber = '\\d{1,3}(?:[-–‑.]\\d{1,3})?'
@@ -84,8 +99,19 @@ const tender: Record<Locale,readonly [number,string,...string[]][]> = {
 export function planLearning(locale: Locale,goal: string,preset?: boolean): LearningPlan {
   if(preset)return {locale,legislation:true,objectives:tender[locale].map(([number,title,...aspects])=>({title,scope:{kind:'article',number:String(number)},aspects}))}
   const blocks=goal.split(/[\n;]+|(?<=[?!])\s+/u).map((item)=>item.trim()).filter(Boolean).slice(0,learningModuleLimit+1)
-  return {locale,objectives:blocks.map((title)=>{
-    const aspects=title.split(/\s+(?:и|а также|және|сондай-ақ)\s+/iu).map((part)=>part.trim()).filter((part)=>part.length>=8).slice(0,4)
-    return {title,scope:learningScope(title),aspects:aspects.length ? aspects : [title]}
-  })}
+  return {locale,objectives:blocks.map((title)=>({title,scope:learningScope(title),aspects:[controlQuestion(locale,title)]}))}
+}
+
+export function standaloneQuestion(text:string) {
+  const value=text.trim()
+  const interrogative=/(?:^|[^\p{L}])(?:как|како\p{L}*|каки\p{L}*|какая|какую|каком|когда|зачем|почему|где|кто|что|чем|куда|откуда|сколько|ли|можно|допустимо|нужно|қалай|қандай|қай\p{L}*|қашан|неше|не(?:ні|ге|ден|мен)?|кім\p{L}*|what|which|when|where|why|how|who|whether)(?=$|[^\p{L}])/iu
+  return value.endsWith('?') && !/^(?:и|или|а также|және|немесе|сондай-ақ|and|or)\s/iu.test(value) &&
+    (value.match(/[\p{L}\p{N}]+/gu)?.length ?? 0)>=2 &&
+    (interrogative.test(value) || /\s(?:ма|ме|ба|бе|па|пе)\?$/iu.test(value))
+}
+
+export function controlQuestion(locale:Locale,title:string) {
+  if(standaloneQuestion(title))return title
+  const topic=title.replace(/[.!?]+$/u,'')
+  return locale==='kk' ? '«'+topic+'» тақырыбын дереккөз қалай түсіндіреді?' : 'Как источник раскрывает тему «'+topic+'»?'
 }

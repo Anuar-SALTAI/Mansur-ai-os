@@ -28,6 +28,7 @@ export const learningFixture='<title>Синтетический учебный �
 
 type Evidence={id:number;key:string;text:string;listItems:string[]}
 type Input={source:Evidence[];questions:{id:string}[];objectives:{id:string}[];supplement?:Evidence[]}
+type FinalInput={evidence:(Evidence & {complete:boolean})[];questions:Record<string,string>;exercises:Record<string,{evidence:number[]}>}
 export class LessonModel implements MeteredProvider {
   readonly calls: {name:string;input:Input}[]=[]
   counts=0
@@ -76,6 +77,16 @@ export function learningResponse(name:string,input:Input,omit=false,gap=false) {
     exercise:{scenario:'В учебной компании «Макет» оператор сверяет результат измерения с карточкой.',
       question:'Какой документ оператор сверяет до приёмки?',answer:'До приёмки оператор работает с контрольной карточкой из сценария.',
       evidence:[input.source[0].id]},
+  }
+  if(name==='mansur_learning_synthesis_v1'){
+    const final=input as unknown as FinalInput
+    const eligible=final.evidence.filter(({complete})=>complete)
+    const quote=(id:number)=>({id,quote:eligible.find((unit)=>unit.id===id)!.text.slice(0,90).trim()})
+    const refs=[...new Set([eligible[0].id,eligible.at(-1)!.id])].map(quote)
+    return {questions:Object.fromEntries(Object.keys(final.questions).map((key)=>[key,{status:2,reason:'',refs,
+      answer:'Проверенный учебный ответ опирается на перечисленные условия.'}])),
+      exercises:Object.fromEntries(Object.entries(final.exercises).map(([key,item])=>[key,{status:2,reason:'',refs:item.evidence.map(quote)}])),
+      connections:[]}
   }
   assert.equal(name,'mansur_learning_review_v2')
   return {findings:Object.fromEntries(input.source.map(({key,listItems},index)=>[key,{

@@ -2,7 +2,7 @@ import { useEffect,useState } from 'react'
 import type { AcademyProgram } from '../../shared/academy'
 import { researchLink } from '../../shared/internet'
 import type { DocumentInfo } from '../../shared/knowledge'
-import type { LearningCitation,LearningDiagnostic,LearningEstimate,LearningModel,LearningModule,LearningRun } from '../../shared/learning'
+import type { LearningCitation,LearningDiagnostic,LearningEstimate,LearningEvidenceRef,LearningLocalCheck,LearningModel,LearningModule,LearningRun } from '../../shared/learning'
 import type { Locale } from '../../shared/protocol'
 import { ApiError,type conversationApi } from '../api'
 import { academyStatus } from '../academy-status'
@@ -25,6 +25,7 @@ function SourceQuote({quote,item,locale}:{quote:string;item:LearningCitation;loc
 export function LessonContent({module,locale}:{module:LearningModule;locale:Locale}) {
   const t=learningCopy[locale]
   const analysis=module.professional
+  const synthesis=analysis?.synthesis
   return <>
     {(['theory','requirements','restrictions','exceptions'] as const).map((group)=>module[group].length>0 &&
       <section key={group} aria-label={t[group]}>
@@ -48,14 +49,45 @@ export function LessonContent({module,locale}:{module:LearningModule;locale:Loca
           .map(({id,reason})=><p key={id}>{t.rejected} · {reason}</p>)}
       </li>)}</ol>
       <h5>{t.exam}</h5>
-      {analysis.exercises.map((exercise,index)=><div key={index}>
-        <p>{exercise.scenario}</p><p>{exercise.question}</p><p>{exercise.answer}</p>
-      </div>)}
+      {analysis.exercises.map((exercise,index)=>{
+        const finding=synthesis?.exercises[index]
+        return <div key={index}>
+          {finding && <p><strong>{t.result[finding.status]}</strong>{finding.reason && ' · '+finding.reason}
+            {finding.blockedByBatch && ' · '+t.batchBlocked}</p>}
+          <p>{exercise.scenario}</p><p>{exercise.question}</p>
+          {finding && finding.status!=='supported' ? <details><summary>{t.exam}</summary><p>{exercise.answer}</p></details> : <p>{exercise.answer}</p>}
+          {finding && <EvidenceQuotes refs={finding.refs} module={module} locale={locale}/>}
+        </div>
+      })}
     </>}
     <h5>{t.questions}</h5>
-    <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>
+    {synthesis ? <ul>{synthesis.questions.map(({question,status,answer,reason,refs,blockedByBatch},i)=><li key={i}>
+      <p>{question} · <strong>{t.result[status]}</strong></p>
+      {answer && <p>{answer}</p>}{reason && <p>{reason}</p>}{blockedByBatch && <p>{t.batchBlocked}</p>}
+      <EvidenceQuotes refs={refs} module={module} locale={locale}/>
+    </li>)}</ul> :
+      <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>}
+    {!!synthesis?.connections.length && <section>
+      <h5>{t.connections}</h5>
+      <ul>{synthesis.connections.map(({kind,text,refs},i)=><li key={i}>
+        {t.relation[kind]} · {text}<EvidenceQuotes refs={refs} module={module} locale={locale}/>
+      </li>)}</ul>
+    </section>}
     {!analysis && module.practice && <><h5>{t.practice}</h5><p>{module.practice}</p></>}
   </>
+}
+
+function EvidenceQuotes({refs,module,locale}:{refs:LearningEvidenceRef[];module:LearningModule;locale:Locale}){
+  if(!refs.length)return null
+  return <details><summary>{learningCopy[locale].answer}</summary><ul>{refs.map(({id,quote,passages})=>{
+    const cite=module.evidence?.find((unit)=>unit.id===id)?.quote
+    const url=cite?.segments?.find(({passage})=>passages.includes(passage))?.url ?? cite?.url
+    const target=url && researchLink(url)
+    const label=passages.map((number)=>'#'+number).join(', ')
+    return <li key={id}>{target && url ? <a href={target.href+new URL(url).hash} target="_blank" rel="noopener noreferrer">{label}</a> : label}
+      <blockquote>{quote}</blockquote>
+    </li>
+  })}</ul></details>
 }
 
 function Diagnostic({diagnostic,locale,usd}:{diagnostic:LearningDiagnostic;locale:Locale;usd:(nanos:number)=>string}){
@@ -64,7 +96,7 @@ function Diagnostic({diagnostic,locale,usd}:{diagnostic:LearningDiagnostic;local
   return <details>
     <summary>{t.diagnostics}</summary>
     <p>{t.steps[diagnostic.phase]} · {t.request[diagnostic.request]} · {diagnostic.model} · <code>{diagnostic.schema}</code></p>
-    {diagnostic.module && <p>{t.module} {diagnostic.module} · {t.batch} {diagnostic.batch}</p>}
+    {diagnostic.module && <p>{t.module} {diagnostic.module}{diagnostic.batch!==undefined && ' · '+t.batch+' '+diagnostic.batch}</p>}
     {issue && <p>{t.issues[issue.reason]} · {t.field} <code>{issue.path}</code>
       {issue.expected && <> · {t.expected} {issue.expected.type} {issue.expected.min!==undefined && ' ≥ '+issue.expected.min}
         {issue.expected.max!==undefined && ' ≤ '+issue.expected.max}</>}
@@ -92,10 +124,14 @@ export function LearningPanel({source,locale,client,academy,halted}:{
   const [preset,setPreset]=useState(true)
   const [consent,setConsent]=useState(false)
   const [estimate,setEstimate]=useState<{estimate:LearningEstimate;goal:string;locale:Locale;document:string;preset:boolean}>()
+  const [checks,setChecks]=useState<{id:string;items:LearningLocalCheck[]}>()
+  const [synthesisQuote,setSynthesisQuote]=useState<{id:string;module:number;estimate:LearningEstimate}>()
+  const [synthesisConsent,setSynthesisConsent]=useState(false)
   const active=run?.state==='queued' || run?.state==='working'
   const runId=run?.id
   const expectedCoverage=run?.approved ? 'substantive' : 'structural'
-  const transferable=run?.modules.flatMap((module,index)=>module.structureComplete && module.review.coverage===expectedCoverage && module.review.citations==='matched' ? [index] : []) ?? []
+  const transferable=run?.modules.flatMap((module,index)=>module.structureComplete && module.review.coverage===expectedCoverage &&
+    module.review.citations==='matched' && (!run.approved || module.professional?.synthesis) ? [index] : []) ?? []
   const reviewer=researcher==='gpt-6-luna' ? 'gpt-6.1-terra' : 'gpt-6-luna'
   const cloudGoal=preset ? '' : goal
   const quote=estimate?.goal===cloudGoal && estimate.locale===locale && estimate.document===source.id && estimate.preset===preset &&
@@ -197,7 +233,9 @@ export function LearningPanel({source,locale,client,academy,halted}:{
     {problem && <p className="mansur-error" role="alert">{problem}</p>}
     {run && status && <section aria-label={t.review}>
       <p role="status">{t[status]} · {run.modules.length}/{run.plan.objectives.length}</p>
-      {run.approved && <p>{t.professional} · {run.approved.researcher} / {run.approved.reviewer} · {t.spent} {usd(run.cost.spent)} · {t.held} {usd(run.cost.held)}</p>}
+      {run.approved && <p>{t.professional} · {(!run.reuse || run.approved.calls>1) && run.approved.researcher+' / '}{run.approved.reviewer}
+        {' · '}{t.spent} {usd(run.cost.spent)} · {t.held} {usd(run.cost.held)}</p>}
+      {run.reuse && <p>{t.fromSaved} · {t.module} {run.reuse.module}</p>}
       {run.failure && <p role="alert">{errors[locale][run.failure]}</p>}
       {run.diagnostic && <Diagnostic diagnostic={run.diagnostic} locale={locale} usd={usd}/>}
       {run.failure && run.approved && <p>{t.repeat}</p>}
@@ -224,6 +262,41 @@ export function LearningPanel({source,locale,client,academy,halted}:{
         <p>{t.inspected} {module.review.scanned} · {t.extra} {module.review.extraScanned} · {t.editorial} {module.review.editorial} · {t.notes} {module.review.notes}</p>
         <LessonContent module={module} locale={locale}/>
       </details>)}
+      {!active && <details>
+        <summary>{t.localCheck}</summary>
+        <button className="bl-btn" type="button" disabled={busy} onClick={()=>void action(async()=>{
+          setChecks({id:run.id,items:await client.learningDiagnostics(run.id)})
+        })}>{t.localCheck}</button>
+        {checks?.id===run.id && checks.items.map((item)=>{
+          const price=synthesisQuote?.id===run.id && synthesisQuote.module===item.module ? synthesisQuote.estimate : undefined
+          return <section key={item.module}>
+            <h5>{item.title}</h5>
+            <p>{t.sourceCheck} {item.verified}/{item.indexed} · {t.checkedUnits} {item.reviewed}</p>
+            <ul>{item.questions.map(({text,fragment,passages})=><li key={text}>{text} · {fragment ? t.brokenQuestion :
+              passages.length ? passages.map((number)=>'#'+number).join(', ') : t.missing}</li>)}</ul>
+            {item.exercises.map(({number,unlinked,passages})=><p key={number}>{t.exerciseNumber} {number} ·
+              {' '}{unlinked ? t.unlinked : passages.map((passage)=>'#'+passage).join(', ')}</p>)}
+            {item.canReview && <button className="bl-btn" type="button" disabled={halted || busy}
+              onClick={()=>void action(async()=>{
+                setSynthesisConsent(false)
+                setSynthesisQuote({id:run.id,module:item.module,estimate:await client.estimateSynthesis(run.id,item.module)})
+              })}>{t.estimateAgain}</button>}
+            {price && <>
+              <p>{t.synthesis} · {price.reviewer} · {t.approvedCost} {usd(price.maximumNanos)} · {t.availableCost} {usd(price.availableNanos)} · {t.callCount} {price.calls}</p>
+              <label className="mansur-check"><input type="checkbox" checked={synthesisConsent}
+                onChange={(event)=>setSynthesisConsent(event.target.checked)}/> {price.calls===1 ? t.synthesisConsent : t.completionConsent}</label>
+              <button className="bl-btn" type="button" disabled={halted || busy || !synthesisConsent || price.maximumNanos>price.availableNanos}
+                onClick={()=>void action(async()=>{
+                  setRun(await client.startSynthesis(run.id,item.module,price))
+                  setSynthesisConsent(false)
+                  setSynthesisQuote(undefined)
+                  setSent(false)
+                  setHistory(await client.learningRuns(source.id))
+                })}>{t.launch}</button>
+            </>}
+          </section>
+        })}
+      </details>}
       {status==='completed' && <details>
         <summary>{t.observed}</summary>
         {run.edition && <p role="status">{t.confirmedEdition} · {run.edition.revision} {run.edition.effective ? ' · '+run.edition.effective : ''}</p>}

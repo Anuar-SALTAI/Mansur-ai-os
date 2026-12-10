@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { learningRunLimit,type EditionCheck,type LearningCheckpoint,type LearningDiagnostic,type LearningEstimate,type LearningModule,
-  type LearningPlan,type LearningProgress,type LearningRun } from '../../shared/learning.ts'
+  type LearningPlan,type LearningProgress,type LearningReuse,type LearningRun } from '../../shared/learning.ts'
 import type { ErrorCode } from '../../shared/protocol.ts'
 import type { Billing,Reservation,Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
@@ -18,28 +18,28 @@ export const learningMigration = `
     previous TEXT NOT NULL, program TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(owner_id,study_id,previous)
   );
 `
-type StoredPlan = LearningPlan & Pick<LearningRun,'approved'|'failure'|'diagnostic'|'progress'>
-type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'|'approved'|'failure'|'diagnostic'|'progress'> & { plan:string; modules:string; edition:string|null }
+type StoredPlan = LearningPlan & Pick<LearningRun,'approved'|'failure'|'diagnostic'|'progress'|'reuse'>
+type Row = Omit<LearningRun,'plan'|'modules'|'edition'|'cost'|'mode'|'approved'|'failure'|'diagnostic'|'progress'|'reuse'> & { plan:string; modules:string; edition:string|null }
 const fields = 'id,document_id AS document,fingerprint,state,created,updated,plan,modules,edition'
 
 export class LearningStore {
   readonly #db: DatabaseSync
   constructor(db: DatabaseSync) { this.#db=db }
 
-  start(owner: string,document: string,fingerprint: string,plan: LearningPlan,approved?: LearningEstimate) {
+  start(owner: string,document: string,fingerprint: string,plan: LearningPlan,approved?: LearningEstimate,reuse?:LearningReuse,edition?:EditionCheck) {
     const current=this.#db.prepare('SELECT count(*) AS count FROM research_learning WHERE owner_id=? AND document_id=?').get(owner,document)
     if(Number(current?.count)>=learningRunLimit)throw new CoreError('body_limit')
     const id=randomUUID(),now=Date.now()
-    this.#db.prepare("INSERT INTO research_learning VALUES (?,?,?,?,'queued',?,?,?,'[]',NULL)")
-      .run(id,owner,document,fingerprint,now,now,JSON.stringify({...plan,approved}))
+    this.#db.prepare("INSERT INTO research_learning VALUES (?,?,?,?,'queued',?,?,?,'[]',?)")
+      .run(id,owner,document,fingerprint,now,now,JSON.stringify({...plan,approved,reuse}),edition ? JSON.stringify(edition) : null)
     return this.get(owner,id)
   }
 
   get(owner: string,id: string): LearningRun {
     const row=this.#db.prepare(`SELECT ${fields} FROM research_learning WHERE owner_id=? AND id=?`).get(owner,id) as Row|undefined
     if(!row)throw new CoreError('not_found')
-    const {approved,failure,diagnostic,progress,...plan}=JSON.parse(row.plan) as StoredPlan
-    return { ...row,plan,approved,failure,diagnostic,progress,modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
+    const {approved,failure,diagnostic,progress,reuse,...plan}=JSON.parse(row.plan) as StoredPlan
+    return { ...row,plan,approved,failure,diagnostic,progress,reuse,modules:JSON.parse(row.modules),edition:row.edition ? JSON.parse(row.edition) : undefined,
       mode:approved ? 'professional' as const : 'local_text_review' as const,cost:approved ? this.cost(owner,id) : {spent:0,held:0} }
   }
 

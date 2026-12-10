@@ -263,6 +263,7 @@ export class AgentAcademy {
         const modules=indexes.map((index)=>run.modules[index])
         const expectedCoverage=run.mode==='professional' ? 'substantive' : 'structural'
         if(modules.some((module)=>!module.structureComplete || module.review.coverage!==expectedCoverage || module.review.citations!=='matched' ||
+          run.mode==='professional' && !module.professional?.synthesis ||
           !moduleCitations(module).length || moduleCitations(module).some((item)=>!verifyCitation(item,(passage)=>knowledge.byNumber(owner,source.id,passage)))))
           throw new AcademyError('forbidden','learning_evidence')
         const sourceReference=source.url && source.url.length<=300 ? source.url : 'SHA-256 '+source.fingerprint

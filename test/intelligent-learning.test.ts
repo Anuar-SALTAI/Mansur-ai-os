@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { remoteDefaults } from '../shared/remote.ts'
+import type { LearningEstimate,LearningRun } from '../shared/learning.ts'
 import { MansurCore } from '../server/core.ts'
 import { extractDocument } from '../server/knowledge/extract.ts'
 import { reconstruct,verifyCitation } from '../server/knowledge/structure.ts'
@@ -94,7 +95,7 @@ test('professional learning requires an explicit one-use quote, performs indepen
     const done=await finish(core,run.id)
     assert.equal(done.state,'completed',JSON.stringify(done.failure))
     assert.equal(luna.calls.length,5)
-    assert.equal(terra.calls.length,4)
+    assert.equal(terra.calls.length,8)
     assert.ok(done.cost.spent>0 && done.cost.spent<quote.maximumNanos && done.cost.held===0)
     assert.equal(db.billing.report(owner.userId).month.costNanos,done.cost.spent)
     assert.deepEqual(done.modules.map(({professional,review})=>[professional?.reviewer,review.coverage,review.edition]),
@@ -133,7 +134,7 @@ test('the application vetoes a missing list item despite model approval and keep
     assert.equal(done.state,'completed')
     assert.deepEqual(done.modules.map(({review})=>review.coverage),['partial','partial','partial','substantive'])
     assert.ok(done.modules[0].professional?.review.some(({supported,entireList})=>supported && !entireList))
-    assert.equal(terra.calls.length,4)
+    assert.equal(terra.calls.length,8)
   } finally {await core.stop()}
 })
 
@@ -357,6 +358,20 @@ test('an approved plan, completed modules and reviewed batches survive a later S
       assert.equal(prior.cost.spent,db.billing.report(owner.userId).month.costNanos)
       assert.throws(()=>core.agents.study(owner,id,{confirmed:true,action:'resume'}),{code:'conflict'})
       assert.equal(luna.calls.length+terra.calls.length,0)
+      const checks=core.agents.learningDiagnostics(owner,id)
+      assert.equal(checks[1].reviewed,5)
+      assert.ok(checks[1].canReview)
+      const quote=core.agents.learningSynthesis(owner,id,{module:2},true) as LearningEstimate
+      assert.equal(quote.calls,5)
+      assert.equal(luna.calls.length+terra.calls.length,0)
+      const resumed=startSaved(core,id,2,quote)
+      const synthesis=await finish(core,resumed.id)
+      assert.equal(synthesis.state,'completed',JSON.stringify(synthesis.diagnostic))
+      assert.equal(synthesis.modules[0].professional?.explanations.length,7)
+      assert.deepEqual(luna.calls.map(({name,input})=>[name,input.source.map(({id})=>id)]),[['mansur_learning_research_v2',[6,7]]])
+      assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v2','mansur_learning_synthesis_v1'])
+      assert.equal(synthesis.cost.held,0)
+      assert.equal(core.agents.study(owner,id).cost.spent,prior.cost.spent)
     }finally{await core.stop()}
   }
 })
@@ -419,5 +434,149 @@ test('Responses API transport handles bounded format repair, schema rejection an
     assert.ok((second.diagnostic?.costNanos ?? 0)>0)
     assert.equal(second.cost.held,0)
     assert.equal(calls.length,12)
+  }finally{await core.stop()}
+})
+
+function startSaved(core:MansurCore,id:string,module:number,quote:LearningEstimate) {
+  return core.agents.learningSynthesis(owner,id,{module,confirmed:true,cloudConsent:true,
+    quote:quote.quote,maximumNanos:quote.maximumNanos},false) as LearningRun
+}
+
+const kazakhGoal='10-бап. Сатып алу тәсілдері және өтінімді қамтамасыз етудің шарттары қалай байланысты?'
+const article10='<title>Оқу құжаты. Жасанды 10-бап</title><main><h2>10-бап. Сатып алу тәсілдері</h2>'+
+  '<p>1. Оқу макетінде бірнеше сатып алу тәсілі бар. Нақты тәсілді таңдауға шарттар әсер етеді.</p>'+
+  '<p>2. Бағалау нәтижелері тексеру парағына жазылады.</p>'+
+  '<p>3. Тапсырыс беруші ішкі негіздемені тіркейді.</p>'+
+  '<p>4. Кестені тексеруші қарау мерзімін белгілейді және '+
+  Array.from({length:20},(_,i)=>'оқу кестесінің '+(i+1)+' жолын құжаттағы оқу өлшемдерімен салыстырып').join(', ')+
+  ', тексеру нәтижесін бөлек тіркейді.</p>'+
+  '<p>5. Тіркеуші материалды оқу мұрағатына сақтайды.</p>'+
+  '<p>6. Егер сатып алу 1-тармақтың 1) тармақшасына сәйкес конкурс арқылы өтсе, өтінімді қамтамасыз ету талап етіледі.</p>'+
+  '<p>7. Тұрғын үйге қатысты жағдайда конкурс міндетті екені осы оқу құжатында белгіленбеген.</p></main>'
+
+test('final REVIEWER supports a standalone question using two batches that could not answer it separately',async()=>{
+  using db=new TestMemory(':memory:')
+  db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+  const {core,document,luna,terra}=await open(db,article10,learningOrigin)
+  luna.rewrite=(name,json)=>name==='mansur_learning_plan_v2' ?
+    JSON.stringify({objectives:{o1:['және қамтамасыз ету?','Өтінімді қамтамасыз ету қай кезде қажет?']}}) : json
+  terra.rewrite=(name,json)=>{
+    if(name==='mansur_learning_review_v2')return json.replace(/"q\d+":true/gu,(item)=>item.replace('true','false'))
+    if(name!=='mansur_learning_synthesis_v1')return json
+    const draft=JSON.parse(json)
+    const refs=[{id:1,quote:'Оқу макетінде бірнеше сатып алу тәсілі бар.'},
+      {id:6,quote:'өтінімді қамтамасыз ету талап етіледі.'}]
+    draft.questions.q1={status:2,answer:'Оқу макетінде бірнеше тәсіл бар. Қамтамасыз ету 1) тармақшадағы конкурс таңдалғанда талап етіледі.',
+      reason:'',refs}
+    draft.connections=[{kind:0,text:'Өтінімді қамтамасыз ету нақты тәсіл таңдалғанда іске қосылатын шарт.',refs}]
+    return JSON.stringify(draft)
+  }
+  try{
+    const settings={locale:'kk',goal:kazakhGoal,preset:false,researcher,reviewer}
+    const quote=core.agents.learningQuote(owner,document.id,settings)
+    assert.equal(quote.calls,8)
+    const run=await finish(core,launch(core,document.id,{...accepted(quote),...settings}).id)
+    assert.equal(run.state,'completed',JSON.stringify(run.diagnostic))
+    assert.deepEqual(run.plan.objectives[0].aspects,[kazakhGoal])
+    const module=run.modules[0]
+    const final=module.professional!.synthesis!
+    assert.deepEqual(module.controls,[kazakhGoal,'Өтінімді қамтамасыз ету қай кезде қажет?'])
+    assert.deepEqual(final.questions[0].refs.map(({id})=>id),[1,6])
+    assert.equal(new Set(final.questions[0].refs.flatMap(({passages})=>passages)).size,2)
+    assert.ok(module.professional?.batches?.[0].units.includes(1) && module.professional.batches[1].units.includes(6))
+    assert.ok(module.professional?.batches?.every(({questions})=>questions?.every(({answered})=>!answered)))
+    assert.equal(final.questions[0].status,'supported')
+    assert.equal(final.connections[0].kind,'condition')
+    assert.equal(module.review.coverage,'substantive')
+    assert.equal(run.cost.held,0)
+  }finally{await core.stop()}
+})
+
+test('stored article 10 synthesis detects the unsupported mandatory housing example without another research charge',async()=>{
+  using db=new TestMemory(':memory:')
+  db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+  const {core,document,luna,terra}=await open(db,article10,learningOrigin)
+  try{
+    const settings={locale:'kk' as const,goal:kazakhGoal,preset:false,researcher,reviewer}
+    const quote=core.agents.learningQuote(owner,document.id,settings)
+    const current=await finish(core,launch(core,document.id,{...accepted(quote),...settings}).id)
+    assert.equal(current.state,'completed')
+    const snapshot=current.modules[0]
+    const {synthesis:_final,batches:_batches,...oldAnalysis}=snapshot.professional!
+    const fragments=['10-бап. Сатып алу тәсілдері','өтінімді қамтамасыз етудің шарттары']
+    const oldPlan={locale:'kk' as const,objectives:[{...current.plan.objectives[0],aspects:fragments}]}
+    const old=db.knowledge.learning.start(owner.userId,document.id,document.fingerprint,oldPlan,current.approved)
+    db.knowledge.learning.claim(owner.userId,old.id)
+    const exercise={scenario:'Тапсырыс беруші тұрғын үйді сатып алуды қарастырады.',question:'Конкурс міндетті ме?',
+      answer:'Конкурс міндетті, сондықтан конкурсқа қатысуға өтінімді қамтамасыз ету қажет.',evidence:[1]}
+    db.knowledge.learning.checkpoint(owner.userId,old,{...snapshot,controls:fragments,
+      professional:{...oldAnalysis,exercises:[exercise,...oldAnalysis.exercises.slice(1)]},
+      review:{...snapshot.review,coverage:'partial',aspects:fragments.map((question)=>({question,status:'missing',passages:[]}))}})
+    const count=luna.calls.length+terra.calls.length
+    const diagnosis=core.agents.learningDiagnostics(owner,old.id)[0]
+    assert.ok(diagnosis.canReview && diagnosis.questions.some(({fragment})=>fragment))
+    assert.equal(diagnosis.verified,diagnosis.indexed)
+    assert.equal(luna.calls.length+terra.calls.length,count)
+    assert.throws(()=>core.agents.learningDiagnostics({...owner,userId:'different-owner'},old.id),{code:'forbidden'})
+    const estimate=core.agents.learningSynthesis(owner,old.id,{module:1},true) as LearningEstimate
+    assert.equal(estimate.calls,1)
+    assert.ok(estimate.maximumNanos<quote.maximumNanos)
+    assert.equal(luna.calls.length+terra.calls.length,count)
+    assert.throws(()=>core.agents.learningSynthesis(owner,old.id,{module:1,confirmed:true,cloudConsent:false,
+      maximumNanos:estimate.maximumNanos,quote:estimate.quote},false),{code:'invalid_request'})
+    terra.rewrite=(name,json)=>{
+      if(name!=='mansur_learning_synthesis_v1')return json
+      const draft=JSON.parse(json)
+      draft.exercises.e1={status:3,reason:'1) тармақша бойынша конкурс таңдалғанын жағдай растамайды. Қамтамасыз ету туралы норма конкурсты таңдауды міндеттемейді.',
+        refs:[{id:6,quote:'Егер сатып алу 1-тармақтың 1) тармақшасына сәйкес конкурс арқылы өтсе'},
+          {id:7,quote:'Тұрғын үйге қатысты жағдайда конкурс міндетті екені осы оқу құжатында белгіленбеген.'}]}
+      return JSON.stringify(draft)
+    }
+    const derived=startSaved(core,old.id,1,estimate)
+    const reused=await finish(core,derived.id)
+    assert.equal(reused.state,'completed',JSON.stringify(reused.diagnostic))
+    assert.equal(reused.approved?.calls,1)
+    assert.deepEqual(reused.reuse,{run:old.id,module:1})
+    const final=reused.modules[0].professional?.synthesis
+    assert.equal(final?.questions[0].question,kazakhGoal)
+    assert.equal(final?.exercises[0].status,'conflict')
+    assert.deepEqual(final?.exercises[0].refs.map(({id})=>id),[6,7])
+    assert.equal(reused.modules[0].review.coverage,'partial')
+    assert.equal(luna.calls.length+terra.calls.length,count+1)
+    assert.equal(startSaved(core,old.id,1,estimate).id,derived.id)
+    assert.equal(luna.calls.length+terra.calls.length,count+1)
+    assert.equal(core.agents.study(owner,old.id).modules[0].professional?.synthesis,undefined)
+    assert.ok(reused.cost.spent>0 && reused.cost.held===0)
+  }finally{await core.stop()}
+})
+
+test('final synthesis rejects invented quotations, preserves reviewed batches and retries only the final check after new consent',async()=>{
+  using db=new TestMemory(':memory:')
+  db.billing.setLimits(owner.userId,{requestCents:60,dayCents:100,monthCents:500})
+  const {core,document,luna,terra}=await open(db,article10,learningOrigin)
+  try{
+    terra.rewrite=(name,json)=>{
+      if(name!=='mansur_learning_synthesis_v1')return json
+      const draft=JSON.parse(json)
+      draft.questions.q1.refs[0].quote='Несуществующая выдуманная цитата.'
+      return JSON.stringify(draft)
+    }
+    const settings={locale:'kk',goal:kazakhGoal,preset:false,researcher,reviewer}
+    const quote=core.agents.learningQuote(owner,document.id,settings)
+    const failed=await finish(core,launch(core,document.id,{...accepted(quote),...settings}).id)
+    assert.equal(failed.failure,'provider_schema_invalid')
+    assert.equal(failed.diagnostic?.phase,'synthesis')
+    assert.equal(failed.diagnostic?.issue?.path,'$.questions.q1.refs[0]')
+    assert.equal(failed.progress?.batches.length,2)
+    assert.equal(failed.cost.held,0)
+    assert.ok(!JSON.stringify(failed.diagnostic).includes('выдуманная цитата'))
+    const calls=luna.calls.length+terra.calls.length
+    terra.rewrite=undefined
+    const estimate=core.agents.learningSynthesis(owner,failed.id,{module:1},true) as LearningEstimate
+    assert.equal(estimate.calls,1)
+    const outcome=await finish(core,startSaved(core,failed.id,1,estimate).id)
+    assert.equal(outcome.state,'completed',JSON.stringify(outcome.diagnostic))
+    assert.equal(luna.calls.length+terra.calls.length,calls+1)
+    assert.equal(outcome.modules[0].review.coverage,'substantive')
   }finally{await core.stop()}
 })

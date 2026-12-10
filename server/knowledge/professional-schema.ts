@@ -4,10 +4,11 @@ import { array,flag,object,string,type Schema } from '../agents/schema.ts'
 const unit=(id:number)=>'u'+id
 const objective=(id:number)=>'o'+id
 const question=(id:number)=>'q'+id
+const exercise=(id:number)=>'e'+id
 const keyed=<S extends Schema>(ids: number[],key:(id:number)=>string,element:S)=>object(
   Object.fromEntries(ids.map((id)=>[key(id),element] as const)))
 
-export const learningKeys={unit,objective,question}
+export const learningKeys={unit,objective,question,exercise}
 
 export const planFormat=(ids: number[])=>object({objectives:keyed(ids,objective,array(string(160,5),2))})
 
@@ -26,3 +27,15 @@ export const reviewFormat=(units: LessonEvidence[],questions: number[])=>object(
   })]))),
   questions:keyed(questions,question,flag),practice:flag,
 })
+
+export function synthesisFormat(units:LessonEvidence[],questions:number,exercises:number) {
+  const ref=object({id:{type:'integer',enum:units.map(({id})=>id)},quote:string(260,10)})
+  const status={type:'integer',enum:[0,1,2,3]} as const
+  const finding={status,reason:string(350),refs:array(ref,8)}
+  const keys=(length:number)=>Array.from({length},(_,i)=>i+1)
+  return object({
+    questions:keyed(keys(questions),question,object({...finding,answer:string(600)})),
+    exercises:keyed(keys(exercises),exercise,object(finding)),
+    connections:array(object({kind:status,text:string(350,10),refs:array(ref,8,2)}),8),
+  })
+}
