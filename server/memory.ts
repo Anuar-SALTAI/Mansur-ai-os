@@ -14,6 +14,7 @@ import type { MemoryEntry } from '../shared/persistent-memory.ts'
 import type { InternetMode, InternetProvider, ResearchSource } from '../shared/internet.ts'
 import type { ToolName, ToolOutcome } from './internet/tools.ts'
 import { CoreError } from './errors.ts'
+import { storageDiagnostics } from './diagnostics.ts'
 import { AgentStore, agentChargeGroup, agentDiagnosticsMigration, agentMigration, coordinationMigration, interruptAgentWork } from './agents/store.ts'
 import { AutonomyStore, autonomyMigration } from './autonomy/store.ts'
 import { RemoteStore, remoteMigration } from './remote/store.ts'
@@ -174,6 +175,10 @@ export class Memory {
       interruptAcademy(this.#db)
       this.#db.exec("UPDATE voice_operations SET state = 'failed' WHERE state = 'running'")
     })
+  }
+
+  diagnostics(owner:string) {
+    return storageDiagnostics(this.#db,owner,dataSchemaVersion)
   }
 
   close() {

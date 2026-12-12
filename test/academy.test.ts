@@ -12,6 +12,8 @@ import { markRestored } from '../server/backup/sqlite.ts'
 import { Billing } from '../server/billing.ts'
 import { draftPassport } from '../server/factory/passport.ts'
 import { FactoryStore } from '../server/factory/store.ts'
+import { extractDocument } from '../server/knowledge/extract.ts'
+import { learningResponse } from './fixtures/learning.ts'
 import { MansurCore } from '../server/core.ts'
 import { dataSchemaVersion, initializeSchema } from '../server/memory.ts'
 import { MockProvider } from '../server/providers/mock.ts'
@@ -53,6 +55,12 @@ function fixture(db: TestMemory, outcome: 'pass'|'invalid'|'critical'|'veto' = '
       requests.push({ model, request })
       if (block) await delay(6000, undefined, { signal: request.signal })
       if (requests.length!==unknownAt) accounting?.onUsage(usage)
+      const name=request.structured?.name
+      if(name?.startsWith('mansur_learning_')){
+        accounting?.onCompletion?.({state:'completed'})
+        yield JSON.stringify(learningResponse(name,JSON.parse(request.messages[0].content)))
+        return
+      }
       const data = JSON.parse(request.messages[0].content) as { input?: string }
       assert.ok(!request.messages[0].content.includes('"expected"'))
       if (request.structured?.name === 'mansur_academy_program_v1') {
@@ -415,4 +423,46 @@ test('v16 migration preserves Factory identity, restart retains unknown Academy 
   assert.equal(restored.academy.grants(uid).find(({ id }) => id === grant)?.state, 'revoked')
   assert.equal(restored.academy.run(uid, pending).cost.held, 2250)
   assert.equal(restored.find(uid, chat)?.title, 'Контроль истории')
+})
+
+test('generic technical knowledge flows from indexed source through professional synthesis to exam and owner admission',async()=>{
+  using db=new TestMemory(':memory:')
+  db.billing.setLimits(uid,{requestCents:60,dayCents:100,monthCents:500})
+  const f=fixture(db)
+  try {
+    const url='https://example.org/instrument-training'
+    const document=await extractDocument({mime:'text/html',url,text:
+      '<title>Учебный регламент датчиков</title><meta property="article:published_time" content="2025-01-01">'+
+      '<main><h2>Глава 1. Калибровка</h2><p>1. Перед измерением специалист проверяет эталон и фиксирует результаты калибровки в журнале.</p></main>'},
+      new AbortController().signal)
+    const indexed=db.knowledge.save(uid,document,'Калибровка').document
+    const settings={locale:'ru',goal:'Глава 1. Как проверяется калибровка?',preset:false,researcher:luna,reviewer:terra}
+    const quote=f.core.agents.learningQuote(owner,indexed.id,settings)
+    const start=f.core.agents.documentLearning(owner,indexed.id,{...settings,confirmed:true,cloudConsent:true,
+      quote:quote.quote,maximumNanos:quote.maximumNanos})
+    assert.ok(!Array.isArray(start))
+    const deadline=AbortSignal.timeout(5000)
+    let learned=f.core.agents.study(owner,start.id)
+    while(learned.state==='working'){
+      await delay(5,undefined,{signal:deadline})
+      learned=f.core.agents.study(owner,start.id)
+    }
+    assert.equal(learned.state,'completed',JSON.stringify(learned.diagnostic))
+    assert.equal(learned.modules[0].review.coverage,'substantive')
+    const starter=f.program({...tenderSchema,title:'Техническая эксплуатация',modules:['Калибровка'],sources:[url]})
+    f.core.agents.study(owner,learned.id,{action:'attest',confirmed:true,revision:'2025-01-01',effective:null,url})
+    const next=f.manage({action:'learning_modules',study:learned.id,program:starter,modules:[0],edition:'Учебная редакция',
+      published:'2025-01-01',validUntil:'2099-01-01',cloud:true}).id
+    const ref=db.academy.program(uid,next).materialRefs.at(-1)!
+    f.manage({action:'verify_material',...ref})
+    await f.prepare(next)
+    const corpus=f.manage({action:'freeze_corpus',program:next,cases:cases()}).id
+    const exam=await f.done(f.launch(next,'exam',{corpus}))
+    assert.equal(exam.result?.passed,true,JSON.stringify(exam))
+    assert.ok(f.requests.some(({request})=>request.messages[0].content.includes('результаты калибровки')))
+    assert.equal(db.academy.grants(uid).length,0)
+    f.manage({action:'grant',exam:exam.id,days:30,budgetCents:5,cloud:true})
+    assert.equal(db.academy.grants(uid)[0].program,next)
+    assert.equal(db.billing.report(uid).pendingNanos,0)
+  }finally{await f.core.stop()}
 })

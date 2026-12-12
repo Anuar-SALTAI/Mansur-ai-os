@@ -25,15 +25,16 @@ const other = 'Сынақта ұсыныстардың мерзімі мен қ�
 const privateOutput = 'PRIVATE_OUTPUT_CANARY'
 const phases: AgentPhase[] = ['plan', 'research', 'review', 'refine', 'review', 'report']
 
-function webFixture() {
+function webFixture(braveSearch?: () => void) {
   return new InternetTools(new PublicWebTransport(async () => [{ address: '93.184.215.14', family: 4 }], async (url) => {
+    if (url.hostname === 'api.search.brave.com') braveSearch?.()
     const search = url.pathname.includes('/search')
     const title = 'Мемлекеттік сатып алу құжаттары · синтетикалық дерек'
     const content = search ? JSON.stringify({ pages: [{ key: 'procurement-fixture', title }] }) :
       '<title>' + title + '</title><main>Мемлекеттік сатып алу құжаттары туралы сынақ. ' + quote + ' ' + other + '</main>'
     return { status: 200, headers: { 'content-type': search ? 'application/json' : 'text/html' },
       body: (async function* () { yield Buffer.from(content) })(), close() {} }
-  }))
+  }), braveSearch && { token: 'synthetic-brave-transport-fixture', rateNanos: 5_000_000 })
 }
 
 function validReply(phase: AgentPhase, number: number) {
@@ -57,7 +58,7 @@ type Generation = { phase: AgentPhase; cap: number; requestId: string; body: Rec
 type Override = { status?: 'completed' | 'incomplete'; reason?: string; text?: string; refusal?: boolean; omitUsage?: boolean; disconnect?: boolean }
 
 function fixture(db: TestMemory, model: string, select?: (call: Generation) => Override | undefined,
-  setup: { reportUsage?: number; rejectSchema?: boolean } = {}) {
+  setup: { reportUsage?: number; rejectSchema?: boolean; braveSearch?: () => void } = {}) {
   const calls: Generation[] = []
   const counts = new Map<AgentPhase, string>()
   let transportCalls = 0
@@ -101,9 +102,9 @@ function fixture(db: TestMemory, model: string, select?: (call: Generation) => O
     }, { headers: { 'x-request-id': call.requestId } })
   }
   const service = new MasterAgent(db, new ModelRouter(new MockProvider(),
-    [{ id: model, provider: 'openai', client: new OpenAIProvider('synthetic-agent-provider-fixture', model, transport) }]), webFixture(), 5_000)
+    [{ id: model, provider: 'openai', client: new OpenAIProvider('synthetic-agent-provider-fixture', model, transport) }]), webFixture(setup.braveSearch), 5_000)
   const conversation = db.create(owner.userId, model).id
-  db.setInternetPolicy(owner.userId, 'confirm', 'wikimedia')
+  db.setInternetPolicy(owner.userId, 'confirm', setup.braveSearch ? 'brave' : 'wikimedia')
   const task = { id: randomUUID(), conversation, goal, locale: 'kk', publicQuery: sourceQuery, memory: false,
     cloud: true, models: { master: model, researcher: model, reviewer: model }, budgetCents: 5 }
   return { service, task, calls, counts, transportCalls: () => transportCalls }
@@ -248,4 +249,29 @@ test('adding diagnostics preserves pre-fix assignments and operation status in a
   assert.equal(saved?.assignments[0].error, 'provider_incomplete')
   assert.equal(saved?.operations[0].state, 'failed')
   assert.equal(saved?.operations[0].diagnostics, undefined)
+})
+
+test('completed response without usage blocks the next paid stage within the same task',async()=>{
+  using db=new TestMemory(':memory:')
+  const {service,task,calls,counts}=fixture(db,luna,()=>({omitUsage:true}))
+  service.start(owner,task)
+  const result=await outcome(service,task.id)
+  assert.equal(result.error,'budget_limit')
+  assert.equal(calls.length,1)
+  assert.equal(counts.size,1)
+  assert.ok(result.cost.held>0)
+  assert.equal(result.cost.spent,0)
+})
+
+test('unknown model usage also blocks paid web search before transport dispatch',async()=>{
+  using db=new TestMemory(':memory:')
+  let searches=0
+  const {service,task,calls}=fixture(db,luna,()=>({omitUsage:true}),{braveSearch:()=>{searches++}})
+  service.start(owner,task)
+  const result=await outcome(service,task.id)
+  assert.equal(result.error,'budget_limit')
+  assert.ok(result.operations.some(({kind})=>kind==='web.search'))
+  assert.equal(searches,0)
+  assert.equal(calls.length,1)
+  assert.ok(result.cost.held>0)
 })

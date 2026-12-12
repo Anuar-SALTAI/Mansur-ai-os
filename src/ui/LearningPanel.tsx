@@ -67,6 +67,7 @@ export function LessonContent({module,locale}:{module:LearningModule;locale:Loca
       <EvidenceQuotes refs={refs} module={module} locale={locale}/>
     </li>)}</ul> :
       <ul>{module.review.aspects.map(({question,status,passages},i)=><li key={i}>{question} · {status==='missing' ? t.missing : t.answer+' '+passages.map((number)=>'#'+number).join(', ')}</li>)}</ul>}
+    {synthesis?.unlinkedConnections && <p>{t.unlinkedConnections}</p>}
     {!!synthesis?.connections.length && <section>
       <h5>{t.connections}</h5>
       <ul>{synthesis.connections.map(({kind,text,refs},i)=><li key={i}>

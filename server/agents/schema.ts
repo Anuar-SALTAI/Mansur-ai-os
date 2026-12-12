@@ -140,7 +140,7 @@ function rejectDuplicates(payload: string,schema: Schema) {
   }
 }
 
-export function readStructured<S extends Schema>(schema: S,text: string,repairDelimiters=false): Value<S> {
+export function readStructured<S extends Schema>(schema: S,text: string,repairDelimiters=true): Value<S> {
   const trimmed=text.trim()
   if(!trimmed)throw new StructuredError({path:'$',reason:'empty',expected:{type:'object'},received:{type:'empty'}},'provider_empty')
   const enclosed=/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]+?)\r?\n```$/iu.exec(trimmed)?.[1] ?? trimmed

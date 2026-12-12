@@ -17,7 +17,7 @@ export class MockProvider implements ModelProvider {
       })
       return
     }
-    if (structured?.name === 'mansur_academy_answer_v1' || structured?.name === 'mansur_academy_review_v1') {
+    if (structured?.name === 'mansur_academy_exam_v1' || structured?.name === 'mansur_academy_answer_v1' || structured?.name === 'mansur_academy_review_v1') {
       signal.throwIfAborted()
       const limitations = locale === 'kk' ? 'Жергілікті техникалық сынақ.' : 'Локальный технический прогон.'
       if (structured.name === 'mansur_academy_review_v1') yield JSON.stringify({ accepted: true, feedback: limitations })

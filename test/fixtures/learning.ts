@@ -78,7 +78,7 @@ export function learningResponse(name:string,input:Input,omit=false,gap=false) {
       question:'Какой документ оператор сверяет до приёмки?',answer:'До приёмки оператор работает с контрольной карточкой из сценария.',
       evidence:[input.source[0].id]},
   }
-  if(name==='mansur_learning_synthesis_v1'){
+  if(name==='mansur_learning_synthesis_v2'){
     const final=input as unknown as FinalInput
     const eligible=final.evidence.filter(({complete})=>complete)
     const quote=(id:number)=>({id,quote:eligible.find((unit)=>unit.id===id)!.text.slice(0,90).trim()})

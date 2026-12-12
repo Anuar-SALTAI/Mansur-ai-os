@@ -3,6 +3,7 @@ import { controlQuestion,standaloneQuestion,type LearningCheckpoint,type Learnin
   type LearningRun,type LearningSynthesis,type LessonEvidence,type LessonReview } from '../../shared/learning.ts'
 import { readStructured,StructuredError } from '../agents/schema.ts'
 import { CoreError } from '../errors.ts'
+import { exactExcerpt,uniqueBy } from '../providers/evidence.ts'
 import { learningKeys,synthesisFormat } from './professional-schema.ts'
 import { verifyCitation } from './structure.ts'
 
@@ -75,7 +76,15 @@ export function synthesisInput(module:LearningModule,questions:string[]) {
   const stored=module.professional!
   const data={goal:module.title,structureComplete:module.structureComplete===true,
     questions:Object.fromEntries(questions.map((question,i)=>[learningKeys.question(i+1),question])),
-    evidence:(module.evidence ?? []).map(({id,quote,listItems,complete})=>({id,text:quote.quote,listItems,complete})),
+    evidence:(module.evidence ?? []).map(({id,quote,listItems,complete})=>{
+      let offset=0
+      const parts=(quote.segments ?? [{quote:quote.quote}]).map(({quote:text},index)=>{
+        const start=offset
+        offset+=text.length+1
+        return {part:index+1,start,end:offset-1}
+      })
+      return {id,text:quote.quote,listItems,complete,parts}
+    }),
     explanations:stored.explanations,checks:stored.review,
     batches:stored.batches?.map(({units,practice})=>({units,practice})),
     exercises:Object.fromEntries(stored.exercises.map((exercise,i)=>[learningKeys.exercise(i+1),exercise]))}
@@ -84,21 +93,28 @@ export function synthesisInput(module:LearningModule,questions:string[]) {
 }
 
 function references(refs:Draft['connections'][number]['refs'],units:Map<number,LessonEvidence>,path:string):LearningEvidenceRef[] {
-  const seen=new Set<number>()
-  return refs.map(({id,quote},index)=>{
+  const anchored=refs.map((ref,index)=>{
+    const {id}=ref
     const unit=units.get(id)
-    const start=unit?.quote.quote.indexOf(quote) ?? -1
-    if(seen.has(id) || start<0 || quote.trim().length<10)throw new StructuredError({path:path+'['+index+']',
-      reason:seen.has(id) ? 'duplicate' : 'value',expected:{type:'exact source excerpt'},received:{type:'string',size:quote.length}})
-    seen.add(id)
+    if(!unit)throw new StructuredError({path:path+'['+index+'].id',reason:'value',expected:{type:'known evidence identifier'}})
+    if('part' in ref){
+      const part=unit.quote.segments?.[ref.part-1] ?? (!unit.quote.segments && ref.part===1 ? unit.quote : undefined)
+      if(!part || part.quote.trim().length<10)throw new StructuredError({path:path+'['+index+'].part',reason:'value',
+        expected:{type:'known evidence part'},received:{type:'integer'}})
+      return {id,quote:part.quote,passages:[part.passage]}
+    }
+    const excerpt=exactExcerpt(unit.quote.quote,ref.quote,10)
+    if(!excerpt)throw new StructuredError({path:path+'['+index+']',reason:'value',
+      expected:{type:'exact source excerpt'},received:{type:'string',size:ref.quote.length}})
     let offset=0
-    const passages=unit!.quote.segments?.flatMap(({quote:text,passage})=>{
+    const passages=unit.quote.segments?.flatMap(({quote:text,passage})=>{
       const position=offset
       offset+=text.length+1
-      return position<start+quote.length && offset-1>start ? [passage] : []
-    }) ?? [unit!.quote.passage]
-    return {id,quote,passages:[...new Set(passages)]}
+      return position<excerpt.end && offset-1>excerpt.start ? [passage] : []
+    }) ?? [unit.quote.passage]
+    return {id,quote:excerpt.text,passages:[...new Set(passages)]}
   })
+  return uniqueBy(anchored,({id,quote,passages})=>JSON.stringify([id,quote,passages]))
 }
 
 export function applySynthesis(module:LearningModule,questions:string[],draft:Draft):LearningModule {
@@ -116,6 +132,7 @@ export function applySynthesis(module:LearningModule,questions:string[],draft:Dr
       return {status:'partial' as const,refs,reason:'',blockedByBatch:true as const}
     return {status,reason:item.reason,refs}
   }
+  let incompleteConnection=false
   const synthesis:LearningSynthesis={
     questions:questions.map((question,i)=>{
       const key=learningKeys.question(i+1),item=draft.questions[key]
@@ -130,13 +147,18 @@ export function applySynthesis(module:LearningModule,questions:string[],draft:Dr
     }),
     connections:draft.connections.flatMap(({kind,text,refs},i)=>{
       const anchored=references(refs,units,'$.connections['+i+'].refs')
+      if(new Set(anchored.map(({id})=>id)).size<2){
+        incompleteConnection=true
+        return []
+      }
       return kind===3 || anchored.every(({id})=>confirmed.has(id)) ? [{kind:links[kind],text,refs:anchored}] : []
     }),
   }
+  if(incompleteConnection)synthesis.unlinkedConnections=true
   const aspects=synthesis.questions.map(({question,status,refs})=>({question,status:status==='supported' ? 'supported' as const : 'missing' as const,
     passages:[...new Set(refs.flatMap(({passages})=>passages))]}))
   const pass=module.structureComplete && module.review.citations==='matched' && stored.review.length && stored.review.every(passedLessonReview)
     && synthesis.questions.every(({status})=>status==='supported') && synthesis.exercises.every(({status})=>status==='supported')
-    && !synthesis.connections.some(({kind})=>kind==='conflict')
+    && !incompleteConnection && !synthesis.connections.some(({kind})=>kind==='conflict')
   return {...module,controls:questions,professional:{...stored,synthesis},review:{...module.review,aspects,coverage:pass ? 'substantive' : 'partial'}}
 }

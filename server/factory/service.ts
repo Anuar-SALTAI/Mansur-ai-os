@@ -3,6 +3,9 @@ import { agentVersions } from '../../shared/agents.ts'
 import { factoryDialogueIntent, type FactoryCard, type FactoryOverview, type FactoryPassport, type FactoryTrial, type FactoryView } from '../../shared/factory.ts'
 import { type ErrorCode, type Locale, type Usage } from '../../shared/protocol.ts'
 import { channelAllows, permits, type Principal } from '../access.ts'
+import type { ProviderCompletion } from '../../shared/agents.ts'
+import { collectModelText,rejectIncomplete } from '../providers/collect.ts'
+import { exactExcerpt,uniqueBy } from '../providers/evidence.ts'
 import { readStructured } from '../agents/schema.ts'
 import type { Settlement } from '../billing.ts'
 import { CoreError } from '../errors.ts'
@@ -268,7 +271,7 @@ export class AgentFactory {
     let settlement: Settlement | undefined
     let quote: { tariff: NonNullable<ReturnType<typeof currentTariff>>; count: number; output: number } | undefined
     let usage: Usage | undefined
-    let iterator: AsyncIterator<string> | undefined
+    let completion: ProviderCompletion | undefined
     let result: FactoryTrial['result']
     let error: ErrorCode | undefined
     let state: 'completed' | 'cancelled' | 'failed' = 'failed'
@@ -303,22 +306,17 @@ export class AgentFactory {
         if (amount > cap) throw new CoreError('budget_limit')
         const charge = store.reserve(owner, job, { model, tariffVersion: tariff.version, maxNanos: amount, openedAt: Date.now() }, check)
         settlement = 'unconfirmed'
-        accounting = { clientRequestId: charge, onRequestId: (value) => billing.noteRequest(charge, value), onUsage: (value) => { usage = value } }
+        accounting = { clientRequestId: charge, onRequestId: (value) => billing.noteRequest(charge, value), onUsage: (value) => { usage = value }, onCompletion: (value) => { completion=value } }
       }
       check()
-      iterator = route.client.stream({ ...request, maxOutputTokens: quote?.output ?? request.maxOutputTokens }, accounting)[Symbol.asyncIterator]()
-      let text = ''
-      for (;;) {
-        const step = await abortable(() => iterator!.next(), signal)
-        if (step.done) break
-        text += step.value
-        if (text.length > 12_000) throw new CoreError('response_limit')
-      }
+      const text=await collectModelText(route.client.stream({ ...request,maxOutputTokens: quote?.output ?? request.maxOutputTokens },accounting),signal,12_000)
       check()
-      const parsed = readStructured(trialOutput, text)
-      if (parsed.evidence.some((excerpt) => !job.task.includes(excerpt))) throw new CoreError('provider_schema_invalid')
+      rejectIncomplete(completion)
+      const parsed = readStructured(trialOutput,text)
+      const passages=parsed.evidence.map((excerpt)=>exactExcerpt(job.task,excerpt)?.text)
+      if(passages.some((passage)=>!passage))throw new CoreError('provider_schema_invalid')
       const answer = safeText(parsed.answer, 3600)
-      result = { answer, limitations: safeText(parsed.limitations, 650, 0), evidence: parsed.evidence,
+      result = { answer, limitations: safeText(parsed.limitations, 650, 0), evidence: uniqueBy(passages.filter((passage)=>passage!==undefined),(passage)=>passage),
         criterionMet: !job.expected || answer.normalize('NFKC').toLowerCase().includes(job.expected.normalize('NFKC').toLowerCase()) }
       state = 'completed'
     } catch (problem) {
@@ -327,7 +325,6 @@ export class AgentFactory {
       error = state === 'cancelled' ? undefined : deadline.aborted ? 'timeout' :
         problem instanceof CoreError || problem instanceof ProviderError ? problem.code : 'server_error'
     } finally {
-      if (state !== 'completed' && iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       if (quote && usage) {
         const costNanos = usageCost(quote.tariff, usage, quote.count, quote.output)
         if (costNanos !== undefined) settlement = { costNanos, usage }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { learningRunLimit,type EditionCheck,type LearningCheckpoint,type LearningDiagnostic,type LearningEstimate,type LearningModule,
+import { learningRunLimit,type EditionCheck,type LearningCheckpoint,type LearningDiagnostic,type LearningDraft,type LearningEstimate,type LearningModule,
   type LearningPlan,type LearningProgress,type LearningReuse,type LearningRun } from '../../shared/learning.ts'
 import type { ErrorCode } from '../../shared/protocol.ts'
 import type { Billing,Reservation,Settlement } from '../billing.ts'
@@ -68,12 +68,13 @@ export class LearningStore {
     }
   }
 
-  settle(billing: Billing,owner: string,id: string,operation: string,settlement: Settlement,diagnostic?: LearningDiagnostic) {
+  settle(billing: Billing,owner: string,id: string,operation: string,settlement: Settlement,diagnostic?: LearningDiagnostic,commit?:()=>void) {
     this.#db.exec('BEGIN IMMEDIATE')
     try {
       billing.finish(id,operation,settlement)
       if(diagnostic)this.#db.prepare("UPDATE research_learning SET plan=json_set(plan,'$.diagnostic',json(?)) WHERE owner_id=? AND id=?")
         .run(JSON.stringify(diagnostic),owner,id)
+      if(typeof settlement==='object')commit?.()
       this.#db.exec('COMMIT')
     } catch(error) {
       this.#db.exec('ROLLBACK')
@@ -101,7 +102,7 @@ export class LearningStore {
     const modules=[...run.modules,module]
     const state=modules.length===run.plan.objectives.length ? 'completed' : 'working'
     const changed=this.#db.prepare(`UPDATE research_learning SET modules=?,state=?,updated=?,
-      plan=CASE WHEN json_type(plan,'$.progress')='object' THEN json_set(plan,'$.progress.batches',json('[]')) ELSE plan END WHERE owner_id=? AND id=?
+      plan=CASE WHEN json_type(plan,'$.progress')='object' THEN json_remove(json_set(plan,'$.progress.batches',json('[]')),'$.progress.drafts') ELSE plan END WHERE owner_id=? AND id=?
       AND state='working' AND json_array_length(modules)=?`).run(JSON.stringify(modules),state,Date.now(),owner,run.id,run.modules.length)
     if(!changed.changes)throw new CoreError('conflict')
   }
@@ -119,7 +120,15 @@ export class LearningStore {
     const run=this.get(owner,id)
     if(batch.module!==run.modules.length+1)throw new CoreError('conflict')
     const earlier=run.progress?.batches?.filter((item)=>item.batch!==batch.batch) ?? []
-    this.saveProgress(owner,id,{questions:run.progress?.questions,batches:[...earlier,batch]})
+    this.saveProgress(owner,id,{questions:run.progress?.questions,batches:[...earlier,batch],
+      drafts:run.progress?.drafts?.filter(({batch:number})=>number!==batch.batch)})
+  }
+
+  saveDraft(owner:string,id:string,draft:LearningDraft) {
+    const run=this.get(owner,id)
+    if(draft.module!==run.modules.length+1)throw new CoreError('conflict')
+    const earlier=run.progress?.drafts?.filter(({batch})=>batch!==draft.batch) ?? []
+    this.saveProgress(owner,id,{questions:run.progress?.questions,batches:run.progress?.batches ?? [],drafts:[...earlier,draft]})
   }
 
   pause(owner: string,id: string,failed=false) {

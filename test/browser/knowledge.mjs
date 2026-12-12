@@ -116,7 +116,7 @@ try {
   await modules.getByText('Статья 1. Условия проверки · Содержательное покрытие').click()
   await modules.getByText('Вопрос и эталонный ответ').waitFor()
   assert.deepEqual(luna.calls.map(({name})=>name),['mansur_learning_plan_v2','mansur_learning_research_v2'])
-  assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v2','mansur_learning_synthesis_v1'])
+  assert.deepEqual(terra.calls.map(({name})=>name),['mansur_learning_review_v2','mansur_learning_synthesis_v2'])
   await modules.locator('summary').filter({hasText:/^Бесплатная диагностика сохранённого исследования$/u}).click()
   await modules.getByRole('button',{name:'Бесплатная диагностика сохранённого исследования'}).click()
   await modules.getByText(/Ссылки сверены с индексом/u).waitFor()

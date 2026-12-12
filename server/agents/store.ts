@@ -218,9 +218,11 @@ export class AgentStore {
       const current = this.row(owner, task)
       if (!current || current.state !== 'running') throw new CoreError('conflict')
       check?.()
-      this.checkBudget(owner, current, role, kind, reservation.maxNanos)
       const group = agentChargeGroup(task)
-      const charge = this.#billing.reserve(owner, group, id, { ...reservation, group: reservation.group ?? group })
+      const paymentGroup = reservation.group ?? group
+      if (this.#billing.unconfirmedInGroup(owner, paymentGroup)) throw new CoreError('budget_limit')
+      this.checkBudget(owner, current, role, kind, reservation.maxNanos)
+      const charge = this.#billing.reserve(owner, group, id, { ...reservation, group: paymentGroup })
       this.#db.prepare("UPDATE agent_operations SET state = 'started' WHERE id = ? AND assignment_id = ?").run(id, assignment)
       this.audit(owner, task, role, kind, 'reserved')
       return charge

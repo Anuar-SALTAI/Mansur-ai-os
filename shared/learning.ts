@@ -26,6 +26,7 @@ export type LearningSynthesis = {
   questions: (SynthesisFinding & {question:string;answer:string})[]
   exercises: (SynthesisFinding & {number:number})[]
   connections: {kind:'condition'|'exception'|'consequence'|'conflict';text:string;refs:LearningEvidenceRef[]}[]
+  unlinkedConnections?:true
 }
 export type LearningReuse = {run:string;module:number}
 export type LearningLocalCheck = {
@@ -43,7 +44,9 @@ export type LearningCheckpoint = {
   review: LessonReview[]; questions: { id: number; answered: boolean }[]; practice: boolean
   passages: {id:number;numbers:number[]}[]
 }
-export type LearningProgress = { questions?: string[][]; batches: LearningCheckpoint[] }
+export type LearningDraft = {module:number;batch:number;source:string;supplement:number[];
+  explanations:Record<string,Omit<LessonExplanation,'evidence'>>;exercise:LessonExercise}
+export type LearningProgress = { questions?: string[][]; batches: LearningCheckpoint[]; drafts?:LearningDraft[] }
 export type LearningEstimate = { quote: string; maximumNanos: number; availableNanos: number; calls: number;
   researcher: LearningModel; reviewer: LearningModel; researcherTariff: string; reviewerTariff: string }
 export type LearningModule = {

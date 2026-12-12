@@ -75,6 +75,8 @@ try {
     return route.abort()
   })
   const page = await context.newPage()
+  const devtools = await context.newCDPSession(page)
+  await devtools.send('Performance.enable')
   page.on('pageerror', (error) => errors.push(error.message))
   const button = (name) => page.getByRole('button', { name, exact: true })
   await page.goto(origin)
@@ -101,6 +103,19 @@ try {
   await button('Агенты').click()
   const ru = page.getByRole('dialog', { name: 'Агенты' })
   await ru.getByRole('link', { name: 'Қазақстан географиясы' }).waitFor()
+  const diagnosticStart = performance.now()
+  const beforeDiagnostics = generations
+  await ru.getByText('Диагностика системы', { exact: true }).click()
+  await ru.getByRole('button', { name: 'Проверить локально' }).click()
+  const diagnostic = ru.getByRole('region', { name: 'Диагностика системы' })
+  await diagnostic.getByText(/Схема SQLite 20/).waitFor()
+  assert.equal(generations, beforeDiagnostics)
+  assert.equal(await diagnostic.evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+  const metrics = Object.fromEntries((await devtools.send('Performance.getMetrics')).metrics.map(({ name, value }) => [name, value]))
+  if (process.env.MANSUR_MEASURE === '1') console.log(JSON.stringify({viewport:'1366x768',
+    diagnosticMs:Math.round(performance.now()-diagnosticStart),browserHeapBytes:metrics.JSHeapUsedSize,
+    rendererTaskSeconds:Number(metrics.TaskDuration.toFixed(3)),nodeRssBytes:process.memoryUsage().rss}))
+  await ru.getByText('Диагностика системы', { exact: true }).click()
   await ru.locator('summary').filter({ hasText: 'Новая задача' }).click()
   await ru.getByLabel('Цель задачи').fill('Уточнить состояние открытого архива')
   await ru.getByLabel('Разрешённые публичные поисковые слова').fill('slow archive')

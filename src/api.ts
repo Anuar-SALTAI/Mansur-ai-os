@@ -1,3 +1,4 @@
+import type { SystemDiagnostics } from '../shared/diagnostics'
 import type { AccountabilityView } from '../shared/accountability'
 import type { AcademyBlock, AcademyView, StudyMaterial } from '../shared/academy'
 import type { FactoryCommand, FactoryDetail, FactoryView } from '../shared/factory'
@@ -103,6 +104,7 @@ export function conversationApi(token: string) {
       })).json() as Promise<{ id: string }>,
     },
     agents: {
+      systemDiagnostics: async () => (await request('/diagnostics',token)).json() as Promise<SystemDiagnostics>,
       learningRuns: async (id: string) => (await request('/research-documents/'+encodeURIComponent(id)+'/learning',token)).json() as
         Promise<{id:string;state:LearningRun['state'];at:number;done:number}[]>,
       estimateLearning: async (id: string,values: {locale:Locale;goal:string;preset:boolean;researcher:LearningModel;reviewer:LearningModel}) =>

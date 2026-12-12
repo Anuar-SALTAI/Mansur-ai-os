@@ -15,6 +15,8 @@ import { localAccess, permits } from './access.ts'
 import type { MansurCore } from './core.ts'
 import { AcademyError, CoreError, DocumentError } from './errors.ts'
 import { deviceCookie, type RemoteGateway } from './remote/gateway.ts'
+import type { DiagnosticState } from '../shared/diagnostics.ts'
+import { abortable } from './providers/abortable.ts'
 
 export const HOST = '127.0.0.1'
 const SOCKET_IDLE_MS = 70_000
@@ -225,6 +227,17 @@ export function integrationApi(options: {
     const principal = remote ? gateway?.authenticate(req.headers.authorization) : access.authenticate(req.headers.authorization)
     if (!principal) throw new CoreError('unauthorized')
     if (remote && !allowedRemote(url.pathname, method)) throw new CoreError('forbidden')
+    if (url.pathname===API+'/diagnostics' && method==='GET') {
+      if(principal.channel!=='local-web' || req.headers.origin && req.headers.origin!==origin)throw new CoreError('forbidden')
+      let backup:DiagnosticState='not_configured'
+      if(options.backup)try {
+        const report=await abortable(()=>options.backup!({action:'report'}),AbortSignal.timeout(5000))
+        backup='report' in report && report.report.locations.some(({archives})=>archives.some(({verifiedAt})=>verifiedAt)) ? 'ok' : 'attention'
+      } catch { backup='error' }
+      const telegram=gateway?.view().telegramStatus
+      return json(res,200,options.core().diagnostics(principal,{backup,telegram:telegram==='polling' ? 'ok' :
+        !telegram || telegram==='disabled' ? 'not_configured' : 'attention',tailscale:gateway?.origin ? 'not_checked' : 'not_configured'}))
+    }
     if (!remote && gateway && url.pathname === API + '/remote') {
       if (method === 'GET') return json(res, 200, gateway.view())
       if (method === 'POST') return json(res, 200, gateway.manage(await body(req)))

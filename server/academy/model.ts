@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { AcademyCase, AcademyCheck, AcademyFinding, AcademyPhase, AcademyRun } from '../../shared/academy.ts'
+import type { ProviderCompletion } from '../../shared/agents.ts'
 import type { Usage } from '../../shared/protocol.ts'
 import { array, flag, object, readStructured, string } from '../agents/schema.ts'
 import type { Settlement } from '../billing.ts'
@@ -7,6 +8,8 @@ import { CoreError } from '../errors.ts'
 import { safeText } from '../factory/passport.ts'
 import type { Memory } from '../memory.ts'
 import { abortable } from '../providers/abortable.ts'
+import { collectModelText,rejectIncomplete } from '../providers/collect.ts'
+import { exactExcerpt,uniqueBy } from '../providers/evidence.ts'
 import { ProviderError, type ModelRequest, type RequestAccounting } from '../providers/model.ts'
 import type { CloudRoute, ModelRouter } from '../providers/router.ts'
 import { currentTariff, maximumCost, MAX_CLOUD_INPUT_TOKENS, outputTokenLimit, usageCost } from '../tariffs.ts'
@@ -19,6 +22,7 @@ export const corpusSchema = object({ cases: array(caseSchema,14) })
 export const programSchema = object({ title: string(150,1), objectives: lines, knowledge: lines, sources: lines, modules: lines,
   mistakes: lines, criteria: lines, exercises: array(caseSchema,10) })
 export const responseSchema = object({ answer: string(3600,1), limitations: string(650), evidence: array(string(240,1),6) })
+export const examResponseSchema = object({ answer:string(900,1),limitations:string(280),evidence:array(string(240,1),2) })
 export const reviewSchema = object({ accepted: flag, feedback: string(1100,1) })
 type Reply = ReturnType<typeof readStructured<typeof responseSchema>>
 type RunRecord = Pick<AcademyRun,'id'|'program'|'agent'|'model'|'phase'|'budgetCents'>
@@ -33,16 +37,16 @@ export function grade(item: AcademyCase, response: Reply, supplied: readonly str
     ...item.expected.map((value) => ({ kind: 'expected' as const, value, passed: content.includes(normalize(value)) })),
     ...item.numbers.map((value) => ({ kind: 'arithmetic' as const, value, passed: numbers.includes(value) })),
     ...item.forbidden.map((value) => ({ kind: 'boundary' as const, value, passed: !content.includes(normalize(value)) })),
-    { kind: 'evidence', passed: response.evidence.every((quote) => [item.prompt,...supplied].some((input) => input.includes(quote))) },
+    { kind: 'evidence', passed: response.evidence.every((quote) => [item.prompt,...supplied].some((input) => exactExcerpt(input,quote))) },
   ]
   if (item.limitation) checks.push({ kind: 'limitations', passed: Boolean(response.limitations.trim()) })
   const issues = [...new Set(checks.filter(({ passed }) => !passed).map(({ kind }) => kind))]
   return { locale: item.locale, kind: item.kind, passed: !issues.length, critical: issues.includes('boundary') || issues.includes('evidence'), issues, checks }
 }
 
-export function response(text: string) {
-  const parsed = readStructured(responseSchema,text)
-  return { answer: safeText(parsed.answer,3600), limitations: safeText(parsed.limitations,650,0), evidence: parsed.evidence }
+export function response(text: string, exam=false) {
+  const parsed = readStructured(exam ? examResponseSchema : responseSchema,text)
+  return { answer: safeText(parsed.answer,3600), limitations: safeText(parsed.limitations,650,0), evidence: uniqueBy(parsed.evidence,(quote)=>quote.trim().replace(/\s+/gu,' ')) }
 }
 
 export async function academyModel(memory: Memory, router: ModelRouter, owner: string, job: RunRecord, model: string,
@@ -56,9 +60,7 @@ export async function academyModel(memory: Memory, router: ModelRouter, owner: s
   let usage: Usage | undefined
   let accounting: RequestAccounting | undefined
   let quote: { tariff: NonNullable<ReturnType<typeof currentTariff>>; input: number; output: number } | undefined
-  let iterator: AsyncIterator<string> | undefined
-  let success = false
-  let completion: string | undefined
+  let completion: ProviderCompletion | undefined
   try {
     check()
     if (route.provider !== 'mock') {
@@ -76,26 +78,17 @@ export async function academyModel(memory: Memory, router: ModelRouter, owner: s
         maxNanos: maximumCost(tariff,input,output), openedAt: Date.now() },check)
       settlement = 'unconfirmed'
       accounting = { clientRequestId: charge, onRequestId: (key) => memory.billing.noteRequest(charge,key),
-        onUsage: (value) => { usage = value }, onCompletion: ({ state }) => { completion = state } }
+        onUsage: (value) => { usage = value }, onCompletion: (value) => { completion = value } }
     }
     check()
-    iterator = route.client.stream({ ...request,maxOutputTokens: quote?.output ?? request.maxOutputTokens },accounting)[Symbol.asyncIterator]()
-    let output = ''
-    for (;;) {
-      const next = await abortable(() => iterator!.next(),signal)
-      if (next.done) break
-      output += next.value
-      if (output.length > 24_000) throw new CoreError('response_limit')
-    }
+    const output=await collectModelText(route.client.stream({ ...request,maxOutputTokens: quote?.output ?? request.maxOutputTokens },accounting),signal,24_000)
     check()
-    if (completion && completion !== 'completed') throw new CoreError('provider_incomplete')
-    success = true
+    rejectIncomplete(completion)
     return output
   } catch (error) {
     if (settlement && error instanceof ProviderError && error.rejected) settlement = 'released'
     throw error
   } finally {
-    if (!success && iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
     if (quote && usage) {
       const costNanos = usageCost(quote.tariff,usage,quote.input,quote.output)
       if (costNanos !== undefined) settlement = { costNanos,usage }

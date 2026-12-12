@@ -1,3 +1,4 @@
+import { exactExcerpt } from '../providers/evidence.ts'
 import type { AgentClaim, AgentEvidence, AgentPhase, AgentRole } from '../../shared/agents.ts'
 import type { Locale } from '../../shared/protocol.ts'
 import { assertNoMemorySecrets } from '../persistent-memory.ts'
@@ -33,9 +34,10 @@ export function verifiedClaims(value: unknown, evidence: readonly AgentEvidence[
   const claims = Array.isArray(value) ? value.slice(0, 8) : []
   for (const item of claims as Partial<AgentClaim>[]) {
     const source = evidence.find(({ id }) => id === item?.id)
-    const quote = item?.quote
-    if (source?.source.read && typeof quote === 'string' && quote.length >= 12 && quote.length <= 320 &&
-      source.text.includes(quote) && !agentDirective.test(quote)) {
+    const excerpt=typeof item?.quote==='string' && item.quote.length<=320 && source?.source.read
+      ? exactExcerpt(source.text,item.quote,12)?.text : undefined
+    if (source && excerpt && excerpt.length<=320 && !agentDirective.test(excerpt)) {
+      const quote=excerpt
       if (!accepted.some((existing) => existing.id === source.id && existing.quote === quote)) accepted.push({ id: source.id, quote })
     } else rejected++
   }

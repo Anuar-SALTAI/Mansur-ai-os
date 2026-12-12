@@ -2,9 +2,10 @@ import { workflowGuidance } from '../accountability/service.ts'
 import type { AgentAcademy } from '../academy/service.ts'
 import type { AgentFactory } from '../factory/service.ts'
 import { abortable } from '../providers/abortable.ts'
+import { collectModelText,rejectIncomplete } from '../providers/collect.ts'
 import { randomUUID } from 'node:crypto'
 import { agentRoles, type AgentClaim, type AgentEvidence, type AgentModelDiagnostics, type AgentPhase, type AgentPlan, type AgentPreferences,
-  type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type TaskState } from '../../shared/agents.ts'
+  type AgentReport, type AgentRequest, type AgentReview, type AgentRole, type AgentTask, type AgentView, type ProviderCompletion, type TaskState } from '../../shared/agents.ts'
 import { researchLink, searchLanguages, type InternetProvider } from '../../shared/internet.ts'
 import { documentMimes,docxMime,isMetadataCard,type ReadFailure } from '../../shared/knowledge.ts'
 import type { MemoryEntry } from '../../shared/persistent-memory.ts'
@@ -393,6 +394,7 @@ export class MasterAgent {
   #cloud(job: Job, role: AgentRole) {
     this.#check(job, role)
     if (!job.request.cloud) throw new CoreError('cloud_consent')
+    if (this.#memory.billing.unconfirmedInGroup(job.owner,job.group)) throw new CoreError('budget_limit')
     this.#memory.requireCloudConsent(job.owner, job.request.conversation, true)
   }
 
@@ -419,7 +421,7 @@ export class MasterAgent {
     let accounting: Parameters<NonNullable<typeof route.client>['stream']>[1]
     let quote: { tariff: NonNullable<ReturnType<typeof currentTariff>>; count: number; output: number } | undefined
     let usage: Usage | undefined
-    let iterator: AsyncIterator<string> | undefined
+    let completion: ProviderCompletion | undefined
     const messages = [{ role: 'user' as const, content: JSON.stringify(data) }]
     const guidance = phase === 'review' ? workflowGuidance(this.#memory.accountability.workflow(owner).profile) : ''
     const modelRequest: ModelRequest = { locale: request.locale, maxOutputTokens, signal, messages,
@@ -457,20 +459,14 @@ export class MasterAgent {
             this.#memory.billing.noteRequest(charge, key)
           }
         }, onUsage: (value) => { usage = value },
-        onCompletion: ({ state, reason }) => { diagnostics.completion = state; diagnostics.reason = reason } }
+        onCompletion: (value) => { completion=value; diagnostics.completion=value.state; diagnostics.reason=value.reason } }
       }
       this.#check(job, role)
       if (diagnostics) diagnostics.completion = 'unknown'
-      iterator = route.client.stream({ ...modelRequest, maxOutputTokens: quote?.output ?? maxOutputTokens }, accounting)[Symbol.asyncIterator]()
-      let text = ''
-      for (;;) {
-        const step = await abortable(() => iterator!.next(), signal)
-        if (step.done) break
-        text += step.value
-        if (text.length > maxProviderText) throw new CoreError('response_limit')
-      }
+      const text=await collectModelText(route.client.stream({ ...modelRequest,maxOutputTokens:quote?.output ?? maxOutputTokens },accounting),signal,maxProviderText)
       this.#check(job, role)
-      if (diagnostics?.completion === 'unknown') diagnostics.completion = 'completed'
+      rejectIncomplete(completion)
+      if (diagnostics?.completion === 'unknown' && usage) diagnostics.completion = 'completed'
       const parsed = readStage(phase, text)
       status = 'done'
       return parsed
@@ -488,7 +484,6 @@ export class MasterAgent {
       if (!signal.aborted && error instanceof CoreError && ['forbidden', 'budget_limit', 'cloud_consent', 'backup_finance', 'price_unknown'].includes(error.code)) status = 'blocked'
       throw error
     } finally {
-      if (status !== 'done' && iterator?.return) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       if (quote && usage) {
         const costNanos = usageCost(quote.tariff, usage, quote.count, quote.output)
         if (costNanos !== undefined) settlement = { costNanos, usage }

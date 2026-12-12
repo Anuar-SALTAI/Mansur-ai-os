@@ -6,7 +6,7 @@ import type { AcademyCase, AcademyCorpus, AcademyEvent, AcademyEventKind, Academ
 import type { AgentAddress } from '../../shared/factory.ts'
 import { MOCK_MODEL, type ErrorCode } from '../../shared/protocol.ts'
 import type { Billing, Reservation, Settlement } from '../billing.ts'
-import { CoreError } from '../errors.ts'
+import { AcademyError,CoreError } from '../errors.ts'
 import { NANOS_PER_CENT } from '../tariffs.ts'
 
 export const academyMigration = `
@@ -291,6 +291,7 @@ export class AcademyStore {
   checkBudget(owner: string, job: RunRecord, amount: number) {
     const current = this.run(owner,job.id)
     if (current.state !== 'running') throw new CoreError('forbidden')
+    if (current.cost.held) throw new AcademyError('budget_limit','pending_charge')
     if (amount + current.cost.spent + current.cost.held > job.budgetCents*NANOS_PER_CENT) throw new CoreError('budget_limit')
     if (job.phase !== 'production') {
       const program = this.program(owner,job.program)
@@ -307,8 +308,8 @@ export class AcademyStore {
   reserve(owner: string, job: RunRecord, id: string, phase: AcademyPhase, quote: Reservation, check: () => void) {
     return this.#atomic(() => {
       check()
-      this.checkBudget(owner,job,quote.maxNanos)
       if (this.#db.prepare('SELECT 1 FROM academy_operations WHERE owner_id=? AND id=?').get(owner,id)) throw new CoreError('conflict')
+      this.checkBudget(owner,job,quote.maxNanos)
       const group = academyGroup(job.id)
       const charge = this.#billing.reserve(owner,group,id,{ ...quote, group })
       this.#db.prepare("INSERT INTO academy_operations VALUES (?,?,?,?,?,'running')").run(owner,id,job.id,phase,quote.model)

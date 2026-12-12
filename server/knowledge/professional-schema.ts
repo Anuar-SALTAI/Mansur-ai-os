@@ -18,7 +18,7 @@ export const researchFormat=(units: LessonEvidence[])=>object({
     items:array({anyOf:[string(160,3),string(0)]},length,length),
   })]))),
   exercise:object({scenario:string(520,20),question:string(280,10),answer:string(650,20),
-    evidence:array({type:'integer',enum:units.map(({id})=>id)} as const,units.length,1)}),
+    evidence:array({type:'integer',enum:units.map(({id})=>id)} as const,8,1)}),
 })
 
 export const reviewFormat=(units: LessonEvidence[],questions: number[])=>object({
@@ -29,7 +29,9 @@ export const reviewFormat=(units: LessonEvidence[],questions: number[])=>object(
 })
 
 export function synthesisFormat(units:LessonEvidence[],questions:number,exercises:number) {
-  const ref=object({id:{type:'integer',enum:units.map(({id})=>id)},quote:string(260,10)})
+  const id={type:'integer',enum:units.map(({id})=>id)} as const
+  const ref={anyOf:[object({id,part:{type:'integer',minimum:1,
+    maximum:Math.max(1,...units.map(({quote})=>quote.segments?.length ?? 1))}}),object({id,quote:string(260,10)})]}
   const status={type:'integer',enum:[0,1,2,3]} as const
   const finding={status,reason:string(350),refs:array(ref,8)}
   const keys=(length:number)=>Array.from({length},(_,i)=>i+1)

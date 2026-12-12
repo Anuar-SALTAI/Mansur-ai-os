@@ -14,6 +14,8 @@ import { channelAllows, permits, type Operation, type Principal } from './access
 import { validLimits, type Reservation, type Settlement } from './billing.ts'
 import { buildContext } from './context.ts'
 import { CoreError } from './errors.ts'
+import { systemDiagnostics,type LocalServices } from './diagnostics.ts'
+import type { SystemDiagnostics } from '../shared/diagnostics.ts'
 import type { Memory } from './memory.ts'
 import { assertNoMemorySecrets, memoryData, readMemoryDraft } from './persistent-memory.ts'
 import { extractMemory, extractionInstructions, memoryCandidates } from './memory-extraction.ts'
@@ -233,6 +235,23 @@ export class MansurCore {
   providerStatus(principal: Principal): ProviderStatus {
     check(principal, 'provider:status')
     return { provider: 'mock', state: 'local' }
+  }
+
+  diagnostics(principal:Principal,services:LocalServices):SystemDiagnostics {
+    if(principal.channel!=='local-web')throw new CoreError('forbidden')
+    check(principal,'settings:read')
+    const owner=principal.userId
+    let storage:ReturnType<Memory['diagnostics']>|undefined
+    try { storage=this.#memory.diagnostics(owner) } catch { /* Report integrity failure without database details. */ }
+    let finance:SystemDiagnostics['finance']={reservedNanos:null,unknownCount:null,restoreFence:null}
+    let halted=true
+    try {
+      const journal=this.#memory.billing.report(owner)
+      finance={reservedNanos:journal.pendingNanos,unknownCount:journal.unconfirmedReserveCount ?? null,restoreFence:Boolean(this.#memory.billing.recoveryStatus())}
+      halted=this.#memory.agents.halted(owner)
+    } catch { /* Keep unknown values distinct from confirmed zero. */ }
+    return systemDiagnostics(storage,services,finance,
+      this.#router.options().filter(({provider,available})=>provider==='openai' && available).length,halted)
   }
 
   settings(principal: Principal): Settings {

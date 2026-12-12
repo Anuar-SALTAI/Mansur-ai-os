@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { agentRoles } from '../../shared/agents.ts'
 import type { DocumentInfo } from '../../shared/knowledge.ts'
-import { learningModuleLimit,planLearning,type LearningCheckpoint,type LearningEstimate,type LearningModule,type LearningObjective,type LearningPlan,type LearningRun } from '../../shared/learning.ts'
+import { learningModuleLimit,planLearning,type LearningCheckpoint,type LearningDraft,type LearningEstimate,type LearningModule,type LearningObjective,type LearningPlan,type LearningRun } from '../../shared/learning.ts'
 import { locales,type Locale } from '../../shared/protocol.ts'
 import { day } from '../academy/validation.ts'
 import { taskId } from '../agents/request.ts'
@@ -15,11 +15,11 @@ import { assertNoMemorySecrets } from '../persistent-memory.ts'
 import { ProviderError } from '../providers/model.ts'
 import type { ModelRouter } from '../providers/router.ts'
 import { researchLesson } from './lesson.ts'
-import { estimateLearning,estimateSynthesis,learningModel,ProfessionalSession,reusableBatches } from './professional.ts'
+import { estimateLearning,estimateSynthesis,learningModel,ProfessionalSession,reusableBatches,reusableDrafts } from './professional.ts'
 import { controlQuestions,localSynthesisCheck,readyForSynthesis,reviewedModule } from './synthesis.ts'
 
 type Job={owner:string;id:string;document:string;controller:AbortController;finished:Promise<void>}
-type ReusedStudy={module:LearningModule;questions:string[];cached:LearningCheckpoint[]}
+type ReusedStudy={module:LearningModule;questions:string[];cached:LearningCheckpoint[];drafts:LearningDraft[]}
 
 export class ProfessionalLearning {
   readonly #memory: Memory
@@ -125,25 +125,28 @@ export class ProfessionalLearning {
 
   #storedModule(owner:string,run:LearningRun,source:DocumentInfo,index:number) {
     const module=run.modules[index]
-    if(module)return {module,cached:[]}
+    if(module)return {module,cached:[],drafts:[]}
     const objective=run.plan.objectives[index]
     const batches=run.progress?.batches.filter(({module})=>module===index+1).toSorted((a,b)=>a.batch-b.batch) ?? []
-    if(!objective || !run.approved || !batches.length)return
+    const savedDrafts=run.progress?.drafts?.filter(({module})=>module===index+1) ?? []
+    if(!objective || !run.approved || (!batches.length && !savedDrafts.length && !run.progress?.questions?.[index]))return
     const lesson=this.#lesson(owner,source,run.plan,objective)
-    const cached=reusableBatches(lesson,batches)
+    const drafts=reusableDrafts(lesson,savedDrafts)
+    const pending=new Set(drafts.map(({batch})=>batch))
+    const cached=reusableBatches(lesson,batches).filter(({batch})=>!pending.has(batch))
     try {
-      return {module:reviewedModule(lesson,run.approved.reviewer,cached),cached}
+      return {module:reviewedModule(lesson,run.approved.reviewer,cached),cached,drafts}
     } catch(error){
       if(!(error instanceof CoreError && error.code==='conflict'))throw error
-      return {module:lesson,cached:[]}
+      return {module:lesson,cached:[],drafts:[]}
     }
   }
 
   #storedCheck(owner:string,run:LearningRun,source:DocumentInfo,index:number,study:ReusedStudy) {
-    const {module,questions,cached}=study
+    const {module,questions,cached,drafts}=study
     return localSynthesisCheck(module,index+1,(number)=>this.#memory.knowledge.byNumber(owner,source.id,number),questions,
       Boolean(run.approved && run.fingerprint===source.fingerprint && source.origin!=='import' && source.url?.startsWith('https:') &&
-        !run.cost.held && ['completed','failed','paused'].includes(run.state)),cached.length>0)
+        !run.cost.held && ['completed','failed','paused'].includes(run.state)),cached.length>0 || drafts.length>0 || Boolean(run.progress?.questions?.[index] && module.evidence?.some(({complete})=>complete)))
   }
 
   diagnostics(owner:string,id:string) {
@@ -161,7 +164,7 @@ export class ProfessionalLearning {
     const study=this.#storedModule(owner,run,source,index)
     const questions=controlQuestions(run,index)
     if(!study || !this.#storedCheck(owner,run,source,index,{...study,questions}).canReview)throw new CoreError('conflict')
-    return {estimate:estimateSynthesis(this.#memory,this.#models,owner,run,index,study.module,questions,study.cached),...study,questions,index}
+    return {estimate:estimateSynthesis(this.#memory,this.#models,owner,run,index,study.module,questions,study.cached,study.drafts),...study,questions,index}
   }
 
   synthesisQuote(owner:string,id:string,body:Record<string,unknown>) {
@@ -183,12 +186,12 @@ export class ProfessionalLearning {
     }
     if(this.#job)throw new CoreError('busy')
     const check=this.#permission(owner)
-    const {estimate,module,questions,index,cached}=this.#storedEstimate(owner,original,body.module)
+    const {estimate,module,questions,index,cached,drafts}=this.#storedEstimate(owner,original,body.module)
     const approved=this.#approve(owner,body.quote,body.maximumNanos,estimate)
     const plan={...original.plan,objectives:[{...original.plan.objectives[index],aspects:questions}]}
     const run=knowledge.learning.start(owner,original.document,original.fingerprint,plan,approved,{run:id,module:index+1},original.edition)
     this.#quotes.delete(body.quote)
-    this.#launch(owner,run.id,run.document,check,undefined,{module,questions,cached})
+    this.#launch(owner,run.id,run.document,check,undefined,{module,questions,cached,drafts})
     return this.view(owner,run.id)
   }
 
@@ -246,11 +249,10 @@ export class ProfessionalLearning {
         if(session && reused){
           knowledge.learning.saveQuestions(owner,id,[reused.questions])
           for(const batch of reused.cached)knowledge.learning.saveReviewedBatch(owner,id,{...batch,module:1})
+          for(const draft of reused.drafts)knowledge.learning.saveDraft(owner,id,{...draft,module:1})
           const read=(ids:number[])=>this.#adjacent(reused.module,ids)
-          const module=readyForSynthesis(reused.module) ? await session.synthesize(reused.module,reused.questions,1) :
-            await session.lesson(reused.module,1,reused.questions,read,reused.cached)
-          preflight()
-          knowledge.learning.checkpoint(owner,initial,module)
+          if(readyForSynthesis(reused.module))await session.synthesize(reused.module,reused.questions,1)
+          else await session.lesson(reused.module,1,reused.questions,read,reused.cached,reused.drafts)
           return
         }
         const questions=await session?.questions()
@@ -260,12 +262,9 @@ export class ProfessionalLearning {
           const run=knowledge.learning.get(owner,id)
           const objective=run.plan.objectives[run.modules.length]
           if(source.fingerprint!==run.fingerprint || run.state!=='working' || !objective)throw new CoreError('conflict')
-          let module=local?.[run.modules.length] ?? this.#lesson(owner,source,run.plan,objective)
-          if(session && questions){
-            const indexed=module
-            module=await session.lesson(indexed,run.modules.length+1,questions[run.modules.length],(ids)=>this.#adjacent(indexed,ids))
-          }
-          knowledge.learning.checkpoint(owner,run,module)
+          const module=local?.[run.modules.length] ?? this.#lesson(owner,source,run.plan,objective)
+          if(session && questions)await session.lesson(module,run.modules.length+1,questions[run.modules.length],(ids)=>this.#adjacent(module,ids))
+          else knowledge.learning.checkpoint(owner,run,module)
           if(run.modules.length+1===run.plan.objectives.length)return
         }
       } catch(error) {

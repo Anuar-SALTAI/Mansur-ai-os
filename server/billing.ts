@@ -111,6 +111,10 @@ export class Billing {
     }
   }
 
+  unconfirmedInGroup(owner:string,group:string) {
+    return Boolean(this.#db.prepare("SELECT 1 FROM model_charges WHERE owner_id=? AND coalesce(group_id,turn_id)=? AND state='unconfirmed' LIMIT 1").get(owner,group))
+  }
+
   check(owner: string, amount: number, now: number, group?: string, stage: BudgetLimit['stage'] = 'text') {
     if (this.recoveryStatus()) throw new CoreError('backup_finance')
     const allowances = this.allowances(owner, now, group)

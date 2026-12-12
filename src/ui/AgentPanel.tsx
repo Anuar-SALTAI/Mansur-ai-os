@@ -7,6 +7,7 @@ import { agentCopy } from '../agent-copy'
 import { ApiError, type conversationApi } from '../api'
 import { errors } from '../i18n'
 import type { RemoteFlags } from '../../shared/remote'
+import { SystemDiagnostics } from './SystemDiagnostics'
 import { KnowledgePanel } from './KnowledgePanel'
 import { suggestedAlternatives } from '../../shared/knowledge'
 import { knowledgeCopy } from '../knowledge-copy'
@@ -116,6 +117,7 @@ export function AgentPanel({ locale, client, conversation, initialGoal, cloudDia
       {onAcademy && <button type="button" className="bl-btn" onClick={onAcademy}>Agent Academy</button>}
       {onFactory && <button type="button" className="bl-btn" onClick={onFactory}>Agent Factory</button>}
       {!remote && <button type="button" className="bl-btn" aria-expanded={library} onClick={()=>{setLibrary(!library);setDocument(undefined)}}>{k.library}</button>}
+      {!remote && <SystemDiagnostics client={client} locale={locale}/>}
       {library && !remote && <KnowledgePanel client={client} academy={academy} locale={locale} selected={document} onSelect={setDocument} halted={Boolean(view?.halted)} />}
       {problem && <p className="mansur-error" role="alert">{errors[locale][problem]}</p>}
       {view && <p>{t.owner} · {money(view.ownerCost)}</p>}
